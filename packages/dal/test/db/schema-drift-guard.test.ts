@@ -69,7 +69,6 @@ const PENDING_OCEANBASE_REPOS = new Set([
   'opsPerfEvent',
   'outLink',
   'pluginToolSecret',
-  'resourcePermission',
   'systemInstanceConfig',
   'systemMigrationFailedRecord',
   'systemMigrationState',
