@@ -36,8 +36,6 @@ const LEGACY_MONGO_ONLY_REPOS = new Set(['datasetCollectionTag']);
  */
 const PENDING_OCEANBASE_REPOS = new Set([
   'adminTeamSelector',
-  'agentSkill',
-  'agentSkillsVersion',
   'aiModel',
   'aiModelCatalog',
   'app',
