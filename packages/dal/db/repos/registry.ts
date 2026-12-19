@@ -15,7 +15,9 @@ import { appTemplateMongoCollection } from './appTemplate/mongo/schema';
 import { appTemplateTypeMongoCollection } from './appTemplateType/mongo/schema';
 import { appVersionMongoCollection } from './appVersion/mongo/schema';
 import { chatMongoCollection } from './chat/mongo/schema';
+import { CHAT_OCEANBASE_DDL } from './chat/oceanbase/table';
 import { chatCheckpointMongoCollection } from './chatCheckpoint/mongo/schema';
+import { CHAT_CHECKPOINT_OCEANBASE_DDL } from './chatCheckpoint/oceanbase/table';
 import { chatFavouriteAppMongoCollection } from './chatFavouriteApp/mongo/schema';
 import {
   CHAT_FAVOURITE_APP_OCEANBASE_DDL,
@@ -23,13 +25,16 @@ import {
 } from './chatFavouriteApp/oceanbase/table';
 import { chatInputGuideMongoCollection } from './chatInputGuide/mongo/schema';
 import { chatItemMongoCollection } from './chatItem/mongo/schema';
+import { CHAT_ITEM_OCEANBASE_DDL } from './chatItem/oceanbase/table';
 import { chatItemResponseMongoCollection } from './chatItemResponse/mongo/schema';
+import { CHAT_ITEM_RESPONSE_OCEANBASE_DDL } from './chatItemResponse/oceanbase/table';
 import { chatSettingMongoCollection } from './chatSetting/mongo/schema';
 import {
   CHAT_SETTING_OCEANBASE_DDL,
   CHAT_SETTING_QUICK_APP_OCEANBASE_DDL
 } from './chatSetting/oceanbase/table';
 import { chatSubagentItemMongoCollection } from './chatSubagentItem/mongo/schema';
+import { CHAT_SUBAGENT_ITEM_OCEANBASE_DDL } from './chatSubagentItem/oceanbase/table';
 import { countLimitMongoCollection } from './countLimit/mongo/schema';
 import { datasetMongoCollection } from './dataset/mongo/schema';
 import { datasetCollectionMongoCollection } from './datasetCollection/mongo/schema';
@@ -215,5 +220,10 @@ export const coreOceanBaseDdls: readonly string[] = [
   MEMBER_GROUP_OCEANBASE_DDL,
   GROUP_MEMBER_OCEANBASE_DDL,
   ORG_OCEANBASE_DDL,
-  ORG_MEMBER_OCEANBASE_DDL
+  ORG_MEMBER_OCEANBASE_DDL,
+  CHAT_OCEANBASE_DDL,
+  CHAT_CHECKPOINT_OCEANBASE_DDL,
+  CHAT_ITEM_OCEANBASE_DDL,
+  CHAT_ITEM_RESPONSE_OCEANBASE_DDL,
+  CHAT_SUBAGENT_ITEM_OCEANBASE_DDL
 ];
