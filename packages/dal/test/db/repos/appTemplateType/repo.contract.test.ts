@@ -356,6 +356,72 @@ describe('AppTemplateTypeRepository dual-engine live contract (MongoDB + OceanBa
         expect(deletePlan).toContain('app_template_types(fg_app_tpl_types_type_id_hash)');
         expect(deletePlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_types/);
       });
+
+      it('distinguishes single/double backslashes and trailing spaces under SeekDB NO_BACKSLASH_ESCAPES', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const single = await repo.upsert({
+          typeId: 'type\\single',
+          typeName: 'Type Single',
+          typeOrder: 1
+        });
+        const doubled = await repo.upsert({
+          typeId: 'type\\\\double',
+          typeName: 'Type Double',
+          typeOrder: 2
+        });
+        const spaced = await repo.upsert({
+          typeId: 'type\\single ',
+          typeName: 'Type Single Spaced',
+          typeOrder: 3
+        });
+
+        await runInTransaction(
+          async (tx) => {
+            const txExec = getOceanBaseExecutor({ tx });
+            const origMode =
+              (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txExec))
+                .rows[0]?.mode ?? '';
+            await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+              txExec
+            );
+            try {
+              expect((await repo.findByTypeId({ typeId: 'type\\single', tx }))?._id).toBe(
+                single._id
+              );
+              expect((await repo.findByTypeId({ typeId: 'type\\\\double', tx }))?._id).toBe(
+                doubled._id
+              );
+              expect((await repo.findByTypeId({ typeId: 'type\\single ', tx }))?._id).toBe(
+                spaced._id
+              );
+
+              await repo.updateOrders({
+                types: [{ typeId: 'type\\single', typeOrder: 99 }],
+                tx
+              });
+              expect((await repo.findByTypeId({ typeId: 'type\\single', tx }))?.typeOrder).toBe(99);
+              expect((await repo.findByTypeId({ typeId: 'type\\\\double', tx }))?.typeOrder).toBe(
+                2
+              );
+              expect((await repo.findByTypeId({ typeId: 'type\\single ', tx }))?.typeOrder).toBe(3);
+
+              expect(await repo.deleteByTypeId({ typeId: 'type\\single', tx })).toBe(1);
+              expect(await repo.findByTypeId({ typeId: 'type\\single', tx })).toBeNull();
+              expect((await repo.findByTypeId({ typeId: 'type\\\\double', tx }))?._id).toBe(
+                doubled._id
+              );
+              expect((await repo.findByTypeId({ typeId: 'type\\single ', tx }))?._id).toBe(
+                spaced._id
+              );
+            } finally {
+              await sql`SET SESSION sql_mode = ${origMode}`.execute(txExec);
+            }
+          },
+          { repos: [AppTemplateTypeRepoToken] }
+        );
+      });
     });
   }
 });

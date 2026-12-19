@@ -2799,6 +2799,345 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
         expect(wechatScanPlan).toContain('outlinks(fg_outlinks_wechat_online)');
         expect(wechatScanPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*outlinks/);
       });
+
+      it('distinguishes single/double backslashes and trailing spaces under SeekDB NO_BACKSLASH_ESCAPES', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const teamId = createEntityId();
+        const tmbId = createEntityId();
+        const appId = createEntityId();
+
+        const shareSingle = await repo.create({
+          data: {
+            shareId: 'share\\1',
+            teamId,
+            tmbId,
+            appId,
+            type: PublishChannelEnum.share,
+            name: 'Share Single',
+            limit: { hookUrl: 'https://hook.example/single' }
+          }
+        });
+        const shareDouble = await repo.create({
+          data: {
+            shareId: 'share\\\\1',
+            teamId,
+            tmbId,
+            appId,
+            type: PublishChannelEnum.share,
+            name: 'Share Double',
+            limit: { hookUrl: 'https://hook.example/double' }
+          }
+        });
+        const shareSpaced = await repo.create({
+          data: {
+            shareId: 'share\\1 ',
+            teamId,
+            tmbId,
+            appId,
+            type: PublishChannelEnum.share,
+            name: 'Share Spaced',
+            limit: { hookUrl: 'https://hook.example/spaced' }
+          }
+        });
+
+        const wxSingle = await repo.create({
+          data: {
+            shareId: 'wx\\1',
+            teamId,
+            tmbId,
+            appId,
+            type: PublishChannelEnum.wechat,
+            name: 'Wechat Single',
+            app: {
+              status: 'online',
+              token: 'tok\\1',
+              baseUrl: 'https://wx.example/a\\b',
+              loginTime: '2026-12-19\\01',
+              syncBuf: 'buf\\1',
+              qrAttemptId: 'qr\\confirm',
+              bindingId: 'bind\\other'
+            }
+          }
+        });
+        const wxDouble = await repo.create({
+          data: {
+            shareId: 'wx\\\\1',
+            teamId,
+            tmbId,
+            appId,
+            type: PublishChannelEnum.wechat,
+            name: 'Wechat Double',
+            app: {
+              status: 'online',
+              token: 'tok\\\\1',
+              baseUrl: 'https://wx.example/a\\\\b',
+              loginTime: '2026-12-19\\\\01',
+              syncBuf: 'buf\\\\1',
+              qrAttemptId: 'qr\\already',
+              bindingId: 'qr\\already'
+            }
+          }
+        });
+        const wxSpaced = await repo.create({
+          data: {
+            shareId: 'wx\\1 ',
+            teamId,
+            tmbId,
+            appId,
+            type: PublishChannelEnum.wechat,
+            name: 'Wechat Spaced',
+            app: {
+              status: 'online',
+              token: 'tok\\1 ',
+              baseUrl: 'https://wx.example/a\\b ',
+              loginTime: '2026-12-19\\01 ',
+              syncBuf: 'buf\\1 '
+            }
+          }
+        });
+
+        await runInTransaction(
+          async (tx) => {
+            const txExec = getOceanBaseExecutor({ tx });
+            const origMode =
+              (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txExec))
+                .rows[0]?.mode ?? '';
+            await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+              txExec
+            );
+            try {
+              // share_id 等值与 IN 查询
+              expect(
+                (
+                  await repo.findByShareIdAndType({
+                    shareId: 'share\\1',
+                    type: PublishChannelEnum.share,
+                    tx
+                  })
+                )?._id
+              ).toBe(shareSingle._id);
+              expect(
+                (
+                  await repo.findByShareIdAndType({
+                    shareId: 'share\\\\1',
+                    type: PublishChannelEnum.share,
+                    tx
+                  })
+                )?._id
+              ).toBe(shareDouble._id);
+              expect(
+                (
+                  await repo.findByShareIdAndType({
+                    shareId: 'share\\1 ',
+                    type: PublishChannelEnum.share,
+                    tx
+                  })
+                )?._id
+              ).toBe(shareSpaced._id);
+              expect(
+                (await repo.findPublicShareMetaByShareId({ shareId: 'share\\1', tx }))?._id
+              ).toBe(shareSingle._id);
+              expect(await repo.findHookUrlByShareId({ shareId: 'share\\1', tx })).toBe(
+                'https://hook.example/single'
+              );
+              expect(await repo.findHookUrlByShareId({ shareId: 'share\\\\1', tx })).toBe(
+                'https://hook.example/double'
+              );
+              expect(
+                (
+                  await repo.findPublishSourceRefsByShareIds({
+                    shareIds: ['share\\1', 'share\\1 '],
+                    tx
+                  })
+                )
+                  .map((row) => row._id)
+                  .sort()
+              ).toEqual([shareSingle._id, shareSpaced._id].sort());
+              expect(
+                await repo.incrementUsagePointsByShareId({
+                  shareId: 'share\\1',
+                  delta: 3,
+                  tx
+                })
+              ).toBe(true);
+              expect(
+                (
+                  await repo.findByShareIdAndType({
+                    shareId: 'share\\1',
+                    type: PublishChannelEnum.share,
+                    tx
+                  })
+                )?.usagePoints
+              ).toBe(3);
+              expect(
+                (
+                  await repo.findByShareIdAndType({
+                    shareId: 'share\\\\1',
+                    type: PublishChannelEnum.share,
+                    tx
+                  })
+                )?.usagePoints
+              ).toBe(0);
+
+              // wechat_token / baseUrl / loginTime / syncBuf / qrAttemptId / bindingId 精确匹配
+              expect((await repo.findActiveWechatByShareId({ shareId: 'wx\\1', tx }))?._id).toBe(
+                wxSingle._id
+              );
+              expect(await repo.existsActiveWechatByShareId({ shareId: 'wx\\\\1', tx })).toBe(true);
+              expect(
+                await repo.existsWechatCursorBinding({
+                  shareId: 'wx\\1',
+                  binding: {
+                    token: 'tok\\1',
+                    baseUrl: 'https://wx.example/a\\b',
+                    loginTime: '2026-12-19\\01'
+                  },
+                  expectedSyncBuf: 'buf\\1',
+                  tx
+                })
+              ).toBe(true);
+              expect(
+                await repo.existsWechatCursorBinding({
+                  shareId: 'wx\\1',
+                  binding: {
+                    token: 'tok\\\\1',
+                    baseUrl: 'https://wx.example/a\\b',
+                    loginTime: '2026-12-19\\01'
+                  },
+                  expectedSyncBuf: 'buf\\1',
+                  tx
+                })
+              ).toBe(false);
+              expect(
+                await repo.existsWechatCursorBinding({
+                  shareId: 'wx\\1',
+                  binding: {
+                    token: 'tok\\1 ',
+                    baseUrl: 'https://wx.example/a\\b',
+                    loginTime: '2026-12-19\\01'
+                  },
+                  expectedSyncBuf: 'buf\\1',
+                  tx
+                })
+              ).toBe(false);
+              expect(
+                await repo.existsWechatCursorBinding({
+                  shareId: 'wx\\\\1',
+                  binding: {
+                    token: 'tok\\\\1',
+                    baseUrl: 'https://wx.example/a\\\\b',
+                    loginTime: '2026-12-19\\\\01'
+                  },
+                  expectedSyncBuf: 'buf\\\\1',
+                  tx
+                })
+              ).toBe(true);
+              expect(
+                await repo.existsWechatCursorBinding({
+                  shareId: 'wx\\1 ',
+                  binding: {
+                    token: 'tok\\1 ',
+                    baseUrl: 'https://wx.example/a\\b ',
+                    loginTime: '2026-12-19\\01 '
+                  },
+                  expectedSyncBuf: 'buf\\1 ',
+                  tx
+                })
+              ).toBe(true);
+
+              expect(
+                await repo.advanceWechatSyncBuf({
+                  shareId: 'wx\\1',
+                  binding: {
+                    token: 'tok\\1',
+                    baseUrl: 'https://wx.example/a\\b',
+                    loginTime: '2026-12-19\\01'
+                  },
+                  expectedSyncBuf: 'buf\\1',
+                  nextSyncBuf: 'buf-next',
+                  tx
+                })
+              ).toBe(true);
+              expect(
+                await repo.markWechatPollingError({
+                  shareId: 'wx\\1 ',
+                  binding: {
+                    token: 'tok\\1 ',
+                    baseUrl: 'https://wx.example/a\\b ',
+                    loginTime: '2026-12-19\\01 '
+                  },
+                  lastError: WechatConnectionErrorSchema.enum.request_failed,
+                  tx
+                })
+              ).toBe(true);
+              expect(
+                await repo.existsWechatCursorBinding({
+                  shareId: 'wx\\\\1',
+                  binding: {
+                    token: 'tok\\\\1',
+                    baseUrl: 'https://wx.example/a\\\\b',
+                    loginTime: '2026-12-19\\\\01'
+                  },
+                  expectedSyncBuf: 'buf\\\\1',
+                  tx
+                })
+              ).toBe(true);
+
+              // confirmWechatBinding: confirmed 与 already_confirmed（独立预置行验证 WHERE 绑定免疫 NO_BACKSLASH_ESCAPES）
+              expect(
+                await repo.confirmWechatBinding({
+                  id: wxSingle._id,
+                  teamId,
+                  data: {
+                    attemptId: 'qr\\confirm',
+                    token: 'tok-confirmed',
+                    baseUrl: 'https://wx.example/confirmed',
+                    accountId: 'acc-1',
+                    userId: 'usr-1',
+                    loginTime: '2026-12-20T00:00:00.000Z'
+                  },
+                  tx
+                })
+              ).toBe('confirmed');
+              expect(
+                await repo.confirmWechatBinding({
+                  id: wxDouble._id,
+                  teamId,
+                  data: {
+                    attemptId: 'qr\\already',
+                    token: 'tok-ignored',
+                    baseUrl: 'https://wx.example/ignored',
+                    accountId: 'acc-2',
+                    userId: 'usr-2',
+                    loginTime: '2026-12-20T00:00:00.000Z'
+                  },
+                  tx
+                })
+              ).toBe('already_confirmed');
+              expect(
+                await repo.confirmWechatBinding({
+                  id: wxSpaced._id,
+                  teamId,
+                  data: {
+                    attemptId: 'qr\\\\missing',
+                    token: 'tok-ignored',
+                    baseUrl: 'https://wx.example/ignored',
+                    accountId: 'acc-3',
+                    userId: 'usr-3',
+                    loginTime: '2026-12-20T00:00:00.000Z'
+                  },
+                  tx
+                })
+              ).toBe('expired');
+            } finally {
+              await sql`SET SESSION sql_mode = ${origMode}`.execute(txExec);
+            }
+          },
+          { repos: [OutLinkRepoToken] }
+        );
+      });
     });
   }
 });

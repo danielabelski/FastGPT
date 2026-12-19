@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AppTemplateRepoToken } from '@fastgpt/dal/db/repos/appTemplate/repo';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
-import { DbConfigurationError } from '@fastgpt/dal/db/errors';
 import { createMockOceanBaseKysely } from '@fastgpt/dal/testing';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
 import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
@@ -42,7 +41,7 @@ describe('AppTemplateData hybrid-mode & default Mongo transaction routing', () =
     configureDalRuntime({ dialect: 'mongo' });
   });
 
-  it('runs non-S3 mutations on OceanBase in hybrid mode and fails closed before callback for managed S3 avatars', async () => {
+  it('runs both non-S3 and managed-S3 mutations on OceanBase now that S3TtlRepoToken supports OceanBase', async () => {
     const mockOb = createMockOceanBaseKysely((query) => {
       const normalized = query.sql.trim().toLowerCase();
       if (normalized.startsWith('select')) {
@@ -74,24 +73,13 @@ describe('AppTemplateData hybrid-mode & default Mongo transaction routing', () =
     await service.deleteType('category-demo');
     expect(oceanBaseTxSpy).toHaveBeenCalledTimes(4);
 
-    // 2. 携带托管 S3 头像的 create 必须在回调执行前 fail-closed 拒绝混用 OceanBase 与 Mongo-only S3TtlRepository
-    const txCountBeforeReject = oceanBaseTxSpy.mock.calls.length;
-    await expect(service.create(createBaseTemplateInput(MANAGED_AVATAR))).rejects.toSatisfy(
-      (error: unknown) =>
-        error instanceof DbConfigurationError && /Cannot mix .*S3TtlRepository/.test(error.message)
-    );
-    expect(oceanBaseTxSpy).toHaveBeenCalledTimes(txCountBeforeReject);
+    // 2. PR OB-2 (#9139) 合入后 S3TtlRepoToken 已支持 OceanBase，携带托管 S3 头像的 create/update 均在同一 OceanBase 事务内完成
+    const txCountBeforeManaged = oceanBaseTxSpy.mock.calls.length;
+    await service.create(createBaseTemplateInput(MANAGED_AVATAR));
+    await service.update({ templateId: 'commercial-s3', avatar: MANAGED_AVATAR });
+    expect(oceanBaseTxSpy).toHaveBeenCalledTimes(txCountBeforeManaged + 2);
 
-    // 3. update（新头像为托管 S3 key）同样在回调执行前 fail-closed 拒绝
-    await expect(
-      service.update({ templateId: 'commercial-s3', avatar: MANAGED_AVATAR })
-    ).rejects.toSatisfy(
-      (error: unknown) =>
-        error instanceof DbConfigurationError && /Cannot mix .*S3TtlRepository/.test(error.message)
-    );
-    expect(oceanBaseTxSpy).toHaveBeenCalledTimes(txCountBeforeReject);
-
-    // 4. update（旧头像为托管 S3 key）与 delete（旧头像为托管 S3 key）同样 fail-closed 拒绝
+    // 3. update（旧头像为托管 S3 key）与 delete（旧头像为托管 S3 key）同样走 OceanBase 事务完成
     const managedMockOb = createMockOceanBaseKysely((query) => {
       const normalized = query.sql.trim().toLowerCase();
       if (normalized.startsWith('select')) {
@@ -121,17 +109,9 @@ describe('AppTemplateData hybrid-mode & default Mongo transaction routing', () =
     });
     const managedService = new AppTemplateData();
 
-    await expect(
-      managedService.update({ templateId: 'commercial-s3-old', avatar: '' })
-    ).rejects.toSatisfy(
-      (error: unknown) =>
-        error instanceof DbConfigurationError && /Cannot mix .*S3TtlRepository/.test(error.message)
-    );
-    await expect(managedService.delete('commercial-s3-old')).rejects.toSatisfy(
-      (error: unknown) =>
-        error instanceof DbConfigurationError && /Cannot mix .*S3TtlRepository/.test(error.message)
-    );
-    expect(managedTxSpy).not.toHaveBeenCalled();
+    await managedService.update({ templateId: 'commercial-s3-old', avatar: '' });
+    await managedService.delete('commercial-s3-old');
+    expect(managedTxSpy).toHaveBeenCalledTimes(2);
 
     // 确认单仓储 token 工厂仍绑定 OceanBase
     expect(AppTemplateRepoToken.resolveFactory('oceanbase')).toBeTypeOf('function');

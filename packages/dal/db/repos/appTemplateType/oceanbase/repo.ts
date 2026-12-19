@@ -1,8 +1,9 @@
+import { sql, type RawBuilder, type SqlBool } from 'kysely';
 import z from 'zod';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { hashStr } from '@fastgpt/global/common/string/tools';
 import { optionalNullToUndefined } from '@fastgpt/global/common/zod';
-import { OceanBaseRepositoryBase, sqlOceanBaseBinaryEquals } from '../../../oceanbase/base';
+import { OceanBaseRepositoryBase, sqlOceanBaseBinary } from '../../../oceanbase/base';
 import { clampQueryLimit } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
 import {
@@ -20,6 +21,9 @@ import {
   type AppTemplateTypeDatabase,
   type AppTemplateTypeOceanBaseRow
 } from './table';
+
+const sqlTypeIdBinaryEquals = (value: string): RawBuilder<SqlBool> =>
+  sql<SqlBool>`CAST(${sql.ref('type_id')} AS BINARY) = ${sqlOceanBaseBinary(value)}`;
 
 const AppTemplateTypeRawOrderReadSchema = AppTemplateTypeReadSchema.extend({
   typeOrder: optionalNullToUndefined(z.number())
@@ -129,7 +133,7 @@ export class OceanBaseAppTemplateTypeRepository
       .selectFrom(AppTemplateTypeTableName)
       .select(['_id', 'type_id', 'type_name', 'type_order'])
       .where('type_id_hash', '=', hashStr(input.typeId))
-      .where(sqlOceanBaseBinaryEquals('type_id', input.typeId))
+      .where(sqlTypeIdBinaryEquals(input.typeId))
       .limit(1)
       .executeTakeFirst();
 
@@ -161,7 +165,7 @@ export class OceanBaseAppTemplateTypeRepository
         .selectFrom(AppTemplateTypeTableName)
         .select(['_id', 'type_id', 'type_name', 'type_order'])
         .where('type_id_hash', '=', hashStr(parsed.typeId))
-        .where(sqlOceanBaseBinaryEquals('type_id', parsed.typeId))
+        .where(sqlTypeIdBinaryEquals(parsed.typeId))
         .limit(1)
         .executeTakeFirstOrThrow();
 
@@ -184,7 +188,7 @@ export class OceanBaseAppTemplateTypeRepository
             .updateTable(AppTemplateTypeTableName)
             .set({ type_order: item.typeOrder })
             .where('type_id_hash', '=', hashStr(item.typeId))
-            .where(sqlOceanBaseBinaryEquals('type_id', item.typeId))
+            .where(sqlTypeIdBinaryEquals(item.typeId))
             .executeTakeFirst();
         }
       }
@@ -198,7 +202,7 @@ export class OceanBaseAppTemplateTypeRepository
     const result = await executor
       .deleteFrom(AppTemplateTypeTableName)
       .where('type_id_hash', '=', hashStr(input.typeId))
-      .where(sqlOceanBaseBinaryEquals('type_id', input.typeId))
+      .where(sqlTypeIdBinaryEquals(input.typeId))
       .executeTakeFirst();
 
     return Number(result.numDeletedRows ?? 0n);

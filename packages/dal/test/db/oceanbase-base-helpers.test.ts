@@ -35,8 +35,6 @@ import {
   sqlCaseInsensitiveContains,
   sqlLikeWithEscape,
   sqlOceanBaseBinary,
-  sqlOceanBaseBinaryEquals,
-  sqlOceanBaseBinaryNotEquals,
   sqlOceanBaseUtf8Bin
 } from '@fastgpt/dal/db/oceanbase/base';
 import { closeDbRuntime, configureDbRuntime, DbRuntime } from '@fastgpt/dal/db/runtime';
@@ -1150,27 +1148,24 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
     }
   });
 
-  it('validates and compiles OceanBase binary comparison helpers safely', () => {
-    expect(() => sqlOceanBaseBinaryEquals('   ', 'abc')).toThrow(RangeError);
-    expect(() => sqlOceanBaseBinaryEquals('a..b', 'abc')).toThrow(RangeError);
-    expect(() => sqlOceanBaseBinaryNotEquals('.col', 'abc')).toThrow(RangeError);
-
+  it('binds UTF-8 and binary literals as Buffers to stay immune to NO_BACKSLASH_ESCAPES and trailing spaces', () => {
     const { db } = createMockOceanBaseKysely(() => ({ rows: [] }));
-    const eqSql = db
-      .selectFrom('ob_helper_items')
-      .select('_id')
-      .where(sqlOceanBaseBinaryEquals('code', 'abc '))
-      .compile();
-    expect(eqSql.sql).toContain('CAST(`code` AS BINARY) = CAST(? AS BINARY)');
-    expect(eqSql.parameters).toEqual(['abc ']);
 
-    const neqSql = db
-      .selectFrom('ob_helper_items')
-      .select('_id')
-      .where(sqlOceanBaseBinaryNotEquals('t.code', ''))
-      .compile();
-    expect(neqSql.sql).toContain('CAST(`t`.`code` AS BINARY) != CAST(? AS BINARY)');
-    expect(neqSql.parameters).toEqual(['']);
+    const utf8BinSingle = sqlOceanBaseUtf8Bin('a\\b').compile(db);
+    expect(utf8BinSingle.sql).toBe('CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin');
+    expect(utf8BinSingle.parameters).toEqual([Buffer.from('a\\b', 'utf8')]);
+
+    const utf8BinDouble = sqlOceanBaseUtf8Bin('a\\\\b').compile(db);
+    expect(utf8BinDouble.sql).toBe('CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin');
+    expect(utf8BinDouble.parameters).toEqual([Buffer.from('a\\\\b', 'utf8')]);
+
+    const binarySingleSpaced = sqlOceanBaseBinary('a\\b ').compile(db);
+    expect(binarySingleSpaced.sql).toBe('CAST(? AS BINARY)');
+    expect(binarySingleSpaced.parameters).toEqual([Buffer.from('a\\b ', 'utf8')]);
+
+    const binaryDouble = sqlOceanBaseBinary('a\\\\b').compile(db);
+    expect(binaryDouble.sql).toBe('CAST(? AS BINARY)');
+    expect(binaryDouble.parameters).toEqual([Buffer.from('a\\\\b', 'utf8')]);
   });
 
   it('minimizes plain objects for create while preserving arrays and built-in non-plain objects', () => {
@@ -1646,6 +1641,69 @@ describe('@fastgpt/dal/db/oceanbase/base live OceanBase primitives', () => {
           digest: hashStr(sample)
         }))
       );
+
+      // 9. 实库验证 sqlOceanBaseUtf8Bin 与 sqlOceanBaseBinary 在 NO_BACKSLASH_ESCAPES 下区分单反斜杠、双反斜杠与尾随空格
+      await sql`DROP TABLE IF EXISTS \`ob_backslash_probe\``.execute(harness.db);
+      await sql`
+        CREATE TABLE \`ob_backslash_probe\` (
+          \`_id\` VARCHAR(24) NOT NULL,
+          \`code\` VARCHAR(64) NOT NULL,
+          \`label\` VARCHAR(32) NOT NULL,
+          PRIMARY KEY (\`_id\`),
+          KEY \`fg_ob0_bs_code\` (\`code\`)
+        ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+      `.execute(harness.db);
+      try {
+        await sql`
+          INSERT INTO \`ob_backslash_probe\` (\`_id\`, \`code\`, \`label\`)
+          VALUES
+            (${createEntityId()}, ${'a\\b'}, 'bs1'),
+            (${createEntityId()}, ${'a\\\\b'}, 'bs2'),
+            (${createEntityId()}, ${'a\\b '}, 'bs1sp')
+        `.execute(harness.db);
+        await harness.db.connection().execute(async (conn) => {
+          const origMode =
+            (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(conn)).rows[0]
+              ?.mode ?? '';
+          await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+            conn
+          );
+          try {
+            const matchUtf8Bin = async (target: string) => {
+              const rows = (
+                await sql<{ label: string }>`
+                  SELECT \`label\` FROM \`ob_backslash_probe\`
+                  WHERE \`code\` = ${sqlOceanBaseUtf8Bin(target)}
+                  ORDER BY \`label\` ASC
+                `.execute(conn)
+              ).rows;
+              return rows.map((row) => row.label);
+            };
+            const matchBinary = async (target: string) => {
+              const rows = (
+                await sql<{ label: string }>`
+                  SELECT \`label\` FROM \`ob_backslash_probe\`
+                  WHERE CAST(\`code\` AS BINARY) = ${sqlOceanBaseBinary(target)}
+                  ORDER BY \`label\` ASC
+                `.execute(conn)
+              ).rows;
+              return rows.map((row) => row.label);
+            };
+
+            // utf8mb4_bin 为 PAD SPACE，但 Buffer 绑定确保单/双反斜杠严格区分
+            expect(await matchUtf8Bin('a\\b')).toEqual(['bs1', 'bs1sp']);
+            expect(await matchUtf8Bin('a\\\\b')).toEqual(['bs2']);
+            // CAST(... AS BINARY) 同时区分单/双反斜杠与尾随空格
+            expect(await matchBinary('a\\b')).toEqual(['bs1']);
+            expect(await matchBinary('a\\\\b')).toEqual(['bs2']);
+            expect(await matchBinary('a\\b ')).toEqual(['bs1sp']);
+          } finally {
+            await sql`SET SESSION sql_mode = ${origMode}`.execute(conn);
+          }
+        });
+      } finally {
+        await sql`DROP TABLE IF EXISTS \`ob_backslash_probe\``.execute(harness.db);
+      }
     } finally {
       await harness.close();
     }

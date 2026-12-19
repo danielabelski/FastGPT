@@ -1092,6 +1092,78 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
         expect(listPlans[0]).toContain('SUBPLAN SCAN');
         expect(listPlans[0]).toContain('limit(100)');
       });
+
+      it('distinguishes single/double backslashes and trailing spaces under SeekDB NO_BACKSLASH_ESCAPES', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const tplSingle = await repo.create({
+          templateId: 'tpl\\single',
+          name: 'Tpl Single',
+          type: 'advanced',
+          tags: ['tag\\single'],
+          workflow: { nodes: [], edges: [] }
+        });
+        const tplDouble = await repo.create({
+          templateId: 'tpl\\\\double',
+          name: 'Tpl Double',
+          type: 'advanced',
+          tags: ['tag\\\\double'],
+          workflow: { nodes: [], edges: [] }
+        });
+        const tplSingleSpaced = await repo.create({
+          templateId: 'tpl\\single ',
+          name: 'Tpl Single Spaced',
+          type: 'advanced',
+          tags: ['tag\\single '],
+          workflow: { nodes: [], edges: [] }
+        });
+
+        await runInTransaction(
+          async (tx) => {
+            const txExec = getOceanBaseExecutor({ tx });
+            const origMode =
+              (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txExec))
+                .rows[0]?.mode ?? '';
+            await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+              txExec
+            );
+            try {
+              expect((await repo.findByTemplateId({ templateId: 'tpl\\single', tx }))?._id).toBe(
+                tplSingle._id
+              );
+              expect((await repo.findByTemplateId({ templateId: 'tpl\\\\double', tx }))?._id).toBe(
+                tplDouble._id
+              );
+              expect((await repo.findByTemplateId({ templateId: 'tpl\\single ', tx }))?._id).toBe(
+                tplSingleSpaced._id
+              );
+              expect(
+                (await repo.findMetaByTemplateId({ templateId: 'tpl\\single', tx }))?._id
+              ).toBe(tplSingle._id);
+
+              expect(await repo.deleteByTag({ tag: 'tag\\single', tx })).toBe(1);
+              expect(await repo.findByTemplateId({ templateId: 'tpl\\single', tx })).toBeNull();
+              expect((await repo.findByTemplateId({ templateId: 'tpl\\\\double', tx }))?._id).toBe(
+                tplDouble._id
+              );
+              expect((await repo.findByTemplateId({ templateId: 'tpl\\single ', tx }))?._id).toBe(
+                tplSingleSpaced._id
+              );
+
+              expect(
+                (await repo.deleteByTemplateId({ templateId: 'tpl\\\\double', tx }))?._id
+              ).toBe(tplDouble._id);
+              expect((await repo.deleteByTemplateId({ templateId: 'tpl\\single ', tx }))?._id).toBe(
+                tplSingleSpaced._id
+              );
+            } finally {
+              await sql`SET SESSION sql_mode = ${origMode}`.execute(txExec);
+            }
+          },
+          { repos: [AppTemplateRepoToken] }
+        );
+      });
     });
   }
 });

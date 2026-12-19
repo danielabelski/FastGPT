@@ -219,23 +219,6 @@ export const sqlBitmaskClear = (column: string, mask: number): RawBuilder<number
   return sql<number>`(COALESCE(${sql.ref(validColumn)}, 0) & ~CAST(${validMask} AS UNSIGNED))`;
 };
 
-/**
- * SQL 字节级精确相等比较（规避 `utf8mb4_bin` 在 PAD SPACE 规则下忽略尾随空格）。
- * 业务侧仍需配合索引列或哈希列候选等值条件以确保命中索引。
- */
-export const sqlOceanBaseBinaryEquals = (column: string, value: string): RawBuilder<SqlBool> => {
-  const validColumn = assertOceanBaseIdentifier(column, 'binary comparison');
-  return sql<SqlBool>`CAST(${sql.ref(validColumn)} AS BINARY) = CAST(${value} AS BINARY)`;
-};
-
-/**
- * SQL 字节级精确不等比较（规避 `utf8mb4_bin` 在 PAD SPACE 规则下忽略尾随空格）。
- */
-export const sqlOceanBaseBinaryNotEquals = (column: string, value: string): RawBuilder<SqlBool> => {
-  const validColumn = assertOceanBaseIdentifier(column, 'binary comparison');
-  return sql<SqlBool>`CAST(${sql.ref(validColumn)} AS BINARY) != CAST(${value} AS BINARY)`;
-};
-
 const assertValidUpsertUpdateObject = (update: unknown): void => {
   if (typeof update !== 'object' || update === null || Array.isArray(update)) {
     throw new RangeError('upsertRow update payload must be a plain non-empty object');

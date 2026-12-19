@@ -1,11 +1,11 @@
-import type { Selectable } from 'kysely';
+import { sql, type RawBuilder, type Selectable, type SqlBool } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { hashStr } from '@fastgpt/global/common/string/tools';
 import {
   minimizeOceanBasePlainObjectForCreate,
   OceanBaseRepositoryBase,
   parseOceanBaseJsonColumn,
-  sqlOceanBaseBinaryEquals
+  sqlOceanBaseBinary
 } from '../../../oceanbase/base';
 import { clampQueryLimit } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
@@ -83,6 +83,9 @@ type AppTemplateJoinedRow = AppTemplateParentRow & { tag: string | null };
 const APP_TEMPLATE_TAG_DELETE_BATCH_SIZE = 500;
 const DEFAULT_APP_TEMPLATE_ORDER = -1;
 const EMPTY_JSON_ARRAY = '[]';
+
+const sqlBinaryEquals = (column: 'template_id' | 'tag', value: string): RawBuilder<SqlBool> =>
+  sql<SqlBool>`CAST(${sql.ref(column)} AS BINARY) = ${sqlOceanBaseBinary(value)}`;
 
 const toNullableBoolean = (value: number | boolean | null): boolean | null =>
   value === null ? null : Boolean(value);
@@ -364,7 +367,7 @@ export class OceanBaseAppTemplateRepository
           .selectFrom(AppTemplateTableName)
           .select(APP_TEMPLATE_FULL_COLUMNS)
           .where('template_id_hash', '=', templateIdHash)
-          .where(sqlOceanBaseBinaryEquals('template_id', input.templateId))
+          .where(sqlBinaryEquals('template_id', input.templateId))
           .limit(1)
           .as('p')
       )
@@ -393,7 +396,7 @@ export class OceanBaseAppTemplateRepository
       .selectFrom(AppTemplateTableName)
       .select(['_id', 'template_id', 'name', 'avatar'])
       .where('template_id_hash', '=', hashStr(input.templateId))
-      .where(sqlOceanBaseBinaryEquals('template_id', input.templateId))
+      .where(sqlBinaryEquals('template_id', input.templateId))
       .limit(1)
       .executeTakeFirst();
 
@@ -497,7 +500,7 @@ export class OceanBaseAppTemplateRepository
             .selectFrom(AppTemplateTableName)
             .select(['_id', 'template_id', 'name', 'avatar'])
             .where('template_id_hash', '=', hashStr(parsed.templateId))
-            .where(sqlOceanBaseBinaryEquals('template_id', parsed.templateId))
+            .where(sqlBinaryEquals('template_id', parsed.templateId))
             .orderBy('_id', 'asc')
             .limit(1)
       });
@@ -638,7 +641,7 @@ export class OceanBaseAppTemplateRepository
                 .selectFrom(AppTemplateTableName)
                 .select('_id')
                 .where('template_id_hash', '=', hashStr(item.templateId))
-                .where(sqlOceanBaseBinaryEquals('template_id', item.templateId))
+                .where(sqlBinaryEquals('template_id', item.templateId))
                 .orderBy('_id', 'asc')
                 .limit(1)
           });
@@ -699,7 +702,7 @@ export class OceanBaseAppTemplateRepository
                 .selectFrom(AppTemplateTableName)
                 .select('_id')
                 .where('template_id_hash', '=', hashStr(item.templateId))
-                .where(sqlOceanBaseBinaryEquals('template_id', item.templateId))
+                .where(sqlBinaryEquals('template_id', item.templateId))
                 .orderBy('_id', 'asc')
                 .limit(1)
           });
@@ -753,7 +756,7 @@ export class OceanBaseAppTemplateRepository
             .selectFrom(AppTemplateTableName)
             .select(['_id', 'template_id', 'name', 'avatar'])
             .where('template_id_hash', '=', hashStr(input.templateId))
-            .where(sqlOceanBaseBinaryEquals('template_id', input.templateId))
+            .where(sqlBinaryEquals('template_id', input.templateId))
             .orderBy('_id', 'asc')
             .limit(1)
       });
@@ -786,7 +789,7 @@ export class OceanBaseAppTemplateRepository
           .select('template_row_id')
           .distinct()
           .where('tag_hash', '=', tagHash)
-          .where(sqlOceanBaseBinaryEquals('tag', input.tag))
+          .where(sqlBinaryEquals('tag', input.tag))
           .orderBy('template_row_id', 'asc')
           .limit(APP_TEMPLATE_TAG_DELETE_BATCH_SIZE);
 
@@ -828,7 +831,7 @@ export class OceanBaseAppTemplateRepository
                 .distinct()
                 .where('template_row_id', 'in', lockedParentIds)
                 .where('tag_hash', '=', tagHash)
-                .where(sqlOceanBaseBinaryEquals('tag', input.tag))
+                .where(sqlBinaryEquals('tag', input.tag))
           });
           const verifiedIds = verifiedTagRows.map((row) => row.template_row_id);
 
