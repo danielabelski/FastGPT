@@ -1,14 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getMongoServerTime } from '@fastgpt/dal/db/testing';
+import { injectRepo } from '@fastgpt/dal/db/container';
+import { DbConfigurationError } from '@fastgpt/dal/db/errors';
+import { createMongoRuntimeDeps } from '@fastgpt/dal/db/mongo/runtime';
+import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
+import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
+import { TeamSubscriptionRepoToken } from '@fastgpt/dal/db/repos/teamSubscription/repo';
+import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
+import { closeDbRuntime, configureDbRuntime } from '@fastgpt/dal/db/runtime';
+import { createMockOceanBaseKysely, getMongoServerTime } from '@fastgpt/dal/testing';
+import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { hashStr } from '@fastgpt/global/common/string/tools';
+import { UserStatusEnum } from '@fastgpt/global/support/user/constant';
+import {
+  TeamMemberRoleEnum,
+  TeamMemberStatusEnum
+} from '@fastgpt/global/support/user/team/constant';
 import { connectionMongo } from '@fastgpt/service/common/mongo';
 import { clearTmpDataCollection, getTmpDataCollection } from '@test/utils/tmpDataFixture';
+import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
+import { getTestInstanceConfig } from '@test/utils/instanceConfigSnapshot';
 import { SystemConfigsTypeEnum } from '@fastgpt/global/common/system/config/constants';
 import {
   getCodeVerificationKey,
   getDataId,
   verification
 } from '@fastgpt/service/support/tmpData/verification';
+import { PasswordLoginFallbackTeamRequiredError } from '@fastgpt/service/support/user/account/login/service';
 import {
   consumeLoginVerification,
   createLoginChallenge,
@@ -307,5 +324,127 @@ describe('login verification service', () => {
     });
 
     await expect(resolveLoginVerification({ username: 'user@example.com' })).rejects.toThrow();
+  });
+
+  it('declares fallback team repos only when needed and retries TOCTOU cleanly in 2FA consumeLoginVerification', async () => {
+    getTestInstanceConfig().proEnv.teamMode = 'multi';
+    const userRepo = injectRepo(UserRepoToken);
+    const orphanUser = await userRepo.create({
+      data: {
+        username: 'orphan-2fa@example.com',
+        password: 'testpassword',
+        status: UserStatusEnum.active
+      }
+    });
+    const normalUser = await userRepo.create({
+      data: {
+        username: 'normal-2fa@example.com',
+        password: 'testpassword',
+        status: UserStatusEnum.active
+      }
+    });
+    const team = await injectRepo(TeamRepoToken).create({
+      data: { name: 'Normal 2FA Team', ownerId: normalUser._id }
+    });
+    const tmb = await injectRepo(TeamMemberRepoToken).create({
+      data: {
+        teamId: String(team._id),
+        userId: String(normalUser._id),
+        status: TeamMemberStatusEnum.active,
+        role: TeamMemberRoleEnum.owner
+      }
+    });
+    await userRepo.updateProfileById({
+      id: normalUser._id,
+      data: { lastLoginTmbId: String(tmb._id) }
+    });
+
+    const seedChallengeAndCode = async (userId: string, username: string, code = '123456') => {
+      const challenge = await createLoginChallenge({
+        userId,
+        username,
+        channel: 'email',
+        target: username,
+        language: 'zh-CN'
+      });
+      await verification.upsert({
+        scene: 'login',
+        type: 'code',
+        key: getCodeVerificationKey({ account: hashStr(challenge.challenge), code }),
+        data: { code, issueId: `issue-${username}` },
+        ttlPreset: 'medium'
+      });
+      return { challenge: challenge.challenge, code };
+    };
+
+    const mockOb = createMockOceanBaseKysely(() => ({ rows: [] }));
+    const oceanBaseTxSpy = vi.fn(async ({ execute }) => execute(mockOb.db));
+    const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
+    const { calls: txCalls, restore: restoreTxSpy } = spyOnRunInTransaction();
+
+    try {
+      await closeDbRuntime();
+      configureDbRuntime({
+        dialect: 'oceanbase',
+        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_login_2fa_boundary',
+        oceanBaseExecutorResolver: () => mockOb.db,
+        transactionRunner: oceanBaseTxSpy,
+        fallbackMongo: {
+          mainWriteUrl: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/fastgpt',
+          mongoModelBinder: mongoDeps.mongoModelBinder,
+          transactionRunner: mongoDeps.transactionRunner
+        }
+      });
+
+      // 1. 已有可用团队的用户在混合模式下正常通过二次验证且不含 TeamSubscriptionRepoToken。
+      const normalPair = await seedChallengeAndCode(String(normalUser._id), normalUser.username);
+      await expect(
+        consumeLoginVerification(normalPair, async ({ allowFallbackTeam }) => {
+          expect(allowFallbackTeam).toBe(false);
+          return 'normal-ok';
+        })
+      ).resolves.toBe('normal-ok');
+      expect(txCalls[0]?.repos).not.toContain(TeamSubscriptionRepoToken);
+      expect(oceanBaseTxSpy).not.toHaveBeenCalled();
+      expect(mockOb.queries).toHaveLength(0);
+
+      // 2. 无可用团队的非 root 多团队用户在混合模式下进入回调前 fail-closed，材料未消费、零 SQL。
+      const orphanPair = await seedChallengeAndCode(String(orphanUser._id), orphanUser.username);
+      const orphanHandler = vi.fn(async () => 'unreachable');
+      await expect(consumeLoginVerification(orphanPair, orphanHandler)).rejects.toThrow(
+        DbConfigurationError
+      );
+      expect(orphanHandler).not.toHaveBeenCalled();
+      expect(txCalls[1]?.callbackRan).toBe(false);
+      expect(txCalls[1]?.repos).toContain(TeamSubscriptionRepoToken);
+      expect(oceanBaseTxSpy).not.toHaveBeenCalled();
+      expect(mockOb.queries).toHaveLength(0);
+      await expect(getTmpDataCollection().countDocuments({})).resolves.toBe(2);
+
+      // 3. TOCTOU 复核：首轮预检有团队但回调内触发哨兵错误，回滚后升级完整建队仓储重试并在回调前拒绝。
+      const toctouPair = await seedChallengeAndCode(String(normalUser._id), normalUser.username);
+      const toctouStart = txCalls.length;
+      const toctouAttempts: boolean[] = [];
+      await expect(
+        consumeLoginVerification(toctouPair, async ({ allowFallbackTeam }) => {
+          toctouAttempts.push(allowFallbackTeam);
+          if (!allowFallbackTeam) {
+            throw new PasswordLoginFallbackTeamRequiredError();
+          }
+          return 'unreachable-retry';
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(toctouAttempts).toEqual([false]);
+      expect(txCalls.slice(toctouStart)).toHaveLength(2);
+      expect(txCalls[toctouStart]?.repos).not.toContain(TeamSubscriptionRepoToken);
+      expect(txCalls[toctouStart + 1]?.repos).toContain(TeamSubscriptionRepoToken);
+      expect(txCalls[toctouStart + 1]?.callbackRan).toBe(false);
+      expect(mockOb.queries).toHaveLength(0);
+      await expect(getTmpDataCollection().countDocuments({})).resolves.toBe(4);
+    } finally {
+      restoreTxSpy();
+      await closeDbRuntime();
+      configureDalRuntime({ dialect: 'mongo' });
+    }
   });
 });

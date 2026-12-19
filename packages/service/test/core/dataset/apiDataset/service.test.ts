@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DbConfigurationError } from '@fastgpt/dal/db/errors';
+import { DatasetCollectionTagRepoToken } from '@fastgpt/dal/db/repos/datasetCollectionTag/repo';
+import { DatasetCollectionTagV2RepoToken } from '@fastgpt/dal/db/repos/datasetCollectionTagV2/repo';
+import { UsageRepoToken } from '@fastgpt/dal/db/repos/usage/repo';
+import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
 import { closeDbRuntime, configureDbRuntime } from '@fastgpt/dal/db/runtime';
 import type { runInTransaction } from '@fastgpt/dal/db/transaction';
 import { createManagedDbSession } from '@fastgpt/dal/db/transaction';
@@ -1185,7 +1189,7 @@ describe('createApiDatasetCollection', () => {
   });
 
   describe('混合模式事务 repos 声明与标签快照', () => {
-    it('无标签导入走伴生 Mongo 且保留提交超时；带 V2/旧版标签时在回调前拒绝且零账单写入', async () => {
+    const createRuntimeSpies = () => {
       const mockOb = createMockOceanBaseKysely(() => ({ rows: [] }));
       const oceanBaseTxSpy = vi.fn(async ({ execute }) => execute(mockOb.db));
       const mongoTxSpy = vi.fn(async ({ execute }) => {
@@ -1212,48 +1216,110 @@ describe('createApiDatasetCollection', () => {
         }, options);
       });
 
+      return {
+        mockOb,
+        oceanBaseTxSpy,
+        mongoTxSpy,
+        capturedOptions,
+        getCallbackExecuted: () => callbackExecuted,
+        resetCallbackExecuted: () => {
+          callbackExecuted = false;
+        }
+      };
+    };
+
+    it('混合模式下无标签、V2 标签与旧版标签导入均含账单仓储并在回调前拒绝', async () => {
+      const state = createRuntimeSpies();
       try {
         await closeDbRuntime();
         configureDbRuntime({
           dialect: 'oceanbase',
           mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
-          oceanBaseExecutorResolver: () => mockOb.db,
-          transactionRunner: oceanBaseTxSpy,
+          oceanBaseExecutorResolver: () => state.mockOb.db,
+          transactionRunner: state.oceanBaseTxSpy,
           fallbackMongo: {
             mainWriteUrl: 'mongodb://127.0.0.1:27017/fastgpt',
-            transactionRunner: mongoTxSpy
+            transactionRunner: state.mongoTxSpy
           }
         });
 
-        await call({ apiFiles: [apiFile('tagless-file', 'file')] });
-        expect(callbackExecuted).toBe(true);
-        expect(mongoTxSpy).toHaveBeenCalledTimes(1);
-        expect(oceanBaseTxSpy).not.toHaveBeenCalled();
-        expect(capturedOptions[0]).toMatchObject({
-          timeoutMs: 5 * 60 * 1000,
-          timeoutScope: 'commit'
-        });
-        expect(mockCreateApiFileCollectionsBatch).toHaveBeenCalledTimes(1);
+        // 1. 无标签：基础仓储已包含 Usage/UsageItem（OceanBase），混合模式在回调前拒绝。
+        await expect(call({ apiFiles: [apiFile('tagless-file', 'file')] })).rejects.toThrow(
+          DbConfigurationError
+        );
+        expect(state.getCallbackExecuted()).toBe(false);
+        expect(mockCreateApiFileCollectionsBatch).not.toHaveBeenCalled();
+        expect(state.oceanBaseTxSpy).not.toHaveBeenCalled();
+        expect(state.mongoTxSpy).not.toHaveBeenCalled();
+        expect(state.capturedOptions.at(-1)?.repos).toEqual(
+          expect.arrayContaining([UsageRepoToken, UsageItemRepoToken])
+        );
+        expect(state.capturedOptions.at(-1)?.repos).not.toContain(DatasetCollectionTagV2RepoToken);
+        expect(state.capturedOptions.at(-1)?.repos).not.toContain(DatasetCollectionTagRepoToken);
 
-        callbackExecuted = false;
-        mockCreateApiFileCollectionsBatch.mockClear();
+        // 2. V2 对象标签：包含账单与 V2 标签仓储，不含旧版标签仓储。
+        state.resetCallbackExecuted();
         const objectTags = [{ tag: 'category', value: ['alpha'] }];
         await expect(
           call({ apiFiles: [apiFile('tagged-v2-file', 'file')], tags: objectTags })
         ).rejects.toThrow(DbConfigurationError);
-        expect(callbackExecuted).toBe(false);
+        expect(state.getCallbackExecuted()).toBe(false);
         expect(mockCreateApiFileCollectionsBatch).not.toHaveBeenCalled();
-        expect(oceanBaseTxSpy).not.toHaveBeenCalled();
-        expect(mongoTxSpy).toHaveBeenCalledTimes(1);
+        expect(state.oceanBaseTxSpy).not.toHaveBeenCalled();
+        expect(state.mongoTxSpy).not.toHaveBeenCalled();
+        expect(state.capturedOptions.at(-1)?.repos).toEqual(
+          expect.arrayContaining([
+            UsageRepoToken,
+            UsageItemRepoToken,
+            DatasetCollectionTagV2RepoToken
+          ])
+        );
+        expect(state.capturedOptions.at(-1)?.repos).not.toContain(DatasetCollectionTagRepoToken);
 
-        callbackExecuted = false;
+        // 3. 旧版字符串标签：包含账单、V2 标签与旧版标签仓储。
+        state.resetCallbackExecuted();
         await expect(
           call({ apiFiles: [apiFile('tagged-v1-file', 'file')], tags: ['legacy-tag'] })
         ).rejects.toThrow(DbConfigurationError);
-        expect(callbackExecuted).toBe(false);
+        expect(state.getCallbackExecuted()).toBe(false);
         expect(mockCreateApiFileCollectionsBatch).not.toHaveBeenCalled();
-        expect(oceanBaseTxSpy).not.toHaveBeenCalled();
-        expect(mongoTxSpy).toHaveBeenCalledTimes(1);
+        expect(state.oceanBaseTxSpy).not.toHaveBeenCalled();
+        expect(state.mongoTxSpy).not.toHaveBeenCalled();
+        expect(state.capturedOptions.at(-1)?.repos).toEqual(
+          expect.arrayContaining([
+            UsageRepoToken,
+            UsageItemRepoToken,
+            DatasetCollectionTagV2RepoToken,
+            DatasetCollectionTagRepoToken
+          ])
+        );
+      } finally {
+        await closeDbRuntime();
+      }
+    });
+
+    it('纯 Mongo 模式下无标签导入成功并保留 5 分钟 commit 超时', async () => {
+      const state = createRuntimeSpies();
+      try {
+        await closeDbRuntime();
+        configureDbRuntime({
+          dialect: 'mongo',
+          mainWriteUrl: 'mongodb://127.0.0.1:27017/fastgpt',
+          transactionRunner: state.mongoTxSpy
+        });
+
+        await call({ apiFiles: [apiFile('tagless-mongo-file', 'file')] });
+        expect(state.getCallbackExecuted()).toBe(true);
+        expect(state.mongoTxSpy).toHaveBeenCalledTimes(1);
+        expect(state.oceanBaseTxSpy).not.toHaveBeenCalled();
+        expect(state.capturedOptions[0]).toMatchObject({
+          timeoutMs: 5 * 60 * 1000,
+          timeoutScope: 'commit'
+        });
+        expect(state.capturedOptions[0]?.repos).toEqual(
+          expect.arrayContaining([UsageRepoToken, UsageItemRepoToken])
+        );
+        expect(mockCreateApiFileCollectionsBatch).toHaveBeenCalledTimes(1);
       } finally {
         await closeDbRuntime();
       }

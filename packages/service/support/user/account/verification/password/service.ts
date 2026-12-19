@@ -3,7 +3,11 @@ import { UserError } from '@fastgpt/global/common/error/utils';
 import { getNanoid } from '@fastgpt/global/common/string/tools';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import { UserRepoToken } from '@fastgpt/dal/db/repos/user/repo';
-import { verification, VerificationMaterialError } from '../../../../tmpData/verification';
+import {
+  verification,
+  VerificationMaterialError,
+  type VerificationConsumeContext
+} from '../../../../tmpData/verification';
 import { getPasswordLoginMinuteLimitCount } from '../../../../../common/system/constants';
 import {
   assertPasswordVerificationConsumeRateLimit,
@@ -91,34 +95,38 @@ export class PasswordVerificationService {
     });
 
     try {
-      return await this.dependencies.consumeInTransaction(
-        {
-          scene: params.purpose,
-          type: 'password',
-          key: params.username,
-          match: { preLoginCode: params.code }
-        },
-        async ({ tx }) => {
-          if (!tx) {
-            throw new Error('Verification transaction missing DbSession');
-          }
-          await params.beforeFindUserByCredentials?.({
-            username: params.username,
-            tx
-          });
-
-          const user = await this.dependencies.findUserByCredentials({
-            username: params.username,
-            password: params.password,
-            tx
-          });
-          if (!user) {
-            return Promise.reject(UserErrEnum.account_psw_error);
-          }
-
-          return handler({ user, tx });
+      const consumeParams = {
+        scene: params.purpose,
+        type: 'password' as const,
+        key: params.username,
+        match: { preLoginCode: params.code }
+      };
+      const consumeHandler = async ({ tx }: VerificationConsumeContext<'password'>) => {
+        if (!tx) {
+          throw new Error('Verification transaction missing DbSession');
         }
-      );
+        await params.beforeFindUserByCredentials?.({
+          username: params.username,
+          tx
+        });
+
+        const user = await this.dependencies.findUserByCredentials({
+          username: params.username,
+          password: params.password,
+          tx
+        });
+        if (!user) {
+          return Promise.reject(UserErrEnum.account_psw_error);
+        }
+
+        return handler({ user, tx });
+      };
+
+      return await (params.repos
+        ? this.dependencies.consumeInTransaction(consumeParams, consumeHandler, {
+            repos: params.repos
+          })
+        : this.dependencies.consumeInTransaction(consumeParams, consumeHandler));
     } catch (error) {
       if (error instanceof VerificationMaterialError) {
         return Promise.reject(new UserError(UserErrEnum.invalidVerificationCode));

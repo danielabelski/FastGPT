@@ -2,7 +2,7 @@ import { injectRepo } from '@fastgpt/dal/db/container';
 import { TmpDataRepoToken } from '@fastgpt/dal/db/repos/tmpData/repo';
 import type { TmpDataDataMatch } from '@fastgpt/dal/db/repos/tmpData/repo.type';
 import { runInTransaction } from '@fastgpt/dal/db/transaction';
-import type { DbSession } from '@fastgpt/dal/db/types';
+import type { DbSession, DialectAwareRepoToken } from '@fastgpt/dal/db/types';
 import {
   VerificationTtlSeconds,
   type AccountVerificationPurpose,
@@ -68,6 +68,11 @@ export type VerificationConsumeManyMaterialsFor<Types extends readonly Type[]> =
 export type VerificationConsumeManyContextFor<Types extends readonly Type[]> = {
   materials: VerificationConsumeManyMaterialsFor<Types>;
   tx: DbSession;
+};
+
+/** 消费验证材料时的事务仓储声明选项；未传入时保持 Mongo 事务兼容既有调用方。 */
+export type VerificationConsumeOptions = {
+  repos?: readonly DialectAwareRepoToken[];
 };
 
 export class VerificationMaterialError extends Error {
@@ -164,13 +169,16 @@ const toMaterialTupleFor = <Types extends readonly Type[]>(
 };
 
 /**
- * 在同一 Mongo 事务内消费多个互相绑定的验证材料。
+ * 在同一事务内消费多个互相绑定的验证材料。
  * 任一材料不存在、过期或已被并发请求消费，整个事务都会回滚。
  * params 与回调 materials 按位置逐位绑定类型，交换 params 顺序会在编译期报错。
+ * 显式传入 options.repos 时自动合入 TmpDataRepoToken 并交由运行时按仓储推导方言；
+ * 未传入时维持固定 Mongo 事务以兼容未声明依赖的既有调用方。
  */
 const consumeManyInTransaction = async <Types extends readonly Type[], R>(
   params: { [K in keyof Types]: VerificationConsumeParams<Types[K]> },
-  handler: (context: VerificationConsumeManyContextFor<Types>) => Promise<R>
+  handler: (context: VerificationConsumeManyContextFor<Types>) => Promise<R>,
+  options?: VerificationConsumeOptions
 ): Promise<R> =>
   runInTransaction(
     async (tx) => {
@@ -201,8 +209,13 @@ const consumeManyInTransaction = async <Types extends readonly Type[], R>(
 
       return result;
     },
-    // 回调可能操作 User/Team 等外域仓储，固定为 Mongo 事务。
-    { dialect: 'mongo', timeoutScope: 'commit' }
+    options?.repos
+      ? {
+          repos: Array.from(new Set([TmpDataRepoToken, ...options.repos])),
+          timeoutScope: 'commit'
+        }
+      : // 未显式声明时回调可能操作 User/Team 等外域仓储，固定为 Mongo 事务兼容旧调用方。
+        { dialect: 'mongo', timeoutScope: 'commit' }
   );
 
 /**
@@ -298,17 +311,21 @@ export const verification = {
     return results[0] ?? null;
   },
 
-  /** 在同一 Mongo 事务内读取材料、执行业务回调，并在回调成功后消费材料。 */
+  /** 在同一事务内读取材料、执行业务回调，并在回调成功后消费材料。 */
   consumeInTransaction: async <T extends Type, R>(
     params: VerificationConsumeParams<T>,
-    handler: (context: VerificationConsumeContext<T>) => Promise<R>
+    handler: (context: VerificationConsumeContext<T>) => Promise<R>,
+    options?: VerificationConsumeOptions
   ): Promise<R> => {
     // 显式声明单元素元组，保证 materials[0] 的类型与 params 绑定，无需断言。
-    return consumeManyInTransaction<[T], R>([params], async (ctx) =>
-      handler({
-        material: ctx.materials[0],
-        tx: ctx.tx
-      })
+    return consumeManyInTransaction<[T], R>(
+      [params],
+      async (ctx) =>
+        handler({
+          material: ctx.materials[0],
+          tx: ctx.tx
+        }),
+      options
     );
   },
 

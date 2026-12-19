@@ -4,9 +4,10 @@ import type {
   VerificationTtlPreset,
   VerificationType
 } from '@fastgpt/global/support/user/account/verification/type';
-import type { DbSession } from '@fastgpt/dal/db/types';
+import type { DbSession, DialectAwareRepoToken } from '@fastgpt/dal/db/types';
 import type {
   VerificationConsumeContext,
+  VerificationConsumeOptions,
   VerificationConsumeParams
 } from '../../../../tmpData/verification';
 
@@ -30,6 +31,8 @@ export type VerifyPasswordCredentialsParams = {
   purpose: PasswordVerificationPurpose;
   /** 在验证码材料确认后、密码查询前执行业务守卫。 */
   beforeFindUserByCredentials?: PasswordVerificationPreLookupHandler;
+  /** 业务回调实际访问的仓储集合；透传给底层验证事务用于方言路由与混合模式 fail-closed。 */
+  repos?: readonly DialectAwareRepoToken[];
 };
 
 export type PasswordVerificationPreLookupHandler = (params: {
@@ -65,6 +68,7 @@ export type PasswordVerificationDependencies = {
   }) => Promise<PasswordVerificationUser | null>;
   consumeInTransaction: <T extends VerificationType, R>(
     params: VerificationConsumeParams<T>,
-    handler: (context: VerificationConsumeContext<T>) => Promise<R>
+    handler: (context: VerificationConsumeContext<T>) => Promise<R>,
+    options?: VerificationConsumeOptions
   ) => Promise<R>;
 };

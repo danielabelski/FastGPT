@@ -10,8 +10,12 @@ import { NextAPI } from '@/service/middleware/entry';
 import {
   assertPasswordLoginUser,
   completePasswordLogin,
-  finishPasswordLogin
+  finishPasswordLogin,
+  PasswordLoginFallbackTeamRequiredError,
+  resolvePasswordLoginTxRepos,
+  runWithPasswordLoginFallbackRetry
 } from '@fastgpt/service/support/user/account/login/service';
+import type { DialectAwareRepoToken } from '@fastgpt/dal/db/types';
 import {
   createLoginChallenge,
   isLoginContactUsername,
@@ -50,17 +54,26 @@ async function handler(
   const userIdForLock = await injectRepo(UserRepoToken).findIdByUsername({ username });
   const userIdForPolicy = userIdForLock ?? undefined;
 
-  const runLogin = () =>
+  const runAttempt = ({
+    repos,
+    allowFallbackTeam,
+    policyUserId = userIdForPolicy
+  }: {
+    repos: readonly DialectAwareRepoToken[];
+    allowFallbackTeam: boolean;
+    policyUserId?: string;
+  }) =>
     passwordVerificationService.withVerifiedCredentials(
       {
         username,
         password,
         code,
         purpose: 'login',
+        repos,
         // 验证码材料先在事务内确认，再执行账号策略守卫；这样受限账号不会绕过
         // 登录频率限制和验证码门槛，同时不会通过密码正确性暴露账号分类。
         beforeFindUserByCredentials: ({ username, tx }) =>
-          assertUserPasswordAvailable(username, { userId: userIdForPolicy, tx })
+          assertUserPasswordAvailable(username, { userId: policyUserId, tx })
       },
       async ({ user, tx }) => {
         if (loginVerification?.status === 'supported') {
@@ -81,14 +94,53 @@ async function handler(
           username,
           language,
           fastgpt_sem,
+          allowFallbackTeam,
           tx
         });
       }
     );
 
-  const loginResult = userIdForLock
-    ? await withUserLock(userIdForLock, runLogin)
-    : await runLogin();
+  const loginResult = await (async () => {
+    if (loginVerification?.status === 'supported') {
+      const runChallenge = () =>
+        runAttempt({
+          repos: resolvePasswordLoginTxRepos({ includeFallbackTeam: false }),
+          allowFallbackTeam: false
+        });
+      return userIdForLock ? withUserLock(userIdForLock, runChallenge) : runChallenge();
+    }
+
+    if (userIdForLock) {
+      return withUserLock(userIdForLock, () =>
+        runWithPasswordLoginFallbackRetry({
+          userId: userIdForLock,
+          username,
+          runAttempt
+        })
+      );
+    }
+
+    // 预查未命中用户时先以不含建队仓储的集合尝试；若并发刚建号且需兜底建队，
+    // 事务回滚后补查 userId 并进入用户锁重试一次，避免绕过用户锁或误漏建队仓储声明。
+    try {
+      return await runAttempt({
+        repos: resolvePasswordLoginTxRepos({ includeFallbackTeam: false }),
+        allowFallbackTeam: false
+      });
+    } catch (error) {
+      if (!(error instanceof PasswordLoginFallbackTeamRequiredError)) {
+        throw error;
+      }
+      const retryUserId = await injectRepo(UserRepoToken).findIdByUsername({ username });
+      const runFallback = () =>
+        runAttempt({
+          repos: resolvePasswordLoginTxRepos({ includeFallbackTeam: true }),
+          allowFallbackTeam: true,
+          policyUserId: retryUserId ?? undefined
+        });
+      return retryUserId ? withUserLock(retryUserId, runFallback) : runFallback();
+    }
+  })();
 
   if ('status' in loginResult) {
     return loginResult;

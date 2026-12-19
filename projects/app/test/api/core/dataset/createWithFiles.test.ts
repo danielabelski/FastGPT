@@ -5,8 +5,17 @@ import handler from '@/pages/api/core/dataset/createWithFiles';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import { DbConfigurationError } from '@fastgpt/dal/db/errors';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
-import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
-import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
+import { createMongoRuntimeDeps } from '@fastgpt/dal/db/mongo/runtime';
+import {
+  closeDbRuntime,
+  configureDbRuntime,
+  getConfiguredDbRuntime
+} from '@fastgpt/dal/db/runtime';
+import {
+  createMockOceanBaseKysely,
+  createOceanBaseTestHarness,
+  type OceanBaseTestHarness
+} from '@fastgpt/dal/testing';
 import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { getCachedSystemModelHandle } from '@fastgpt/service/core/ai/model/catalog/cache';
@@ -25,6 +34,7 @@ import type {
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { S3PrivateBucket } from '@fastgpt/service/common/s3/buckets/private';
 import * as teamLimit from '@fastgpt/service/support/permission/teamLimit';
+import * as subUtils from '@fastgpt/service/support/wallet/sub/utils';
 import type { parseHeaderCertRet } from '@test/mocks/request';
 import { getFakeUsers } from '@test/datas/users';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
@@ -379,7 +389,11 @@ it('rejects a non-folder parent before creating a dataset with files', async () 
   ).toBe(0);
 });
 
-const s3TtlHybridTables = ['s3_ttls', ...HYBRID_AUTH_OCEANBASE_TABLES] as const;
+const s3TtlHybridTables = [
+  's3_ttls',
+  'team_subscriptions',
+  ...HYBRID_AUTH_OCEANBASE_TABLES
+] as const;
 const s3TtlHybridDdls = selectCoreOceanBaseDdls(s3TtlHybridTables);
 let sharedObHarness: OceanBaseTestHarness | undefined;
 let sharedObUrl: string | undefined;
@@ -397,6 +411,8 @@ const withHybridOceanBaseMongoRuntime = async (
   const mockDefaultGroup =
     !sharedObUrl && authTeamId ? await ensureHybridAuthDefaultGroup(authTeamId) : undefined;
   await closeDbRuntime();
+  let planStatusSpy: ReturnType<typeof vi.spyOn> | undefined;
+  let standPlanSpy: ReturnType<typeof vi.spyOn> | undefined;
   try {
     if (sharedObUrl) {
       configureDalRuntime({
@@ -408,7 +424,17 @@ const withHybridOceanBaseMongoRuntime = async (
         await ensureHybridAuthDefaultGroup(authTeamId);
       }
     } else {
+      // 无实库 URI 时隔离前置套餐读写与鉴权预读执行器，避免直连占位端口 127.0.0.1:2881 报 ECONNREFUSED。
       const authReadMockOb = createHybridAuthReadOnlyMockExecutor(mockDefaultGroup);
+      planStatusSpy = vi.spyOn(subUtils, 'getTeamPlanStatus').mockResolvedValue({
+        standard: undefined,
+        totalPoints: null,
+        usedPoints: null,
+        datasetMaxSize: null
+      });
+      standPlanSpy = vi.spyOn(subUtils, 'getTeamStandPlan').mockResolvedValue({
+        standard: undefined
+      });
       configureDalRuntime({
         dialect: 'oceanbase',
         mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_hybrid_boundary',
@@ -419,6 +445,8 @@ const withHybridOceanBaseMongoRuntime = async (
     }
     await fn();
   } finally {
+    planStatusSpy?.mockRestore();
+    standPlanSpy?.mockRestore();
     await restoreMongoRuntime();
   }
 };

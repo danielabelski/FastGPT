@@ -1,8 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { injectRepo } from '@fastgpt/dal/db/container';
+import { DbConfigurationError } from '@fastgpt/dal/db/errors';
+import { createMongoRuntimeDeps } from '@fastgpt/dal/db/mongo/runtime';
+import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
+import { TeamSubscriptionRepoToken } from '@fastgpt/dal/db/repos/teamSubscription/repo';
 import { TmpDataRepoToken } from '@fastgpt/dal/db/repos/tmpData/repo';
+import { closeDbRuntime, configureDbRuntime } from '@fastgpt/dal/db/runtime';
 import type { DbSession } from '@fastgpt/dal/db/types';
-import { getMongoServerTime } from '@fastgpt/dal/db/testing';
+import { createMockOceanBaseKysely, getMongoServerTime } from '@fastgpt/dal/testing';
+import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
+import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
 import { VerificationTtlSeconds } from '@fastgpt/global/support/user/account/verification/type';
 import { connectionMongo } from '@fastgpt/service/common/mongo';
 import {
@@ -637,5 +644,89 @@ describe('tmp data verification wrapper', () => {
         dataId: getDataId({ scene: 'register', type: 'code', key: 'user@example.com' })
       })
     ).resolves.toBe(0);
+  });
+
+  it('keeps mongo dialect by default and routes explicit repos with TmpDataRepoToken deduplicated', async () => {
+    const key = 'explicit-repos-material';
+    await verification.upsert({
+      scene: 'login',
+      type: 'password',
+      key,
+      data: { preLoginCode: '123456' },
+      ttlPreset: 'short'
+    });
+
+    const { calls: txCalls, restore: restoreTxSpy } = spyOnRunInTransaction();
+
+    try {
+      // 未传 options 时保持默认 Mongo 事务以兼容既有调用方。
+      await verification.consumeInTransaction(
+        {
+          scene: 'login',
+          type: 'password',
+          key,
+          match: { preLoginCode: '123456' }
+        },
+        async () => 'default-ok'
+      );
+      expect(txCalls[0]?.options).toEqual({ dialect: 'mongo', timeoutScope: 'commit' });
+
+      await verification.upsert({
+        scene: 'login',
+        type: 'password',
+        key,
+        data: { preLoginCode: '654321' },
+        ttlPreset: 'short'
+      });
+
+      const mockOb = createMockOceanBaseKysely(() => ({ rows: [] }));
+      const oceanBaseTxSpy = vi.fn(async ({ execute }) => execute(mockOb.db));
+      const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
+      await closeDbRuntime();
+      configureDbRuntime({
+        dialect: 'oceanbase',
+        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_verification_test',
+        oceanBaseExecutorResolver: () => mockOb.db,
+        transactionRunner: oceanBaseTxSpy,
+        fallbackMongo: {
+          mainWriteUrl: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/fastgpt',
+          mongoModelBinder: mongoDeps.mongoModelBinder,
+          transactionRunner: mongoDeps.transactionRunner
+        }
+      });
+
+      // 显式传入包含 OceanBase 仓储的集合时，混合模式必须在进入回调前 fail-closed 且零 SQL。
+      await expect(
+        verification.consumeInTransaction(
+          {
+            scene: 'login',
+            type: 'password',
+            key,
+            match: { preLoginCode: '654321' }
+          },
+          async () => 'unreachable',
+          { repos: [TmpDataRepoToken, TeamRepoToken, TeamSubscriptionRepoToken] }
+        )
+      ).rejects.toThrow(DbConfigurationError);
+
+      expect(txCalls[1]?.options).not.toHaveProperty('dialect');
+      expect(txCalls[1]?.repos).toEqual([
+        TmpDataRepoToken,
+        TeamRepoToken,
+        TeamSubscriptionRepoToken
+      ]);
+      expect(txCalls[1]?.callbackRan).toBe(false);
+      expect(oceanBaseTxSpy).not.toHaveBeenCalled();
+      expect(mockOb.queries).toHaveLength(0);
+      await expect(
+        getTmpDataCollection().findOne({
+          dataId: getDataId({ scene: 'login', type: 'password', key })
+        })
+      ).resolves.toMatchObject({ data: { preLoginCode: '654321' } });
+    } finally {
+      restoreTxSpy();
+      await closeDbRuntime();
+      configureDalRuntime({ dialect: 'mongo' });
+    }
   });
 });

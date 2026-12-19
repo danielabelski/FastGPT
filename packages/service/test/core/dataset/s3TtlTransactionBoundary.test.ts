@@ -10,8 +10,17 @@ import { DatasetSynonymMappingRepoToken } from '@fastgpt/dal/db/repos/datasetSyn
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { UsageRepoToken } from '@fastgpt/dal/db/repos/usage/repo';
 import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
-import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
-import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
+import { createMongoRuntimeDeps } from '@fastgpt/dal/db/mongo/runtime';
+import {
+  closeDbRuntime,
+  configureDbRuntime,
+  getConfiguredDbRuntime
+} from '@fastgpt/dal/db/runtime';
+import {
+  createMockOceanBaseKysely,
+  createOceanBaseTestHarness,
+  type OceanBaseTestHarness
+} from '@fastgpt/dal/testing';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { hashStr } from '@fastgpt/global/common/string/tools';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
@@ -53,6 +62,7 @@ import {
   resolveAppendDatasetIndexTrainingTxRepos
 } from '@fastgpt/service/core/dataset/training/orchestration';
 import { serviceEnv } from '@fastgpt/service/env';
+import * as subUtils from '@fastgpt/service/support/wallet/sub/utils';
 import { getFakeUsers } from '@test/datas/users';
 import { getModelTestDefaults } from '@test/modelCache';
 import { insertAppDoc } from '@test/utils/appFixture';
@@ -74,6 +84,8 @@ const restoreMongoRuntime = async () => {
 
 const withHybridOceanBaseMongoRuntime = async (fn: () => Promise<void>) => {
   await closeDbRuntime();
+  let planStatusSpy: ReturnType<typeof vi.spyOn> | undefined;
+  let standPlanSpy: ReturnType<typeof vi.spyOn> | undefined;
   try {
     if (sharedObUrl) {
       configureDalRuntime({
@@ -82,15 +94,34 @@ const withHybridOceanBaseMongoRuntime = async (fn: () => Promise<void>) => {
         requireLegacyMongo: true
       });
     } else {
-      configureDalRuntime({
+      // 无实库 URI 时隔离前置套餐读写与执行器解析，避免直连占位端口 127.0.0.1:2881 报 ECONNREFUSED。
+      const mockOb = createMockOceanBaseKysely(() => ({ rows: [] }));
+      const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
+      planStatusSpy = vi.spyOn(subUtils, 'getTeamPlanStatus').mockResolvedValue({
+        standard: undefined,
+        totalPoints: null,
+        usedPoints: null,
+        datasetMaxSize: null
+      });
+      standPlanSpy = vi.spyOn(subUtils, 'getTeamStandPlan').mockResolvedValue({
+        standard: undefined
+      });
+      configureDbRuntime({
         dialect: 'oceanbase',
         mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_hybrid_boundary',
-        requireLegacyMongo: true,
-        transactionRunner: async ({ execute }) => execute({ engine: 'oceanbase-hybrid' })
+        oceanBaseExecutorResolver: () => mockOb.db,
+        transactionRunner: async ({ execute }) => execute({ engine: 'oceanbase-hybrid' }),
+        fallbackMongo: {
+          mainWriteUrl: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/fastgpt',
+          mongoModelBinder: mongoDeps.mongoModelBinder,
+          transactionRunner: mongoDeps.transactionRunner
+        }
       });
     }
     await fn();
   } finally {
+    planStatusSpy?.mockRestore();
+    standPlanSpy?.mockRestore();
     await restoreMongoRuntime();
   }
 };

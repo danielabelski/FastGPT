@@ -30,6 +30,7 @@ import {
 import { maskAccount } from '../../utils';
 import type { DbSession } from '@fastgpt/dal/db/types';
 import { withUserLock } from '../../../lock';
+import { runWithPasswordLoginFallbackRetry } from '../service';
 
 export type LoginChallengeMaterial = VerificationMaterial<'loginChallenge'>;
 
@@ -46,6 +47,7 @@ type CreateLoginChallengeParams = {
 type LoginVerificationHandler<T> = (params: {
   challenge: LoginChallengeMaterial;
   tx: DbSession;
+  allowFallbackTeam: boolean;
 }) => Promise<T>;
 
 const LOGIN_CHALLENGE_TTL_PRESET = 'medium' as const;
@@ -207,7 +209,8 @@ export const sendLoginVerificationCode = async ({
 };
 
 /**
- * 在同一 Mongo 事务中消费登录 Challenge 和 Pro 创建的邮箱或短信验证码。
+ * 在同一事务中消费登录 Challenge 和 Pro 创建的邮箱或短信验证码。
+ * 锁内按可用团队预判是否声明兜底建队仓储，遇到 TOCTOU 时回滚并升级仓储集合重试一次；
  * 验证码错误、Challenge 过期或并发重复提交均不会消费任何一份有效材料。
  */
 export const consumeLoginVerification = async <T>(
@@ -223,30 +226,37 @@ export const consumeLoginVerification = async <T>(
 
   try {
     return await withUserLock(material.userId, () =>
-      verification.consumeManyInTransaction(
-        [
-          {
-            scene: 'login',
-            type: 'loginChallenge',
-            key: challengeHash
-          },
-          {
-            scene: 'login',
-            type: 'code',
-            key: getCodeVerificationKey({ account: challengeHash, code }),
-            match: { code: code.toLowerCase() }
-          }
-        ],
-        async ({ materials, tx }) => {
-          if (!tx) {
-            throw new Error('Login verification transaction missing DbSession');
-          }
-          return handler({
-            challenge: materials[0],
-            tx
-          });
-        }
-      )
+      runWithPasswordLoginFallbackRetry({
+        userId: material.userId,
+        username: material.username,
+        runAttempt: ({ repos, allowFallbackTeam }) =>
+          verification.consumeManyInTransaction(
+            [
+              {
+                scene: 'login',
+                type: 'loginChallenge',
+                key: challengeHash
+              },
+              {
+                scene: 'login',
+                type: 'code',
+                key: getCodeVerificationKey({ account: challengeHash, code }),
+                match: { code: code.toLowerCase() }
+              }
+            ],
+            async ({ materials, tx }) => {
+              if (!tx) {
+                throw new Error('Login verification transaction missing DbSession');
+              }
+              return handler({
+                challenge: materials[0],
+                tx,
+                allowFallbackTeam
+              });
+            },
+            { repos }
+          )
+      })
     );
   } catch (error) {
     if (error instanceof VerificationMaterialError) {

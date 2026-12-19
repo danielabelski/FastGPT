@@ -25,28 +25,32 @@ async function handler(
     bodySchema: LoginVerificationVerifyBodySchema
   }).body;
 
-  const loginResult = await consumeLoginVerification(body, async ({ challenge, tx }) => {
-    const user = await getPasswordLoginUser({
-      userId: challenge.userId,
-      tx
-    });
-
-    // Challenge 是服务端登录上下文；用户被删除、串用或数据不一致时不得继续登录。
-    if (String(user._id) !== challenge.userId || user.username !== challenge.username) {
-      throw new UserError(UserErrEnum.invalidVerificationCode);
-    }
-
-    return {
-      ...(await completePasswordLogin({
-        user,
-        username: challenge.username,
-        language: challenge.language,
-        fastgpt_sem: challenge.fastgpt_sem,
+  const loginResult = await consumeLoginVerification(
+    body,
+    async ({ challenge, tx, allowFallbackTeam }) => {
+      const user = await getPasswordLoginUser({
+        userId: challenge.userId,
         tx
-      })),
-      username: challenge.username
-    };
-  });
+      });
+
+      // Challenge 是服务端登录上下文；用户被删除、串用或数据不一致时不得继续登录。
+      if (String(user._id) !== challenge.userId || user.username !== challenge.username) {
+        throw new UserError(UserErrEnum.invalidVerificationCode);
+      }
+
+      return {
+        ...(await completePasswordLogin({
+          user,
+          username: challenge.username,
+          language: challenge.language,
+          fastgpt_sem: challenge.fastgpt_sem,
+          allowFallbackTeam,
+          tx
+        })),
+        username: challenge.username
+      };
+    }
+  );
 
   return LoginSuccessResponseSchema.parse(
     await finishPasswordLogin({
