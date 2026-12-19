@@ -32,6 +32,7 @@ import {
 } from '../../../mongo/query';
 import type { DbRuntime } from '../../../runtime';
 import type { DbReadOptions, DbSession, DbWriteOptions } from '../../../types';
+import { assertUniqueTeamCollaboratorTargets } from '../../_shared/resourcePermission';
 import {
   ResourcePermissionCollaboratorIdWriteSchema,
   ResourcePermissionCollaboratorResourceItemReadSchema,
@@ -1145,15 +1146,19 @@ export class MongoResourcePermissionRepository
     }
 
     const teamOid = this.oid(EntityIdStringSchema.parse(teamId));
-    const docs = collaborators.map((collaborator) => {
-      const parsed = ResourcePermissionCollaboratorWriteSchema.parse(collaborator);
-      return this.buildInsertDoc({
+    const parsedCollaborators = collaborators.map((collaborator) =>
+      ResourcePermissionCollaboratorWriteSchema.parse(collaborator)
+    );
+    // 在删除旧团队快照前按归一化主体判重，与 OceanBase fg_rp_uniq_res_clb 保持一致。
+    assertUniqueTeamCollaboratorTargets(parsedCollaborators);
+    const docs = parsedCollaborators.map((parsed) =>
+      this.buildInsertDoc({
         teamOid,
         resourceType: PerResourceTypeEnum.team,
         collaborator: resolveCollaboratorField(parsed),
         permission: parsed.permission
-      });
-    });
+      })
+    );
 
     await this.deleteManyCount(
       {
@@ -1593,14 +1598,9 @@ export class MongoResourcePermissionRepository
     const collectTeamIds = async (filter: FilterQuery<ResourcePermissionMongoDoc>) => {
       // 使用聚合 $group 替代 distinct()，兼容 MongoDB 多文档事务并避免单结果集 16MB 限制。
       const rows = await this.model
-        .aggregate<{ _id: unknown }>(
-          [
-            { $match: filter },
-            { $project: { _id: 0, teamId: 1 } },
-            { $group: { _id: '$teamId' } }
-          ],
-          readOpts
-        )
+        .aggregate<{
+          _id: unknown;
+        }>([{ $match: filter }, { $project: { _id: 0, teamId: 1 } }, { $group: { _id: '$teamId' } }], readOpts)
         .exec();
       return toUniqueEntityIds(
         rows.map((row) => (row._id !== null && row._id !== undefined ? String(row._id) : undefined))

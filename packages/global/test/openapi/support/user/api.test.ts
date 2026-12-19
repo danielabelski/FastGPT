@@ -40,6 +40,7 @@ import {
   UpdateTeamCollaboratorBodySchema,
   UpdateTeamCollaboratorOneBodySchema
 } from '@fastgpt/global/openapi/support/user/team/collaborator/api';
+import { CollaboratorUpdateListSchema } from '@fastgpt/global/support/permission/collaborator.schema';
 import {
   AcceptInvitationWithMemberNameBodySchema,
   CreateInvitationLinkBodySchema,
@@ -675,6 +676,57 @@ describe('support user OpenAPI contracts', () => {
         ]
       }).success
     ).toBe(false);
+  });
+
+  it('rejects duplicate collaborator targets across case variants while distinguishing principal types', () => {
+    const duplicateCases = [
+      [
+        { tmbId: objectId.toLowerCase(), permission: 1 },
+        { tmbId: objectId.toUpperCase(), permission: 2 }
+      ],
+      [
+        { groupId: secondObjectId.toLowerCase(), permission: 1 },
+        { groupId: secondObjectId.toUpperCase(), permission: 2 }
+      ],
+      [
+        { orgId: thirdObjectId.toLowerCase(), permission: 1 },
+        { orgId: thirdObjectId.toUpperCase(), permission: 2 }
+      ]
+    ];
+
+    for (const collaborators of duplicateCases) {
+      const listResult = CollaboratorUpdateListSchema.safeParse(collaborators);
+      expect(listResult.success).toBe(false);
+      if (!listResult.success) {
+        expect(listResult.error.issues).toEqual([
+          expect.objectContaining({
+            code: 'custom',
+            path: [1],
+            message: 'The collaborator target must be unique'
+          })
+        ]);
+      }
+
+      const bodyResult = UpdateTeamCollaboratorBodySchema.safeParse({ collaborators });
+      expect(bodyResult.success).toBe(false);
+      if (!bodyResult.success) {
+        expect(bodyResult.error.issues).toEqual([
+          expect.objectContaining({
+            code: 'custom',
+            path: ['collaborators', 1],
+            message: 'The collaborator target must be unique'
+          })
+        ]);
+      }
+    }
+
+    expect(
+      CollaboratorUpdateListSchema.safeParse([
+        { tmbId: objectId.toLowerCase(), permission: 1 },
+        { groupId: objectId.toUpperCase(), permission: 2 },
+        { orgId: objectId.toLowerCase(), permission: 4 }
+      ]).success
+    ).toBe(true);
   });
 
   it('accepts the root organization value for team member filtering', () => {

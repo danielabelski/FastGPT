@@ -31,6 +31,7 @@ import {
 import { clampQueryLimit } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
 import type { DbReadOptions, DbSession, DbWriteOptions } from '../../../types';
+import { assertUniqueTeamCollaboratorTargets } from '../../_shared/resourcePermission';
 import {
   ResourcePermissionCollaboratorIdWriteSchema,
   ResourcePermissionCollaboratorResourceItemReadSchema,
@@ -1373,15 +1374,19 @@ export class OceanBaseResourcePermissionRepository
       );
     }
     const normalizedTeamId = EntityIdStringSchema.parse(teamId);
-    const rows = collaborators.map((collaborator) => {
-      const parsed = ResourcePermissionCollaboratorWriteSchema.parse(collaborator);
-      return this.buildInsertRow({
+    const parsedCollaborators = collaborators.map((collaborator) =>
+      ResourcePermissionCollaboratorWriteSchema.parse(collaborator)
+    );
+    // 在开启写入/删除旧团队快照前按归一化主体判重，与 MongoDB 统一在删除前抛 DbUniqueConflictError。
+    assertUniqueTeamCollaboratorTargets(parsedCollaborators);
+    const rows = parsedCollaborators.map((parsed) =>
+      this.buildInsertRow({
         teamId: normalizedTeamId,
         resourceType: PerResourceTypeEnumValue.team,
         collaborator: resolveCollaboratorPrincipal(parsed),
         permission: parsed.permission
-      });
-    });
+      })
+    );
 
     await writeTx.run(async (executor, activeTx) => {
       await executor

@@ -7,7 +7,8 @@ import {
   DbRecordCorruptedError,
   DbTransactionConflictError,
   DbTransactionOutcomeUnknownError,
-  DbUniqueConflictError
+  DbUniqueConflictError,
+  isDbUniqueConflictError
 } from '@fastgpt/dal/db/errors';
 import { getOceanBaseExecutor } from '@fastgpt/dal/db/oceanbase/base';
 import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
@@ -1696,6 +1697,109 @@ describe.each(
       await oppositeTx.dispose('aborted');
       await logTx.dispose('aborted');
     }
+  });
+
+  it('rejects duplicate collaborator targets (including case variants) before deleting the existing team snapshot in replaceTeam', async () => {
+    const teamId = createEntityId();
+    const existingTmb = createEntityId();
+    const duplicateTmb = createEntityId();
+    const duplicateGroup = createEntityId();
+    const duplicateOrg = createEntityId();
+    const sharedPrincipalId = createEntityId();
+
+    await runInTransaction(
+      async (tx) => {
+        await repo.replaceTeam({
+          teamId,
+          collaborators: [{ tmbId: existingTmb, permission: WriteRoleVal }],
+          tx
+        });
+      },
+      { repos: [ResourcePermissionRepoToken] }
+    );
+
+    const duplicateCases = [
+      [
+        { tmbId: duplicateTmb.toLowerCase(), permission: ReadRoleVal },
+        { tmbId: duplicateTmb.toUpperCase(), permission: WriteRoleVal }
+      ],
+      [
+        { groupId: duplicateGroup.toLowerCase(), permission: ReadRoleVal },
+        { groupId: duplicateGroup.toUpperCase(), permission: WriteRoleVal }
+      ],
+      [
+        { orgId: duplicateOrg.toLowerCase(), permission: ReadRoleVal },
+        { orgId: duplicateOrg.toUpperCase(), permission: WriteRoleVal }
+      ]
+    ] as const;
+
+    for (const collaborators of duplicateCases) {
+      let caught: unknown;
+      await runInTransaction(
+        async (tx) => {
+          try {
+            await repo.replaceTeam({
+              teamId,
+              collaborators,
+              tx
+            });
+          } catch (error) {
+            caught = error;
+          }
+        },
+        { repos: [ResourcePermissionRepoToken] }
+      );
+
+      expect(isDbUniqueConflictError(caught)).toBe(true);
+      expect(caught).toBeInstanceOf(DbUniqueConflictError);
+      expect(caught).toMatchObject({
+        table: 'resource_permissions',
+        constraint: 'fg_rp_uniq_res_clb',
+        message: 'Duplicate collaborator target in team permission snapshot'
+      });
+
+      // 即使事务内吞掉异常并提交，删除前拦截也确保原团队快照未被清空或覆写。
+      const snapshotAfterDuplicate = await repo.findByResource({
+        teamId,
+        resourceType: PerResourceTypeEnum.team
+      });
+      expect(snapshotAfterDuplicate).toHaveLength(1);
+      expect(snapshotAfterDuplicate[0]).toMatchObject({
+        teamId,
+        resourceType: PerResourceTypeEnum.team,
+        tmbId: existingTmb,
+        permission: WriteRoleVal
+      });
+    }
+
+    // 同一 24-hex ID 分属不同协作者主体类型时互不冲突。
+    await runInTransaction(
+      async (tx) => {
+        await repo.replaceTeam({
+          teamId,
+          collaborators: [
+            { tmbId: sharedPrincipalId.toLowerCase(), permission: ReadRoleVal },
+            { groupId: sharedPrincipalId.toUpperCase(), permission: WriteRoleVal },
+            { orgId: sharedPrincipalId.toLowerCase(), permission: ManageRoleVal }
+          ],
+          tx
+        });
+      },
+      { repos: [ResourcePermissionRepoToken] }
+    );
+
+    const distinctPrincipals = await repo.findByResource({
+      teamId,
+      resourceType: PerResourceTypeEnum.team
+    });
+    expect(distinctPrincipals).toHaveLength(3);
+    expect(distinctPrincipals).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ tmbId: sharedPrincipalId, permission: ReadRoleVal }),
+        expect.objectContaining({ groupId: sharedPrincipalId, permission: WriteRoleVal }),
+        expect.objectContaining({ orgId: sharedPrincipalId, permission: ManageRoleVal })
+      ])
+    );
   });
 });
 
