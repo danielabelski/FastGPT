@@ -284,3 +284,92 @@ describe('PasswordVerificationService.withVerifiedCredentials', () => {
     expect(dependencies.findUserByCredentials).not.toHaveBeenCalled();
   });
 });
+
+describe('PasswordVerificationService.assertConsumeFrequency & consumeVerifiedCredentials', () => {
+  it('checks rate limit once via assertConsumeFrequency while allowing transactional retries via consumeVerifiedCredentials', async () => {
+    const calls: string[] = [];
+    const dependencies = createDependencies({
+      assertConsumeFrequency: vi.fn(async () => {
+        calls.push('limit');
+      }),
+      consumeInTransaction: vi.fn(async (_params, handler) => {
+        calls.push('consume');
+        return handler({
+          material: { preLoginCode: 'ABC123' },
+          tx: createMockTx()
+        });
+      }),
+      findUserByCredentials: vi.fn(async () => {
+        calls.push('password');
+        return createMockUser();
+      })
+    });
+    const service = new PasswordVerificationService(dependencies);
+
+    await service.assertConsumeFrequency({
+      username: 'test@example.com',
+      purpose: 'login'
+    });
+    await service.consumeVerifiedCredentials(
+      {
+        username: 'test@example.com',
+        password: 'hashed-password',
+        code: 'ABC123',
+        purpose: 'login'
+      },
+      async () => 'attempt-1'
+    );
+    await service.consumeVerifiedCredentials(
+      {
+        username: 'test@example.com',
+        password: 'hashed-password',
+        code: 'ABC123',
+        purpose: 'login'
+      },
+      async () => 'attempt-2'
+    );
+
+    expect(calls).toEqual(['limit', 'consume', 'password', 'consume', 'password']);
+    expect(dependencies.assertConsumeFrequency).toHaveBeenCalledTimes(1);
+    expect(dependencies.assertConsumeFrequency).toHaveBeenCalledWith({
+      account: 'test@example.com',
+      scene: 'login'
+    });
+    expect(dependencies.consumeInTransaction).toHaveBeenCalledTimes(2);
+  });
+
+  it('propagates rate limit rejection from assertConsumeFrequency', async () => {
+    const dependencies = createDependencies({
+      assertConsumeFrequency: vi.fn(async () => Promise.reject(new Error('rate limited')))
+    });
+    const service = new PasswordVerificationService(dependencies);
+
+    await expect(
+      service.assertConsumeFrequency({
+        username: 'test@example.com',
+        purpose: 'login'
+      })
+    ).rejects.toThrow('rate limited');
+    expect(dependencies.consumeInTransaction).not.toHaveBeenCalled();
+  });
+
+  it('maps VerificationMaterialError to invalidVerificationCode inside consumeVerifiedCredentials', async () => {
+    const dependencies = createDependencies({
+      consumeInTransaction: vi.fn(async () => Promise.reject(new VerificationMaterialError()))
+    });
+    const service = new PasswordVerificationService(dependencies);
+
+    await expect(
+      service.consumeVerifiedCredentials(
+        {
+          username: 'test@example.com',
+          password: 'hashed-password',
+          code: 'invalid',
+          purpose: 'login'
+        },
+        async () => 'unreachable'
+      )
+    ).rejects.toMatchObject({ message: UserErrEnum.invalidVerificationCode });
+    expect(dependencies.assertConsumeFrequency).not.toHaveBeenCalled();
+  });
+});

@@ -10,17 +10,8 @@ import { DatasetSynonymMappingRepoToken } from '@fastgpt/dal/db/repos/datasetSyn
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { UsageRepoToken } from '@fastgpt/dal/db/repos/usage/repo';
 import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
-import { createMongoRuntimeDeps } from '@fastgpt/dal/db/mongo/runtime';
-import {
-  closeDbRuntime,
-  configureDbRuntime,
-  getConfiguredDbRuntime
-} from '@fastgpt/dal/db/runtime';
-import {
-  createMockOceanBaseKysely,
-  createOceanBaseTestHarness,
-  type OceanBaseTestHarness
-} from '@fastgpt/dal/testing';
+import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
+import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { hashStr } from '@fastgpt/global/common/string/tools';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
@@ -62,13 +53,16 @@ import {
   resolveAppendDatasetIndexTrainingTxRepos
 } from '@fastgpt/service/core/dataset/training/orchestration';
 import { serviceEnv } from '@fastgpt/service/env';
-import * as subUtils from '@fastgpt/service/support/wallet/sub/utils';
 import { getFakeUsers } from '@test/datas/users';
 import { getModelTestDefaults } from '@test/modelCache';
 import { insertAppDoc } from '@test/utils/appFixture';
 import { countChatItemDocs } from '@test/utils/chatItemFixture';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
 import { countDatasetDataDocs, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
+import {
+  restoreMongoDalRuntime,
+  withHybridOceanBaseMongoRuntime as runHybridOceanBaseMongoRuntime
+} from '@test/utils/hybridOceanBaseRuntime';
 
 const s3TtlHarnessTables = ['s3_ttls', 'team_subscriptions', 'usages', 'usage_items'] as const;
 const s3TtlDdls = coreOceanBaseDdls.filter((ddl) =>
@@ -77,54 +71,8 @@ const s3TtlDdls = coreOceanBaseDdls.filter((ddl) =>
 let sharedObHarness: OceanBaseTestHarness | undefined;
 let sharedObUrl: string | undefined;
 
-const restoreMongoRuntime = async () => {
-  await closeDbRuntime();
-  configureDalRuntime({ dialect: 'mongo' });
-};
-
-const withHybridOceanBaseMongoRuntime = async (fn: () => Promise<void>) => {
-  await closeDbRuntime();
-  let planStatusSpy: ReturnType<typeof vi.spyOn> | undefined;
-  let standPlanSpy: ReturnType<typeof vi.spyOn> | undefined;
-  try {
-    if (sharedObUrl) {
-      configureDalRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: sharedObUrl,
-        requireLegacyMongo: true
-      });
-    } else {
-      // 无实库 URI 时隔离前置套餐读写与执行器解析，避免直连占位端口 127.0.0.1:2881 报 ECONNREFUSED。
-      const mockOb = createMockOceanBaseKysely(() => ({ rows: [] }));
-      const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
-      planStatusSpy = vi.spyOn(subUtils, 'getTeamPlanStatus').mockResolvedValue({
-        standard: undefined,
-        totalPoints: null,
-        usedPoints: null,
-        datasetMaxSize: null
-      });
-      standPlanSpy = vi.spyOn(subUtils, 'getTeamStandPlan').mockResolvedValue({
-        standard: undefined
-      });
-      configureDbRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_hybrid_boundary',
-        oceanBaseExecutorResolver: () => mockOb.db,
-        transactionRunner: async ({ execute }) => execute({ engine: 'oceanbase-hybrid' }),
-        fallbackMongo: {
-          mainWriteUrl: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/fastgpt',
-          mongoModelBinder: mongoDeps.mongoModelBinder,
-          transactionRunner: mongoDeps.transactionRunner
-        }
-      });
-    }
-    await fn();
-  } finally {
-    planStatusSpy?.mockRestore();
-    standPlanSpy?.mockRestore();
-    await restoreMongoRuntime();
-  }
-};
+const withHybridOceanBaseMongoRuntime = (fn: () => Promise<void>) =>
+  runHybridOceanBaseMongoRuntime({ oceanBaseUrl: sharedObUrl, fn });
 
 const createTestDataset = async () => {
   const { owner } = await getFakeUsers(1);
@@ -162,13 +110,13 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     const parsedUrl = new URL(obUri);
     parsedUrl.pathname = `/${row.db}`;
     sharedObUrl = parsedUrl.toString();
-    await restoreMongoRuntime();
+    await restoreMongoDalRuntime();
   }, 60_000);
 
   afterEach(async () => {
     vi.restoreAllMocks();
     if (getConfiguredDbRuntime()?.dialect !== 'mongo') {
-      await restoreMongoRuntime();
+      await restoreMongoDalRuntime();
     }
   });
 

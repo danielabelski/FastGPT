@@ -5,12 +5,15 @@ import type { LangEnum } from '@fastgpt/global/common/i18n/type';
 import type { FastGPTSemType } from '@fastgpt/global/support/marketing/type';
 import { isUserStatusAllowedForAuth } from '@fastgpt/global/support/user/utils';
 import { getUserDetail } from '../../controller';
-import { createUserLoginTeam, getTmbInfoByTmbId } from '../../team/controller';
+import { createUserLoginTeam } from '../../team/controller';
 import { getUserFallbackTeam } from '../../team/fallback';
 import { assertUserCanLogin } from '../cancellation/guard';
 import { injectRepo } from '@fastgpt/dal/db/container';
+import { AccountCancellationRepoToken } from '@fastgpt/dal/db/repos/accountCancellation/repo';
+import { GroupMemberRepoToken } from '@fastgpt/dal/db/repos/groupMember/repo';
 import { MemberGroupRepoToken } from '@fastgpt/dal/db/repos/memberGroup/repo';
 import { OrgRepoToken } from '@fastgpt/dal/db/repos/org/repo';
+import { OrgMemberRepoToken } from '@fastgpt/dal/db/repos/orgMember/repo';
 import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
 import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
@@ -40,19 +43,26 @@ import { isWecomExternalAccount } from '../password/service';
  */
 export type PasswordLoginUser = Omit<PasswordVerificationUser, 'password'>;
 
-const PASSWORD_LOGIN_BASE_TX_REPOS = [
+const PASSWORD_LOGIN_CHALLENGE_TX_REPOS = [
   TmpDataRepoToken,
   UserRepoToken,
   UserAccountRepoToken,
+  AccountCancellationRepoToken
+] as const satisfies readonly DialectAwareRepoToken[];
+
+const PASSWORD_LOGIN_BASE_TX_REPOS = [
+  ...PASSWORD_LOGIN_CHALLENGE_TX_REPOS,
   TeamRepoToken,
   TeamMemberRepoToken,
-  ResourcePermissionRepoToken
+  ResourcePermissionRepoToken,
+  GroupMemberRepoToken,
+  MemberGroupRepoToken,
+  OrgMemberRepoToken,
+  OrgRepoToken
 ] as const satisfies readonly DialectAwareRepoToken[];
 
 const PASSWORD_LOGIN_FALLBACK_TEAM_TX_REPOS = [
-  MemberGroupRepoToken,
-  TeamSubscriptionRepoToken,
-  OrgRepoToken
+  TeamSubscriptionRepoToken
 ] as const satisfies readonly DialectAwareRepoToken[];
 
 /**
@@ -66,19 +76,25 @@ export class PasswordLoginFallbackTeamRequiredError extends Error {
   }
 }
 
-/** 解析密码登录及二次验证事务实际触达的仓储集合；仅兜底建队分支包含团队订阅等建队仓储。 */
+/** 解析密码登录及二次验证事务实际触达的仓储集合；Challenge 阶段仅声明验证与账号校验仓储，仅兜底建队分支追加团队订阅。 */
 export const resolvePasswordLoginTxRepos = ({
-  includeFallbackTeam
+  includeFallbackTeam,
+  challengeOnly = false
 }: {
   includeFallbackTeam: boolean;
-}): readonly DialectAwareRepoToken[] =>
-  includeFallbackTeam
+  challengeOnly?: boolean;
+}): readonly DialectAwareRepoToken[] => {
+  if (challengeOnly) {
+    return PASSWORD_LOGIN_CHALLENGE_TX_REPOS;
+  }
+  return includeFallbackTeam
     ? [...PASSWORD_LOGIN_BASE_TX_REPOS, ...PASSWORD_LOGIN_FALLBACK_TEAM_TX_REPOS]
     : PASSWORD_LOGIN_BASE_TX_REPOS;
+};
 
 /**
- * 与 `getUserDetail` 保持同一可用团队判定口径，预判登录事务是否需要走兜底建队。
- * 仅非 root 且多团队模式在没有任何可用团队时返回 true，避免把已有团队的普通登录在混合模式一并拒绝。
+ * 以只读方式预判登录事务是否需要走兜底建队，避免在事务外调用 `getTmbInfoByTmbId` 触发默认成员组写入。
+ * 仅非 root 且多团队模式在没有任何可用团队时返回 true；最终可用性与建队决策仍在事务内复验。
  */
 export const needsPasswordLoginFallbackTeam = async ({
   userId,
@@ -94,10 +110,16 @@ export const needsPasswordLoginFallbackTeam = async ({
   if (!user) return false;
 
   if (user.lastLoginTmbId) {
-    try {
-      await getTmbInfoByTmbId({ tmbId: user.lastLoginTmbId });
-      return false;
-    } catch {}
+    const tmb = await injectRepo(TeamMemberRepoToken).findActiveOrPendingLeaveSessionById({
+      id: String(user.lastLoginTmbId),
+      allowPendingLeave: false
+    });
+    if (tmb) {
+      const team = await injectRepo(TeamRepoToken).findById({ id: tmb.teamId });
+      if (team && !team.deleteTime) {
+        return false;
+      }
+    }
   }
 
   const fallback = await getUserFallbackTeam({ userId });

@@ -5,17 +5,8 @@ import handler from '@/pages/api/core/dataset/createWithFiles';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import { DbConfigurationError } from '@fastgpt/dal/db/errors';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
-import { createMongoRuntimeDeps } from '@fastgpt/dal/db/mongo/runtime';
-import {
-  closeDbRuntime,
-  configureDbRuntime,
-  getConfiguredDbRuntime
-} from '@fastgpt/dal/db/runtime';
-import {
-  createMockOceanBaseKysely,
-  createOceanBaseTestHarness,
-  type OceanBaseTestHarness
-} from '@fastgpt/dal/testing';
+import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
+import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
 import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { getCachedSystemModelHandle } from '@fastgpt/service/core/ai/model/catalog/cache';
@@ -34,7 +25,6 @@ import type {
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { S3PrivateBucket } from '@fastgpt/service/common/s3/buckets/private';
 import * as teamLimit from '@fastgpt/service/support/permission/teamLimit';
-import * as subUtils from '@fastgpt/service/support/wallet/sub/utils';
 import type { parseHeaderCertRet } from '@test/mocks/request';
 import { getFakeUsers } from '@test/datas/users';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
@@ -44,6 +34,7 @@ import {
   HYBRID_AUTH_OCEANBASE_TABLES,
   selectCoreOceanBaseDdls
 } from '#fastgpt/app/test/utils/hybridAuthOceanBaseFixture';
+import { restoreMongoDalRuntime } from '@test/utils/hybridOceanBaseRuntime';
 import { Call } from '@test/utils/request';
 
 /** 授予团队成员创建知识库的团队权限。 */
@@ -398,11 +389,6 @@ const s3TtlHybridDdls = selectCoreOceanBaseDdls(s3TtlHybridTables);
 let sharedObHarness: OceanBaseTestHarness | undefined;
 let sharedObUrl: string | undefined;
 
-const restoreMongoRuntime = async () => {
-  await closeDbRuntime();
-  configureDalRuntime({ dialect: 'mongo' });
-};
-
 const withHybridOceanBaseMongoRuntime = async (
   fn: () => Promise<void>,
   options?: { authTeamId?: string }
@@ -447,7 +433,7 @@ const withHybridOceanBaseMongoRuntime = async (
   } finally {
     planStatusSpy?.mockRestore();
     standPlanSpy?.mockRestore();
-    await restoreMongoRuntime();
+    await restoreMongoDalRuntime();
   }
 };
 
@@ -466,13 +452,13 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
     const parsedUrl = new URL(obUri);
     parsedUrl.pathname = `/${row.db}`;
     sharedObUrl = parsedUrl.toString();
-    await restoreMongoRuntime();
+    await restoreMongoDalRuntime();
   }, 60_000);
 
   afterEach(async () => {
     vi.restoreAllMocks();
     if (getConfiguredDbRuntime()?.dialect !== 'mongo') {
-      await restoreMongoRuntime();
+      await restoreMongoDalRuntime();
     }
   });
 

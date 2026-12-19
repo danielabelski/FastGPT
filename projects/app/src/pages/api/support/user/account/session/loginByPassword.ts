@@ -63,7 +63,7 @@ async function handler(
     allowFallbackTeam: boolean;
     policyUserId?: string;
   }) =>
-    passwordVerificationService.withVerifiedCredentials(
+    passwordVerificationService.consumeVerifiedCredentials(
       {
         username,
         password,
@@ -100,11 +100,14 @@ async function handler(
       }
     );
 
+  // 请求级限频只扣减一次；后续 TOCTOU 兜底建队或补查 userId 重试仅重跑事务内校验。
+  await passwordVerificationService.assertConsumeFrequency({ username, purpose: 'login' });
+
   const loginResult = await (async () => {
     if (loginVerification?.status === 'supported') {
       const runChallenge = () =>
         runAttempt({
-          repos: resolvePasswordLoginTxRepos({ includeFallbackTeam: false }),
+          repos: resolvePasswordLoginTxRepos({ includeFallbackTeam: false, challengeOnly: true }),
           allowFallbackTeam: false
         });
       return userIdForLock ? withUserLock(userIdForLock, runChallenge) : runChallenge();

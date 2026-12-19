@@ -18,6 +18,7 @@ import type {
   IssuePreLoginCodeResult,
   PasswordVerificationDependencies,
   PasswordVerificationHandler,
+  PasswordVerificationPurpose,
   VerifyPasswordCredentialsParams
 } from './type';
 
@@ -84,16 +85,25 @@ export class PasswordVerificationService {
     return { code };
   }
 
-  /** 在同一事务内完成凭据校验、业务回调和预登录材料消费。 */
-  async withVerifiedCredentials<T>(
+  /** 校验当前逻辑请求的密码凭据消费频率；事务内部重试应放在该检查之后，避免重复扣减额度。 */
+  async assertConsumeFrequency({
+    username,
+    purpose
+  }: {
+    username: string;
+    purpose: PasswordVerificationPurpose;
+  }) {
+    await this.dependencies.assertConsumeFrequency({
+      account: username,
+      scene: purpose
+    });
+  }
+
+  /** 在同一事务内完成凭据校验、业务回调和预登录材料消费（不重复触发请求级限频）。 */
+  async consumeVerifiedCredentials<T>(
     params: VerifyPasswordCredentialsParams,
     handler: PasswordVerificationHandler<T>
   ) {
-    await this.dependencies.assertConsumeFrequency({
-      account: params.username,
-      scene: params.purpose
-    });
-
     try {
       const consumeParams = {
         scene: params.purpose,
@@ -133,6 +143,18 @@ export class PasswordVerificationService {
       }
       throw error;
     }
+  }
+
+  /** 在同一事务内完成凭据校验、业务回调和预登录材料消费。 */
+  async withVerifiedCredentials<T>(
+    params: VerifyPasswordCredentialsParams,
+    handler: PasswordVerificationHandler<T>
+  ) {
+    await this.assertConsumeFrequency({
+      username: params.username,
+      purpose: params.purpose
+    });
+    return this.consumeVerifiedCredentials(params, handler);
   }
 }
 

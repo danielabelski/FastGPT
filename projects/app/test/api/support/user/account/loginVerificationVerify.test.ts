@@ -3,8 +3,12 @@ import verifyApi from '@/pages/api/support/user/account/session/login/verificati
 import { injectRepo } from '@fastgpt/dal/db/container';
 import { DbConfigurationError } from '@fastgpt/dal/db/errors';
 import { createMongoRuntimeDeps } from '@fastgpt/dal/db/mongo/runtime';
+import { AccountCancellationRepoToken } from '@fastgpt/dal/db/repos/accountCancellation/repo';
+import { GroupMemberRepoToken } from '@fastgpt/dal/db/repos/groupMember/repo';
 import { MemberGroupRepoToken } from '@fastgpt/dal/db/repos/memberGroup/repo';
 import { OrgRepoToken } from '@fastgpt/dal/db/repos/org/repo';
+import { OrgMemberRepoToken } from '@fastgpt/dal/db/repos/orgMember/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
 import { TeamMemberRepoToken } from '@fastgpt/dal/db/repos/teamMember/repo';
 import { TeamSubscriptionRepoToken } from '@fastgpt/dal/db/repos/teamSubscription/repo';
@@ -25,6 +29,7 @@ import {
   getDataId,
   verification
 } from '@fastgpt/service/support/tmpData/verification';
+import { needsPasswordLoginFallbackTeam } from '@fastgpt/service/support/user/account/login/service';
 import { createLoginChallenge } from '@fastgpt/service/support/user/account/login/verification/service';
 import { initTeamFreePlan } from '@fastgpt/service/support/wallet/sub/utils';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
@@ -148,14 +153,32 @@ describe('login verification verify API hybrid boundary', () => {
     });
     const body = await seed2faChallenge({ userId: String(user._id), username: user.username });
 
+    // 预检阶段不应在事务外补写缺失的默认成员组。
+    await expect(
+      needsPasswordLoginFallbackTeam({ userId: String(user._id), username: user.username })
+    ).resolves.toBe(false);
+    await expect(
+      connectionMongo.connection
+        .collection('team_member_groups')
+        .countDocuments({ teamId: new Types.ObjectId(team._id) })
+    ).resolves.toBe(0);
+
     await withHybridRuntime(async ({ mockOb, oceanBaseTxSpy, txCalls }) => {
       const res = await Call(verifyApi, { body });
       expect(res.error).toBeUndefined();
       expect(res.code).toBe(200);
       expect(txCalls).toHaveLength(1);
+      expect(txCalls[0]?.repos).toEqual(
+        expect.arrayContaining([
+          GroupMemberRepoToken,
+          MemberGroupRepoToken,
+          OrgMemberRepoToken,
+          OrgRepoToken,
+          ResourcePermissionRepoToken,
+          AccountCancellationRepoToken
+        ])
+      );
       expect(txCalls[0]?.repos).not.toContain(TeamSubscriptionRepoToken);
-      expect(txCalls[0]?.repos).not.toContain(MemberGroupRepoToken);
-      expect(txCalls[0]?.repos).not.toContain(OrgRepoToken);
       expect(oceanBaseTxSpy).not.toHaveBeenCalled();
       expect(mockOb.queries).toHaveLength(0);
     });
