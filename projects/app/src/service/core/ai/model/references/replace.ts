@@ -1,4 +1,7 @@
 import { isDbTransactionOutcomeUnknownError } from '@fastgpt/dal/db/errors';
+import { AIModelRepoToken } from '@fastgpt/dal/db/repos/aiModel/repo';
+import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
+import { AppVersionRepoToken } from '@fastgpt/dal/db/repos/appVersion/repo';
 import { runInTransaction } from '@fastgpt/dal/db/transaction';
 import { UserConfigError } from '@fastgpt/global/common/error/utils';
 import { i18nT } from '@fastgpt/global/common/i18n/utils';
@@ -720,7 +723,7 @@ export const replacePublishedApp = async ({
               tx
             });
           },
-          { dialect: 'mongo' }
+          { repos: [AppRepoToken, AppVersionRepoToken, AIModelRepoToken] }
         );
         return { replacedReferences, skippedReferences };
       }
@@ -755,7 +758,7 @@ export const replacePublishedApp = async ({
             tx
           });
         },
-        { dialect: 'mongo' }
+        { repos: [AppRepoToken, AppVersionRepoToken, AIModelRepoToken] }
       );
       next.replacements.forEach(recordReplacement);
       await addAuditLog({

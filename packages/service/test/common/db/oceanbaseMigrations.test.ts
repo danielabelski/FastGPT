@@ -61,7 +61,8 @@ describe('@fastgpt/service/common/db/oceanbaseMigrations', () => {
         '20261215_0600_openapi_mcp_chat_pref',
         '20261215_0800_dataset_tags_synonyms',
         '20261215_1100_eval_sandbox',
-        '20261215_1300_cancel_group_org'
+        '20261215_1300_cancel_group_org',
+        '20261215_1700_app_core'
       ])
     );
     expect(report).toEqual({
@@ -97,5 +98,10 @@ describe('@fastgpt/service/common/db/oceanbaseMigrations', () => {
     expect(executedSql.some((s) => s.includes('`team_group_members`'))).toBe(true);
     expect(executedSql.some((s) => s.includes('`team_orgs`'))).toBe(true);
     expect(executedSql.some((s) => s.includes('`team_org_members`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`app_versions`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`app_version_resources`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`apps`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`app_ancestors`'))).toBe(true);
+    expect(executedSql.some((s) => s.includes('`app_model_issues`'))).toBe(true);
   });
 });
