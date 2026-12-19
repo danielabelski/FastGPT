@@ -860,23 +860,28 @@ const runCapturedOceanBaseExplains = async ({
   explainDb = db,
   run,
   selectOnly = false,
-  stripForUpdate = false
+  stripForUpdate = false,
+  includeTransactions = false
 }: {
   db: Kysely<any>;
   explainDb?: Kysely<any>;
   run: () => Promise<unknown>;
   selectOnly?: boolean;
   stripForUpdate?: boolean;
+  includeTransactions?: boolean;
 }): Promise<{
   queries: CompiledQuery[];
   entries: Array<{ sql: string; plan: string }>;
 }> => {
   const executor = db.getExecutor();
-  const originalDescriptor = Object.getOwnPropertyDescriptor(executor, 'executeQuery');
+  const target: object = includeTransactions
+    ? (Object.getPrototypeOf(executor) as object)
+    : executor;
+  const originalDescriptor = Object.getOwnPropertyDescriptor(target, 'executeQuery');
   const originalExecuteQuery = executor.executeQuery as (...args: unknown[]) => unknown;
   const captured: CompiledQuery[] = [];
 
-  Object.defineProperty(executor, 'executeQuery', {
+  Object.defineProperty(target, 'executeQuery', {
     value: function (this: unknown, compiledQuery: CompiledQuery, ...rest: unknown[]) {
       if (compiledQuery !== undefined) {
         captured.push(compiledQuery);
@@ -891,9 +896,9 @@ const runCapturedOceanBaseExplains = async ({
     await run();
   } finally {
     if (originalDescriptor !== undefined) {
-      Object.defineProperty(executor, 'executeQuery', originalDescriptor);
+      Object.defineProperty(target, 'executeQuery', originalDescriptor);
     } else {
-      Reflect.deleteProperty(executor, 'executeQuery');
+      Reflect.deleteProperty(target, 'executeQuery');
     }
   }
 
@@ -916,15 +921,18 @@ const runCapturedOceanBaseExplains = async ({
 /**
  * 捕获回调函数执行期间经指定 OceanBase Kysely 实例发出的全部编译后 SQL（含绑定参数），
  * 恢复原执行器后逐条执行 `EXPLAIN` 并返回 `{ sql, plan }[]`。
+ * 传 `includeTransactions: true` 时在原型层捕获事务执行器发出的 SQL（用于 `runInTransaction` 内部）。
  */
 export const explainCapturedOceanBaseQueries = async ({
   db,
-  run
+  run,
+  includeTransactions = false
 }: {
   db: Kysely<any>;
   run: () => Promise<unknown>;
+  includeTransactions?: boolean;
 }): Promise<Array<{ sql: string; plan: string }>> => {
-  const { entries } = await runCapturedOceanBaseExplains({ db, run });
+  const { entries } = await runCapturedOceanBaseExplains({ db, run, includeTransactions });
   return entries;
 };
 
