@@ -40,6 +40,7 @@ import {
   UpdateTeamCollaboratorBodySchema,
   UpdateTeamCollaboratorOneBodySchema
 } from '@fastgpt/global/openapi/support/user/team/collaborator/api';
+import { UpdateAppCollaboratorBodySchema } from '@fastgpt/global/openapi/support/permission/api';
 import { CollaboratorUpdateListSchema } from '@fastgpt/global/support/permission/collaborator.schema';
 import {
   AcceptInvitationWithMemberNameBodySchema,
@@ -678,7 +679,7 @@ describe('support user OpenAPI contracts', () => {
     ).toBe(false);
   });
 
-  it('rejects duplicate collaborator targets across case variants while distinguishing principal types', () => {
+  it('rejects duplicate collaborator targets across case variants and principal types', () => {
     const duplicateCases = [
       [
         { tmbId: objectId.toLowerCase(), permission: 1 },
@@ -691,6 +692,22 @@ describe('support user OpenAPI contracts', () => {
       [
         { orgId: thirdObjectId.toLowerCase(), permission: 1 },
         { orgId: thirdObjectId.toUpperCase(), permission: 2 }
+      ],
+      [
+        { tmbId: objectId.toLowerCase(), permission: 1 },
+        { groupId: objectId.toLowerCase(), permission: 2 }
+      ],
+      [
+        { tmbId: objectId.toLowerCase(), permission: 1 },
+        { groupId: objectId.toUpperCase(), permission: 2 }
+      ],
+      [
+        { groupId: secondObjectId.toLowerCase(), permission: 1 },
+        { orgId: secondObjectId.toLowerCase(), permission: 2 }
+      ],
+      [
+        { groupId: secondObjectId.toLowerCase(), permission: 1 },
+        { orgId: secondObjectId.toUpperCase(), permission: 2 }
       ]
     ];
 
@@ -707,10 +724,25 @@ describe('support user OpenAPI contracts', () => {
         ]);
       }
 
-      const bodyResult = UpdateTeamCollaboratorBodySchema.safeParse({ collaborators });
-      expect(bodyResult.success).toBe(false);
-      if (!bodyResult.success) {
-        expect(bodyResult.error.issues).toEqual([
+      const teamBodyResult = UpdateTeamCollaboratorBodySchema.safeParse({ collaborators });
+      expect(teamBodyResult.success).toBe(false);
+      if (!teamBodyResult.success) {
+        expect(teamBodyResult.error.issues).toEqual([
+          expect.objectContaining({
+            code: 'custom',
+            path: ['collaborators', 1],
+            message: 'The collaborator target must be unique'
+          })
+        ]);
+      }
+
+      const appBodyResult = UpdateAppCollaboratorBodySchema.safeParse({
+        appId: objectId,
+        collaborators
+      });
+      expect(appBodyResult.success).toBe(false);
+      if (!appBodyResult.success) {
+        expect(appBodyResult.error.issues).toEqual([
           expect.objectContaining({
             code: 'custom',
             path: ['collaborators', 1],
@@ -720,12 +752,17 @@ describe('support user OpenAPI contracts', () => {
       }
     }
 
+    const distinctCollaborators = [
+      { tmbId: objectId, permission: 1 },
+      { groupId: secondObjectId, permission: 2 },
+      { orgId: thirdObjectId, permission: 4 }
+    ];
+    expect(CollaboratorUpdateListSchema.safeParse(distinctCollaborators).success).toBe(true);
     expect(
-      CollaboratorUpdateListSchema.safeParse([
-        { tmbId: objectId.toLowerCase(), permission: 1 },
-        { groupId: objectId.toUpperCase(), permission: 2 },
-        { orgId: objectId.toLowerCase(), permission: 4 }
-      ]).success
+      UpdateAppCollaboratorBodySchema.safeParse({
+        appId: objectId,
+        collaborators: distinctCollaborators
+      }).success
     ).toBe(true);
   });
 

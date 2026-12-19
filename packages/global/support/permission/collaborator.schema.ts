@@ -49,18 +49,16 @@ export const CollaboratorUpdateListSchema = z
   .array(CollaboratorItemSchema)
   .min(1)
   .superRefine((collaborators, ctx) => {
-    const seenTargets = new Set<string>();
+    const seenIds = new Set<string>();
 
     collaborators.forEach((collaborator, index) => {
-      // 按主体类型与小写归一化 ID 判重，阻止同一 24-hex ObjectId 的大小写变体绕过入口校验。
-      const targetKey = collaborator.tmbId
-        ? `tmb:${collaborator.tmbId.toLowerCase()}`
-        : collaborator.groupId
-          ? `group:${collaborator.groupId.toLowerCase()}`
-          : collaborator.orgId
-            ? `org:${collaborator.orgId.toLowerCase()}`
-            : undefined;
-      if (!targetKey || seenTargets.has(targetKey)) {
+      // 保留既有裸 ID 跨类型互斥语义，仅按小写归一化判重，阻止同一 24-hex ObjectId 的大小写变体绕过入口校验。
+      const collaboratorId = (
+        collaborator.tmbId ??
+        collaborator.groupId ??
+        collaborator.orgId
+      )?.toLowerCase();
+      if (!collaboratorId || seenIds.has(collaboratorId)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: [index],
@@ -68,7 +66,7 @@ export const CollaboratorUpdateListSchema = z
         });
         return;
       }
-      seenTargets.add(targetKey);
+      seenIds.add(collaboratorId);
     });
   });
 
