@@ -1725,6 +1725,166 @@ describe.each(obBackends)(
       });
       expect(scanMany.map((row) => row._id)).toEqual([kb._id]);
 
+      // 5b. 生成列 api_dataset_permission_sync（true / false / 非布尔 1 / 缺失）
+      const permTrueId = createEntityId();
+      const permFalseId = createEntityId();
+      const permIntOneId = createEntityId();
+      const permMissingId = createEntityId();
+      const permDeletedId = createEntityId();
+      const permAutoSyncId = createEntityId();
+      await ctx.insertRawRow({
+        table: DatasetTableName,
+        row: {
+          _id: permTrueId,
+          team_id: teamId,
+          tmb_id: tmbId,
+          type: DatasetTypeEnum.apiDataset,
+          name: 'Perm Sync True',
+          api_dataset_server_json: JSON.stringify({ permissionSync: true }),
+          delete_time: null
+        }
+      });
+      await ctx.insertRawRow({
+        table: DatasetTableName,
+        row: {
+          _id: permFalseId,
+          team_id: teamId,
+          tmb_id: tmbId,
+          type: DatasetTypeEnum.apiDataset,
+          name: 'Perm Sync False',
+          api_dataset_server_json: JSON.stringify({ permissionSync: false }),
+          delete_time: null
+        }
+      });
+      await ctx.insertRawRow({
+        table: DatasetTableName,
+        row: {
+          _id: permIntOneId,
+          team_id: teamId,
+          tmb_id: tmbId,
+          type: DatasetTypeEnum.apiDataset,
+          name: 'Perm Sync Int One',
+          api_dataset_server_json: JSON.stringify({ permissionSync: 1 }),
+          delete_time: null
+        }
+      });
+      await ctx.insertRawRow({
+        table: DatasetTableName,
+        row: {
+          _id: permMissingId,
+          team_id: teamId,
+          tmb_id: tmbId,
+          type: DatasetTypeEnum.apiDataset,
+          name: 'Perm Sync Missing',
+          api_dataset_server_json: null,
+          delete_time: null
+        }
+      });
+      await ctx.insertRawRow({
+        table: DatasetTableName,
+        row: {
+          _id: permDeletedId,
+          team_id: teamId,
+          tmb_id: tmbId,
+          type: DatasetTypeEnum.dataset,
+          name: 'Deleted Root',
+          delete_time: new Date('2026-01-01T00:00:00.000Z')
+        }
+      });
+      await ctx.insertRawRow({
+        table: DatasetTableName,
+        row: {
+          _id: permAutoSyncId,
+          team_id: teamId,
+          tmb_id: tmbId,
+          type: DatasetTypeEnum.websiteDataset,
+          name: 'Auto Sync DS',
+          auto_sync: 1,
+          next_sync_at: new Date('2026-02-01T00:00:00.000Z'),
+          delete_time: null
+        }
+      });
+      const managedIds = await repo.findPermissionSyncManagedIds({
+        teamId,
+        datasetIds: [permTrueId, permFalseId, permIntOneId, permMissingId]
+      });
+      expect(Array.from(managedIds)).toEqual([permTrueId]);
+
+      // 5c. 内存归并排序双 NULL update_time 与 1970 年前时间戳稳定决胜（无 NaN / 正确回落 _id 副键）
+      const sortTeamId = createEntityId();
+      const nullTimeLowId = '000000000000000000000001';
+      const nullTimeHighId = '000000000000000000000002';
+      const preEpochId = '000000000000000000000003';
+      await ctx.insertRawRow({
+        table: DatasetTableName,
+        row: {
+          _id: nullTimeLowId,
+          team_id: sortTeamId,
+          tmb_id: tmbId,
+          type: DatasetTypeEnum.dataset,
+          name: 'Null Time Low',
+          update_time: null,
+          delete_time: null
+        }
+      });
+      await ctx.insertRawRow({
+        table: DatasetTableName,
+        row: {
+          _id: nullTimeHighId,
+          team_id: sortTeamId,
+          tmb_id: tmbId,
+          type: DatasetTypeEnum.dataset,
+          name: 'Null Time High',
+          update_time: null,
+          delete_time: null
+        }
+      });
+      await ctx.insertRawRow({
+        table: DatasetTableName,
+        row: {
+          _id: preEpochId,
+          team_id: sortTeamId,
+          tmb_id: tmbId,
+          type: DatasetTypeEnum.dataset,
+          name: 'Pre Epoch',
+          update_time: new Date('1960-01-01T00:00:00.000Z'),
+          delete_time: null
+        }
+      });
+      const overBudgetAccessIds = [
+        nullTimeLowId,
+        nullTimeHighId,
+        preEpochId,
+        ...Array.from({ length: 1500 }, () => createEntityId())
+      ];
+      const overBudgetList = await repo.findActivePageForList({
+        teamId: sortTeamId,
+        access: { kind: 'ids', datasetIds: overBudgetAccessIds },
+        parentScope: { kind: 'any' },
+        offset: 0,
+        limit: 10
+      });
+      expect(overBudgetList.list.map((item) => item._id)).toEqual([
+        preEpochId,
+        nullTimeHighId,
+        nullTimeLowId
+      ]);
+      const cardMergeIds = [
+        nullTimeLowId,
+        nullTimeHighId,
+        preEpochId,
+        ...Array.from({ length: DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE + 5 }, () => createEntityId())
+      ];
+      const mergedCards = await repo.listActiveAccessibleCardsByIds({
+        teamId: sortTeamId,
+        ids: cardMergeIds
+      });
+      expect(mergedCards.map((item) => item._id)).toEqual([
+        preEpochId,
+        nullTimeHighId,
+        nullTimeLowId
+      ]);
+
       // 6. 首行校验外方言事务（即使空数组或非法 ID）
       const fakeMongoTx = createManagedDbSession({
         dialect: 'mongo',
@@ -1832,13 +1992,47 @@ describe.each(obBackends)(
             })
         },
         {
-          name: 'findModelIssueScanPage(existingOnly)',
+          name: 'findModelIssueScanPage(existingOnly=true)',
           run: () =>
             repo.findModelIssueScanPage({
               teamId,
               modelIds: ['AgentModel-1'],
               existingOnly: true,
               limit: 10
+            })
+        },
+        {
+          name: 'findModelIssueScanPage(existingOnly=false)',
+          run: () =>
+            repo.findModelIssueScanPage({
+              teamId,
+              modelIds: ['VecModel-Case'],
+              existingOnly: false,
+              limit: 10
+            })
+        },
+        {
+          name: 'findPermissionSyncManagedIds',
+          run: () =>
+            repo.findPermissionSyncManagedIds({
+              teamId,
+              datasetIds: [permTrueId, permFalseId, permIntOneId]
+            })
+        },
+        {
+          name: 'iterateDeletionRoots',
+          run: () => Array.fromAsync(repo.iterateDeletionRoots())
+        },
+        {
+          name: 'iterateAutoSyncSchedules',
+          run: () => Array.fromAsync(repo.iterateAutoSyncSchedules())
+        },
+        {
+          name: 'listCollectionPermissionStatesByParents',
+          run: () =>
+            repo.listCollectionPermissionStatesByParents({
+              teamId,
+              parentIds: [rootFolder._id]
             })
         }
       ];

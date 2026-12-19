@@ -1025,8 +1025,10 @@ export class OceanBaseDatasetRepository
       if (sort === 'createTimeDesc') {
         return compareOceanBaseUtf8(b._id, a._id);
       }
-      const diff = b._rawUpdateTimeMs - a._rawUpdateTimeMs;
-      return diff !== 0 ? diff : compareOceanBaseUtf8(b._id, a._id);
+      if (a._rawUpdateTimeMs !== b._rawUpdateTimeMs) {
+        return b._rawUpdateTimeMs < a._rawUpdateTimeMs ? -1 : 1;
+      }
+      return compareOceanBaseUtf8(b._id, a._id);
     });
     return this.parseList(rawRows, DatasetListItemReadSchema);
   }
@@ -1436,8 +1438,12 @@ export class OceanBaseDatasetRepository
     }
     if (validIds.length > DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE) {
       rawRows.sort((a, b) => {
-        const diff = (b.update_time?.getTime() ?? 0) - (a.update_time?.getTime() ?? 0);
-        return diff !== 0 ? diff : compareOceanBaseUtf8(b._id, a._id);
+        const aMs = a.update_time?.getTime() ?? Number.NEGATIVE_INFINITY;
+        const bMs = b.update_time?.getTime() ?? Number.NEGATIVE_INFINITY;
+        if (aMs !== bMs) {
+          return bMs < aMs ? -1 : 1;
+        }
+        return compareOceanBaseUtf8(b._id, a._id);
       });
     }
     return this.parseList(
@@ -3160,7 +3166,7 @@ export class OceanBaseDatasetRepository
     });
   }
 
-  iterateModelReferences({
+  async *iterateModelReferences({
     teamId,
     modelIds,
     sortById,
@@ -3173,82 +3179,79 @@ export class OceanBaseDatasetRepository
   } & DbReadOptions): AsyncGenerator<DatasetModelReferenceSlotRowDTO> {
     const executor = this.readDb({ tx, useReadReplica });
     const normalizedTeamId = this.tryNormalizeId(teamId);
-
-    return (async function* () {
-      if (normalizedTeamId === null) {
+    if (normalizedTeamId === null) {
+      return;
+    }
+    if (modelIds !== undefined) {
+      const lowerModelIds = normalizeLowerModelIds(modelIds);
+      if (lowerModelIds.length === 0) {
         return;
       }
-      if (modelIds !== undefined) {
-        const lowerModelIds = normalizeLowerModelIds(modelIds);
-        if (lowerModelIds.length === 0) {
-          return;
-        }
-        const seen = new Set<string>();
-        const collected: DatasetModelReferenceSlotRowDTO[] = [];
-        // 三分支 OR x IN 按总绑定参数预算切批（每个 modelId 计 3 参数）。
-        for (const chunk of chunkOceanBaseByParamBudget({
-          items: lowerModelIds,
-          estimateParams: () => 3,
-          maxParams: DEFAULT_OCEANBASE_MAX_BIND_PARAMS
-        })) {
-          const rows = await executor
-            .selectFrom(DatasetTableName)
-            .select(MODEL_REF_COLUMNS)
-            .where('team_id', '=', normalizedTeamId)
-            .where('delete_time', 'is', null)
-            .where('type', '!=', DatasetTypeEnum.folder)
-            .where((eb) =>
-              eb.or([
-                eb('vector_model_id_lower', 'in', chunk),
-                eb('agent_model_id_lower', 'in', chunk),
-                eb('vlm_model_id_lower', 'in', chunk)
-              ])
-            )
-            .execute();
-          for (const raw of rows) {
-            if (seen.has(raw._id)) continue;
-            seen.add(raw._id);
-            const parsed = toModelReferenceSlotRow(raw);
-            if (parsed !== null) {
-              collected.push(parsed);
-            }
-          }
-        }
-        if (sortById) {
-          collected.sort((a, b) => compareOceanBaseUtf8(a._id, b._id));
-        }
-        yield* collected;
-        return;
-      }
-
-      let cursor: string | undefined;
-      while (true) {
-        let query = executor
+      const seen = new Set<string>();
+      const collected: DatasetModelReferenceSlotRowDTO[] = [];
+      // 三分支 OR x IN 按总绑定参数预算切批（每个 modelId 计 3 参数）。
+      for (const chunk of chunkOceanBaseByParamBudget({
+        items: lowerModelIds,
+        estimateParams: () => 3,
+        maxParams: DEFAULT_OCEANBASE_MAX_BIND_PARAMS
+      })) {
+        const rows = await executor
           .selectFrom(DatasetTableName)
           .select(MODEL_REF_COLUMNS)
           .where('team_id', '=', normalizedTeamId)
           .where('delete_time', 'is', null)
           .where('type', '!=', DatasetTypeEnum.folder)
-          .orderBy('_id', 'asc')
-          .limit(MODEL_SCAN_BATCH_SIZE);
-        if (cursor !== undefined) {
-          query = query.where('_id', '>', cursor);
-        }
-        const rows = await query.execute();
-        if (rows.length === 0) break;
-        cursor = rows[rows.length - 1]!._id;
+          .where((eb) =>
+            eb.or([
+              eb('vector_model_id_lower', 'in', chunk),
+              eb('agent_model_id_lower', 'in', chunk),
+              eb('vlm_model_id_lower', 'in', chunk)
+            ])
+          )
+          .execute();
         for (const raw of rows) {
+          if (seen.has(raw._id)) continue;
+          seen.add(raw._id);
           const parsed = toModelReferenceSlotRow(raw);
           if (parsed !== null) {
-            yield parsed;
+            collected.push(parsed);
           }
         }
-        if (rows.length < MODEL_SCAN_BATCH_SIZE) break;
       }
-    })();
+      if (sortById) {
+        collected.sort((a, b) => compareOceanBaseUtf8(a._id, b._id));
+      }
+      yield* collected;
+      return;
+    }
+
+    let cursor: string | undefined;
+    while (true) {
+      let query = executor
+        .selectFrom(DatasetTableName)
+        .select(MODEL_REF_COLUMNS)
+        .where('team_id', '=', normalizedTeamId)
+        .where('delete_time', 'is', null)
+        .where('type', '!=', DatasetTypeEnum.folder)
+        .orderBy('_id', 'asc')
+        .limit(MODEL_SCAN_BATCH_SIZE);
+      if (cursor !== undefined) {
+        query = query.where('_id', '>', cursor);
+      }
+      const rows = await query.execute();
+      if (rows.length === 0) break;
+      cursor = rows[rows.length - 1]!._id;
+      for (const raw of rows) {
+        const parsed = toModelReferenceSlotRow(raw);
+        if (parsed !== null) {
+          yield parsed;
+        }
+      }
+      if (rows.length < MODEL_SCAN_BATCH_SIZE) break;
+    }
   }
 
-  iterateModelReplacementRows({
+  async *iterateModelReplacementRows({
     teamId,
     modelIds,
     tx,
@@ -3258,73 +3261,70 @@ export class OceanBaseDatasetRepository
   >[0]): AsyncGenerator<DatasetModelReplacementRowDTO> {
     const executor = this.readDb({ tx, useReadReplica });
     const normalizedTeamId = this.tryNormalizeId(teamId);
-
-    return (async function* () {
-      if (normalizedTeamId === null) {
+    if (normalizedTeamId === null) {
+      return;
+    }
+    if (modelIds !== undefined) {
+      const lowerModelIds = normalizeLowerModelIds(modelIds);
+      if (lowerModelIds.length === 0) {
         return;
       }
-      if (modelIds !== undefined) {
-        const lowerModelIds = normalizeLowerModelIds(modelIds);
-        if (lowerModelIds.length === 0) {
-          return;
-        }
-        const seen = new Set<string>();
-        for (const chunk of chunkOceanBaseByParamBudget({
-          items: lowerModelIds,
-          estimateParams: () => 3,
-          maxParams: DEFAULT_OCEANBASE_MAX_BIND_PARAMS
-        })) {
-          const rows = await executor
-            .selectFrom(DatasetTableName)
-            .select(MODEL_REPLACEMENT_COLUMNS)
-            .where('team_id', '=', normalizedTeamId)
-            .where('delete_time', 'is', null)
-            .where('type', '!=', DatasetTypeEnum.folder)
-            .where((eb) =>
-              eb.or([
-                eb('vector_model_id_lower', 'in', chunk),
-                eb('agent_model_id_lower', 'in', chunk),
-                eb('vlm_model_id_lower', 'in', chunk)
-              ])
-            )
-            .execute();
-          for (const raw of rows) {
-            if (seen.has(raw._id)) continue;
-            seen.add(raw._id);
-            const parsed = toModelReplacementRow(raw);
-            if (parsed !== null) {
-              yield parsed;
-            }
-          }
-        }
-        return;
-      }
-
-      let cursor: string | undefined;
-      while (true) {
-        let query = executor
+      const seen = new Set<string>();
+      for (const chunk of chunkOceanBaseByParamBudget({
+        items: lowerModelIds,
+        estimateParams: () => 3,
+        maxParams: DEFAULT_OCEANBASE_MAX_BIND_PARAMS
+      })) {
+        const rows = await executor
           .selectFrom(DatasetTableName)
           .select(MODEL_REPLACEMENT_COLUMNS)
           .where('team_id', '=', normalizedTeamId)
           .where('delete_time', 'is', null)
           .where('type', '!=', DatasetTypeEnum.folder)
-          .orderBy('_id', 'asc')
-          .limit(MODEL_SCAN_BATCH_SIZE);
-        if (cursor !== undefined) {
-          query = query.where('_id', '>', cursor);
-        }
-        const rows = await query.execute();
-        if (rows.length === 0) break;
-        cursor = rows[rows.length - 1]!._id;
+          .where((eb) =>
+            eb.or([
+              eb('vector_model_id_lower', 'in', chunk),
+              eb('agent_model_id_lower', 'in', chunk),
+              eb('vlm_model_id_lower', 'in', chunk)
+            ])
+          )
+          .execute();
         for (const raw of rows) {
+          if (seen.has(raw._id)) continue;
+          seen.add(raw._id);
           const parsed = toModelReplacementRow(raw);
           if (parsed !== null) {
             yield parsed;
           }
         }
-        if (rows.length < MODEL_SCAN_BATCH_SIZE) break;
       }
-    })();
+      return;
+    }
+
+    let cursor: string | undefined;
+    while (true) {
+      let query = executor
+        .selectFrom(DatasetTableName)
+        .select(MODEL_REPLACEMENT_COLUMNS)
+        .where('team_id', '=', normalizedTeamId)
+        .where('delete_time', 'is', null)
+        .where('type', '!=', DatasetTypeEnum.folder)
+        .orderBy('_id', 'asc')
+        .limit(MODEL_SCAN_BATCH_SIZE);
+      if (cursor !== undefined) {
+        query = query.where('_id', '>', cursor);
+      }
+      const rows = await query.execute();
+      if (rows.length === 0) break;
+      cursor = rows[rows.length - 1]!._id;
+      for (const raw of rows) {
+        const parsed = toModelReplacementRow(raw);
+        if (parsed !== null) {
+          yield parsed;
+        }
+      }
+      if (rows.length < MODEL_SCAN_BATCH_SIZE) break;
+    }
   }
 
   async findModelReplacementRow({
