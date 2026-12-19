@@ -32,11 +32,8 @@ import {
   configureDbRuntime,
   getConfiguredDbRuntime
 } from '@fastgpt/dal/db/runtime';
-import {
-  createMockOceanBaseKysely,
-  createOceanBaseTestHarness,
-  type OceanBaseTestHarness
-} from '@fastgpt/dal/testing';
+import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
+import { createMockOwnerAuthOceanBaseExecutor } from '#fastgpt/app/test/utils/hybridOwnerAuthOceanBaseFixture';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import { EmbeddingModelDataSchema } from '@fastgpt/global/core/ai/model/schema';
@@ -88,83 +85,6 @@ const restoreMongoRuntime = async () => {
   configureDalRuntime({ dialect: 'mongo' });
 };
 
-const createMockAuthOceanBaseExecutor = (
-  owner: {
-    userId: string;
-    teamId: string;
-    tmbId: string;
-  },
-  defaultGroup?: { _id: string; teamId: string; name: string }
-) =>
-  createMockOceanBaseKysely((query) => {
-    const lower = query.sql.trim().toLowerCase();
-    if (!lower.startsWith('select')) {
-      throw new Error(`Unexpected OceanBase write during hybrid reject test: ${query.sql}`);
-    }
-    if (
-      lower.includes('`account_cancellation`') ||
-      lower.includes('`team_group_members`') ||
-      lower.includes('`team_org_members`')
-    ) {
-      return { rows: [] };
-    }
-    if (lower.includes('`team_member_groups`')) {
-      if (!defaultGroup) {
-        throw new Error(`Unexpected team_member_groups read without default group: ${query.sql}`);
-      }
-      return {
-        rows: [{ _id: defaultGroup._id, team_id: defaultGroup.teamId, name: defaultGroup.name }]
-      };
-    }
-    if (lower.includes('from `team_members`')) {
-      return {
-        rows: [
-          {
-            _id: owner.tmbId,
-            team_id: owner.teamId,
-            user_id: owner.userId,
-            name: 'Owner',
-            is_set_member_name: 1,
-            avatar: null,
-            role: 'owner',
-            status: 'active',
-            status_is_null: 0,
-            last_switch_time: null
-          }
-        ]
-      };
-    }
-    if (lower.includes('from `teams`')) {
-      return {
-        rows: [
-          {
-            _id: owner.teamId,
-            name: 'Owner Team',
-            owner_id: owner.userId,
-            avatar: null,
-            create_time: new Date(),
-            balance: 0,
-            last_export_dataset_time: null,
-            last_website_sync_time: null,
-            openai_account: null,
-            external_workflow_variables: null,
-            notification_account: null,
-            notification_account_is_null: 0,
-            meta: null,
-            wecom_corp_id: null,
-            wecom_permanent_code: null,
-            wecom_license_capacity: null,
-            wecom_license_pending_capacity: null,
-            delete_time: null
-          }
-        ]
-      };
-    }
-    if (lower.includes('from `users`')) {
-      return { rows: [{ _id: owner.userId, username: `owner-${owner.userId}` }] };
-    }
-    return { rows: [] };
-  });
 
 const withHybridOceanBaseMongoRuntime = async (
   fn: () => Promise<void>,
@@ -208,7 +128,10 @@ const withHybridOceanBaseMongoRuntime = async (
         await ensureHybridAuthDefaultGroup(owner.teamId);
       }
     } else if (owner) {
-      const mockOb = createMockAuthOceanBaseExecutor(owner, mockDefaultGroup);
+      const mockOb = createMockOwnerAuthOceanBaseExecutor(owner, {
+        defaultGroup: mockDefaultGroup,
+        readOnly: true
+      });
       const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
       configureDbRuntime({
         dialect: 'oceanbase',
