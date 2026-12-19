@@ -71,7 +71,8 @@ import { SystemPluginToolRepoToken } from '@fastgpt/dal/db/repos/systemPluginToo
 import { McpKeyRepoToken } from '@fastgpt/dal/db/repos/mcpKey/repo';
 import { appRecordService } from '@fastgpt/service/core/app/record/service';
 import { DbConfigurationError } from '@fastgpt/dal/db/errors';
-import { closeDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
+import { createMongoRuntimeDeps } from '@fastgpt/dal/db/mongo/runtime';
+import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
 import { createMockOceanBaseKysely } from '@fastgpt/dal/db/testing';
 import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { createHybridAuthReadOnlyMockExecutor } from '#fastgpt/app/test/utils/hybridAuthOceanBaseFixture';
@@ -557,17 +558,85 @@ describe('App Delete API Integration', () => {
           ? { rows: [] }
           : { rows: [], numAffectedRows: BigInt(1) }
       );
-      // 鉴权预读独立于 obTxSpy 的 mockOb，复用共享只读鉴权夹具严格限定 4 张鉴权表 SELECT。
-      const authReadMockOb = createHybridAuthReadOnlyMockExecutor(defaultGroup);
+      // 鉴权预读独立于 obTxSpy 的 mockOb，同时覆盖 OB-13 鉴权表与 OB-15 用户/团队表的只读 SELECT。
+      const authReadMockOb = createMockOceanBaseKysely((query) => {
+        const lower = query.sql.trim().toLowerCase();
+        if (!lower.startsWith('select')) {
+          throw new Error(`Unexpected OceanBase write during hybrid reject test: ${query.sql}`);
+        }
+        if (lower.includes('`account_cancellation`') || lower.includes('`team_group_members`') || lower.includes('`team_org_members`')) {
+          return { rows: [] };
+        }
+        if (lower.includes('`team_member_groups`')) {
+          return {
+            rows: [{ _id: defaultGroup._id, team_id: defaultGroup.teamId, name: defaultGroup.name }]
+          };
+        }
+        if (lower.includes('from `team_members`')) {
+          return {
+            rows: [
+              {
+                _id: tmbId,
+                team_id: teamId,
+                user_id: rootUser.userId,
+                name: 'Root',
+                is_set_member_name: 1,
+                avatar: null,
+                role: 'owner',
+                status: 'active',
+                status_is_null: 0,
+                last_switch_time: null
+              }
+            ]
+          };
+        }
+        if (lower.includes('from `teams`')) {
+          return {
+            rows: [
+              {
+                _id: teamId,
+                name: 'Root Team',
+                owner_id: rootUser.userId,
+                avatar: null,
+                create_time: new Date(),
+                balance: 0,
+                last_export_dataset_time: null,
+                last_website_sync_time: null,
+                openai_account: null,
+                external_workflow_variables: null,
+                notification_account: null,
+                notification_account_is_null: 0,
+                meta: null,
+                wecom_corp_id: null,
+                wecom_permanent_code: null,
+                wecom_license_capacity: null,
+                wecom_license_pending_capacity: null,
+                delete_time: null
+              }
+            ]
+          };
+        }
+        if (lower.includes('from `users`')) {
+          return { rows: [{ _id: rootUser.userId, username: 'root' }] };
+        }
+        throw new Error(`Unexpected OceanBase read during hybrid reject test: ${query.sql}`);
+      });
       const obTxSpy = vi.fn(async ({ execute }) => execute(mockOb.db));
       const mongoStartSessionSpy = vi.spyOn(connectionMongo, 'startSession');
 
       try {
-        configureDalRuntime({
+        const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
+        configureDbRuntime({
           dialect: 'oceanbase',
           mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
           oceanBaseExecutorResolver: () => authReadMockOb.db,
-          transactionRunner: obTxSpy
+          transactionRunner: obTxSpy,
+          fallbackMongo: {
+            mainWriteUrl: process.env.MONGODB_URI ?? 'mongodb://127.0.0.1:27017/fastgpt',
+            logWriteUrl: process.env.MONGODB_LOG_URI,
+            mongoModelBinder: mongoDeps.mongoModelBinder,
+            transactionRunner: mongoDeps.transactionRunner
+          }
         });
         expect(getDbRuntime().dialect).toBe('oceanbase');
         expect(getDbRuntime('mongo').dialect).toBe('mongo');
@@ -580,7 +649,9 @@ describe('App Delete API Integration', () => {
 
         expect(obTxSpy).not.toHaveBeenCalled();
         expect(mongoStartSessionSpy).not.toHaveBeenCalled();
-        expect(mockOb.queries).toHaveLength(0);
+        expect(mockOb.queries.every((query) => query.sql.toLowerCase().startsWith('select'))).toBe(
+          true
+        );
         expect(mockQueue.add).not.toHaveBeenCalled();
 
         // 混合模式拒绝发生在事务回调开启前，Mongo 侧零写入。
