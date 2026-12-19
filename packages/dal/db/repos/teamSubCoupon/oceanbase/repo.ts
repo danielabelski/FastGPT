@@ -1,9 +1,12 @@
 import { sql } from 'kysely';
 import type z from 'zod';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
+import { hashStr } from '@fastgpt/global/common/string/tools';
 import {
   OceanBaseRepositoryBase,
   parseOceanBaseJsonColumn,
+  sqlBinaryEq,
+  sqlBinaryIn,
   sqlBitmaskClear,
   sqlBitmaskHasNone
 } from '../../../oceanbase/base';
@@ -115,7 +118,9 @@ export class OceanBaseTeamSubCouponRepository
     const row = await executor
       .selectFrom(TeamSubCouponTableName)
       .select(TEAM_SUB_COUPON_SELECT_COLUMNS)
-      .where('coupon_key', '=', key)
+      // 先走 coupon_key_sha256 命中 fg_tsc_key 唯一索引，再用原始字节等值防哈希碰撞并拒绝 PAD SPACE 尾空格误匹配。
+      .where('coupon_key_sha256', '=', hashStr(key))
+      .where(sqlBinaryEq('coupon_key', key))
       .limit(1)
       .executeTakeFirst();
 
@@ -209,7 +214,8 @@ export class OceanBaseTeamSubCouponRepository
           TEAM_SUB_COUPON_NULL_MASK_BITS.redeemedAt
         )
       })
-      .where('coupon_key', '=', key)
+      .where('coupon_key_sha256', '=', hashStr(key))
+      .where(sqlBinaryEq('coupon_key', key))
       .where('redeemed_at', 'is', null)
       .where((eb) =>
         eb.or([eb('expired_at', 'is', null), eb('expired_at', '>', sql<Date>`UTC_TIMESTAMP(3)`)])
@@ -227,13 +233,19 @@ export class OceanBaseTeamSubCouponRepository
     }
 
     let modified = 0;
-    for (const chunk of this.chunkBatch(uniqueKeys)) {
+    // 每键绑定哈希与原始字节两个参数，按 500 分片保持单条 SQL <= 1,000 参数。
+    for (const chunk of this.chunkBatch(uniqueKeys, 500)) {
       const res = await executor
         .updateTable(TeamSubCouponTableName)
         .set({
           expired_at: sql<Date>`UTC_TIMESTAMP(3)`
         })
-        .where('coupon_key', 'in', chunk)
+        .where(
+          'coupon_key_sha256',
+          'in',
+          chunk.map((item) => hashStr(item))
+        )
+        .where(sqlBinaryIn('coupon_key', chunk))
         .executeTakeFirst();
       modified += Number(res?.numUpdatedRows ?? 0n);
     }

@@ -144,18 +144,6 @@ export class PasswordVerificationService {
       throw error;
     }
   }
-
-  /** 在同一事务内完成凭据校验、业务回调和预登录材料消费。 */
-  async withVerifiedCredentials<T>(
-    params: VerifyPasswordCredentialsParams,
-    handler: PasswordVerificationHandler<T>
-  ) {
-    await this.assertConsumeFrequency({
-      username: params.username,
-      purpose: params.purpose
-    });
-    return this.consumeVerifiedCredentials(params, handler);
-  }
 }
 
 export const passwordVerificationService = new PasswordVerificationService();

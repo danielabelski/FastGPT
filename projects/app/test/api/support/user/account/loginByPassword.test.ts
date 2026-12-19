@@ -1724,5 +1724,43 @@ describe('loginByPassword API', () => {
         rateLimitSpy.mockRestore();
       }
     });
+
+    it('rejects before opening a transaction or consuming verification material when rate limit rejects', async () => {
+      const rateLimitSpy = vi.spyOn(rateLimitCache, 'consume').mockResolvedValue({
+        allowed: false,
+        currentCount: 11,
+        remaining: 0,
+        ttlSeconds: 60,
+        resetAt: Date.now() + 60_000
+      });
+      const { calls: txCalls, restore: restoreTxSpy } = spyOnRunInTransaction();
+
+      try {
+        const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
+          loginApi.default,
+          {
+            body: {
+              username: 'testuser',
+              password: 'testpassword',
+              code: '123456',
+              language: 'zh-CN'
+            }
+          }
+        );
+
+        expect(res.code).toBe(500);
+        expect(rateLimitSpy).toHaveBeenCalledTimes(1);
+        expect(txCalls).toHaveLength(0);
+        expect(setCookie).not.toHaveBeenCalled();
+        await expect(
+          getTmpDataCollection().findOne({
+            dataId: getDataId({ scene: 'login', type: 'password', key: 'testuser' })
+          })
+        ).resolves.toMatchObject({ data: { preLoginCode: '123456' } });
+      } finally {
+        restoreTxSpy();
+        rateLimitSpy.mockRestore();
+      }
+    });
   });
 });

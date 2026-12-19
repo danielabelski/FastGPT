@@ -1117,6 +1117,105 @@ describe('UsageItemRepository contract suite', () => {
         }
       );
 
+      it('distinguishes trailing ASCII spaces in modelId across incrementOne and bulkIncrement (2, 20, 21 items) while keeping 24-hex case-insensitive matching', async () => {
+        const repo = injectRepo(UsageItemRepoToken);
+        const teamId = createEntityId();
+        const canonicalModelId = '507f1f77bcf86cd799439077';
+
+        const modes = [
+          { label: 'incrementOne', batchSize: 1 },
+          { label: 'bulkIncrement-2', batchSize: 2 },
+          { label: 'bulkIncrement-20', batchSize: 20 },
+          { label: 'bulkIncrement-21', batchSize: 21 }
+        ] as const;
+
+        for (const { label, batchSize } of modes) {
+          const usageId = createEntityId();
+          const hexUsageId = createEntityId();
+          const fillerUsageIds = Array.from({ length: Math.max(0, batchSize - 1) }, () =>
+            createEntityId()
+          );
+
+          await repo.createMany({
+            items: [
+              {
+                teamId,
+                usageId,
+                name: 'Demo Exact',
+                itemType: UsageItemTypeEnum.training_qa,
+                modelId: 'demo',
+                amount: 10
+              },
+              {
+                teamId,
+                usageId: hexUsageId,
+                name: 'Hex Exact',
+                itemType: UsageItemTypeEnum.training_qa,
+                modelId: canonicalModelId,
+                amount: 10
+              }
+            ]
+          });
+
+          const targetItem = {
+            teamId,
+            usageId,
+            itemType: UsageItemTypeEnum.training_qa,
+            modelId: 'demo ',
+            upsertName: 'Demo Trailing Space',
+            amountDelta: 3
+          };
+          const hexUpperMergeItem = {
+            teamId,
+            usageId: hexUsageId,
+            itemType: UsageItemTypeEnum.training_qa,
+            modelId: canonicalModelId.toUpperCase(),
+            upsertName: 'Hex Upper Should Merge',
+            amountDelta: 2
+          };
+          const hexTrailingSpaceItem = {
+            teamId,
+            usageId: hexUsageId,
+            itemType: UsageItemTypeEnum.training_qa,
+            modelId: `${canonicalModelId} `,
+            upsertName: 'Hex Trailing Space',
+            amountDelta: 5
+          };
+
+          if (batchSize === 1) {
+            await repo.incrementOne({ data: targetItem });
+            await repo.incrementOne({ data: hexUpperMergeItem });
+            await repo.incrementOne({ data: hexTrailingSpaceItem });
+          } else {
+            const fillerItems = fillerUsageIds.map((uid, idx) => ({
+              teamId,
+              usageId: uid,
+              itemType: UsageItemTypeEnum.training_vector,
+              modelId: `filler-${idx}`,
+              upsertName: `Filler ${idx}`,
+              amountDelta: 1
+            }));
+            // targetItem 与 hexUpperMergeItem 的 usageId 不同，互不重叠；精确维持单批长度为 2/20/21。
+            await repo.bulkIncrement({
+              items: [targetItem, hexUpperMergeItem, ...fillerItems.slice(0, batchSize - 2)]
+            });
+            await repo.bulkIncrement({ items: [hexTrailingSpaceItem, ...fillerItems] });
+          }
+
+          const demoRows = await repo.listByUsageIds({ teamId, usageIds: [usageId] });
+          expect(demoRows, label).toHaveLength(2);
+          expect(demoRows.find((row) => row.modelId === 'demo')?.amount, label).toBe(10);
+          expect(demoRows.find((row) => row.modelId === 'demo ')?.amount, label).toBe(3);
+
+          const hexRows = await repo.listByUsageIds({ teamId, usageIds: [hexUsageId] });
+          expect(hexRows, label).toHaveLength(2);
+          expect(hexRows.find((row) => row.modelId === canonicalModelId)?.amount, label).toBe(12);
+          expect(hexRows.find((row) => row.modelId === `${canonicalModelId} `)?.amount, label).toBe(
+            5
+          );
+        }
+      }, 60_000);
+
       it('preserves decimal precision, backfills null name/time on upsert without overwriting, enforces 360d TTL, and validates createMany session on line 1', async () => {
         const repo = injectRepo(UsageItemRepoToken);
         const teamId = createEntityId();

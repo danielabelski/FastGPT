@@ -587,6 +587,30 @@ export const sqlCaseInsensitiveContains = (
 };
 
 /**
+ * 构造按原始 UTF-8 字节精确判等的 OceanBase 条件表达式。
+ * 通过 `CAST(... AS BINARY)` 配合 `Buffer`（mysql2 文本协议序列化为 `X'...'`）规避
+ * `utf8mb4_bin` 的 `PAD SPACE` 尾空格忽略语义以及 `NO_BACKSLASH_ESCAPES` 会话转义差异。
+ */
+export const sqlBinaryEq = (column: string, value: string): RawBuilder<SqlBool> => {
+  const validColumn = assertOceanBaseIdentifier(column, 'binary equality column');
+  return sql<SqlBool>`CAST(${sql.ref(validColumn)} AS BINARY) = ${Buffer.from(value, 'utf8')}`;
+};
+
+/**
+ * 构造按原始 UTF-8 字节精确 `IN` 匹配的 OceanBase 条件表达式（空数组 fail-closed 抛 `RangeError`）。
+ * 同样以 `Buffer` 绑定为 `X'...'`，规避 `PAD SPACE` 尾空格误匹配与 `NO_BACKSLASH_ESCAPES` 差异。
+ */
+export const sqlBinaryIn = (column: string, values: readonly string[]): RawBuilder<SqlBool> => {
+  const validColumn = assertOceanBaseIdentifier(column, 'binary IN column');
+  if (values.length === 0) {
+    throw new RangeError('OceanBase sqlBinaryIn requires a non-empty values array');
+  }
+  return sql<SqlBool>`CAST(${sql.ref(validColumn)} AS BINARY) IN (${sql.join(
+    values.map((value) => sql`${Buffer.from(value, 'utf8')}`)
+  )})`;
+};
+
+/**
  * 按无尾空格补齐（NO-PAD）的原始 UTF-8 字节序比较两个字符串（避免 JS UTF-16 `<`/`>` 在非 BMP 字符如 `U+1F600` 与 `\uFFFF` 上反序）。
  *
  * 适用范围边界：

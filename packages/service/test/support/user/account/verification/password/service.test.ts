@@ -111,7 +111,7 @@ describe('PasswordVerificationService default adapters', () => {
     const storedUser = await injectRepo(UserRepoToken).create({
       data: { username, password }
     });
-    const result = await service.withVerifiedCredentials(
+    const result = await service.consumeVerifiedCredentials(
       { username, password, code, purpose: 'login' },
       async ({ user }) => user
     );
@@ -122,166 +122,6 @@ describe('PasswordVerificationService default adapters', () => {
       })
     ).resolves.toBeNull();
     expect(String(result._id)).toBe(String(storedUser._id));
-  });
-});
-
-describe('PasswordVerificationService.withVerifiedCredentials', () => {
-  it('checks the account limit once before reading the login material', async () => {
-    const calls: string[] = [];
-    const dependencies = createDependencies({
-      assertConsumeFrequency: vi.fn(async () => {
-        calls.push('limit');
-      }),
-      consumeInTransaction: vi.fn(async (_params, handler) => {
-        calls.push('consume');
-        return handler({
-          material: { preLoginCode: 'ABC123' },
-          tx: createMockTx()
-        });
-      }),
-      findUserByCredentials: vi.fn(async () => {
-        calls.push('password');
-        return createMockUser();
-      })
-    });
-    const service = new PasswordVerificationService(dependencies);
-
-    await service.withVerifiedCredentials(
-      {
-        username: 'test@example.com',
-        password: 'hashed-password',
-        code: 'ABC123',
-        purpose: 'login'
-      },
-      async () => 'completed'
-    );
-
-    expect(calls).toEqual(['limit', 'consume', 'password']);
-    expect(dependencies.assertConsumeFrequency).toHaveBeenCalledTimes(1);
-    expect(dependencies.assertConsumeFrequency).toHaveBeenCalledWith({
-      account: 'test@example.com',
-      scene: 'login'
-    });
-  });
-
-  it('runs the pre-lookup guard after material verification and before password lookup', async () => {
-    const calls: string[] = [];
-    const dependencies = createDependencies({
-      assertConsumeFrequency: vi.fn(async () => {
-        calls.push('limit');
-      }),
-      consumeInTransaction: vi.fn(async (_params, handler) => {
-        calls.push('consume');
-        return handler({
-          material: { preLoginCode: 'ABC123' },
-          tx: createMockTx()
-        });
-      }),
-      findUserByCredentials: vi.fn(async () => {
-        calls.push('password');
-        return createMockUser();
-      })
-    });
-    const service = new PasswordVerificationService(dependencies);
-
-    await service.withVerifiedCredentials(
-      {
-        username: 'test@example.com',
-        password: 'hashed-password',
-        code: 'ABC123',
-        purpose: 'login',
-        beforeFindUserByCredentials: async () => {
-          calls.push('guard');
-        }
-      },
-      async () => 'completed'
-    );
-
-    expect(calls).toEqual(['limit', 'consume', 'guard', 'password']);
-  });
-
-  it('does not read or consume login material after the account limit rejects', async () => {
-    const dependencies = createDependencies({
-      assertConsumeFrequency: vi.fn(async () => Promise.reject(new Error('rate limited')))
-    });
-    const service = new PasswordVerificationService(dependencies);
-
-    await expect(
-      service.withVerifiedCredentials(
-        {
-          username: 'test@example.com',
-          password: 'hashed-password',
-          code: 'ABC123',
-          purpose: 'login'
-        },
-        async () => 'unreachable'
-      )
-    ).rejects.toThrow('rate limited');
-    expect(dependencies.consumeInTransaction).not.toHaveBeenCalled();
-    expect(dependencies.findUserByCredentials).not.toHaveBeenCalled();
-  });
-
-  it('passes the matched user and transaction session to the business callback', async () => {
-    const user = createMockUser();
-    const tx = createMockTx();
-    const consumeInTransaction = vi.fn(async (_params, handler) =>
-      handler({ material: { preLoginCode: 'ABC123' }, tx })
-    );
-    const dependencies = createDependencies({
-      findUserByCredentials: vi.fn(async (params) => {
-        expect(params.tx).toBe(tx);
-        return user;
-      }),
-      consumeInTransaction
-    });
-    const service = new PasswordVerificationService(dependencies);
-    const handler = vi.fn(async ({ user: matchedUser, tx: callbackTx }) => {
-      expect(matchedUser).toBe(user);
-      expect(callbackTx).toBe(tx);
-      return 'completed';
-    });
-
-    await expect(
-      service.withVerifiedCredentials(
-        {
-          username: 'test@example.com',
-          password: 'hashed-password',
-          code: 'ABC123',
-          purpose: 'login'
-        },
-        handler
-      )
-    ).resolves.toBe('completed');
-    expect(consumeInTransaction).toHaveBeenCalledWith(
-      {
-        scene: 'login',
-        type: 'password',
-        key: 'test@example.com',
-        match: { preLoginCode: 'ABC123' }
-      },
-      expect.any(Function)
-    );
-    expect(handler).toHaveBeenCalledTimes(1);
-  });
-
-  it('maps missing verification material to the original invalid-code error', async () => {
-    const dependencies = createDependencies({
-      consumeInTransaction: vi.fn(async () => Promise.reject(new VerificationMaterialError()))
-    });
-    const service = new PasswordVerificationService(dependencies);
-
-    await expect(
-      service.withVerifiedCredentials(
-        {
-          username: 'test@example.com',
-          password: 'hashed-password',
-          code: 'invalid',
-          purpose: 'login'
-        },
-        async () => 'unreachable'
-      )
-    ).rejects.toMatchObject({ message: UserErrEnum.invalidVerificationCode });
-    expect(dependencies.findUserByCredentials).not.toHaveBeenCalled();
   });
 });
 
@@ -353,7 +193,88 @@ describe('PasswordVerificationService.assertConsumeFrequency & consumeVerifiedCr
     expect(dependencies.consumeInTransaction).not.toHaveBeenCalled();
   });
 
-  it('maps VerificationMaterialError to invalidVerificationCode inside consumeVerifiedCredentials', async () => {
+  it('runs the pre-lookup guard after material verification and before password lookup', async () => {
+    const calls: string[] = [];
+    const tx = createMockTx();
+    const dependencies = createDependencies({
+      consumeInTransaction: vi.fn(async (_params, handler) => {
+        calls.push('consume');
+        return handler({
+          material: { preLoginCode: 'ABC123' },
+          tx
+        });
+      }),
+      findUserByCredentials: vi.fn(async (params) => {
+        expect(params.tx).toBe(tx);
+        calls.push('password');
+        return createMockUser();
+      })
+    });
+    const service = new PasswordVerificationService(dependencies);
+
+    await service.consumeVerifiedCredentials(
+      {
+        username: 'test@example.com',
+        password: 'hashed-password',
+        code: 'ABC123',
+        purpose: 'login',
+        beforeFindUserByCredentials: async (params) => {
+          expect(params.tx).toBe(tx);
+          calls.push('guard');
+        }
+      },
+      async () => 'completed'
+    );
+
+    expect(calls).toEqual(['consume', 'guard', 'password']);
+    expect(dependencies.assertConsumeFrequency).not.toHaveBeenCalled();
+  });
+
+  it('passes the matched user and transaction session to the business callback', async () => {
+    const user = createMockUser();
+    const tx = createMockTx();
+    const consumeInTransaction = vi.fn(async (_params, handler) =>
+      handler({ material: { preLoginCode: 'ABC123' }, tx })
+    );
+    const dependencies = createDependencies({
+      findUserByCredentials: vi.fn(async (params) => {
+        expect(params.tx).toBe(tx);
+        return user;
+      }),
+      consumeInTransaction
+    });
+    const service = new PasswordVerificationService(dependencies);
+    const handler = vi.fn(async ({ user: matchedUser, tx: callbackTx }) => {
+      expect(matchedUser).toBe(user);
+      expect(callbackTx).toBe(tx);
+      return 'completed';
+    });
+
+    await expect(
+      service.consumeVerifiedCredentials(
+        {
+          username: 'test@example.com',
+          password: 'hashed-password',
+          code: 'ABC123',
+          purpose: 'login'
+        },
+        handler
+      )
+    ).resolves.toBe('completed');
+    expect(consumeInTransaction).toHaveBeenCalledWith(
+      {
+        scene: 'login',
+        type: 'password',
+        key: 'test@example.com',
+        match: { preLoginCode: 'ABC123' }
+      },
+      expect.any(Function)
+    );
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(dependencies.assertConsumeFrequency).not.toHaveBeenCalled();
+  });
+
+  it('maps missing verification material to invalidVerificationCode inside consumeVerifiedCredentials', async () => {
     const dependencies = createDependencies({
       consumeInTransaction: vi.fn(async () => Promise.reject(new VerificationMaterialError()))
     });
@@ -370,6 +291,7 @@ describe('PasswordVerificationService.assertConsumeFrequency & consumeVerifiedCr
         async () => 'unreachable'
       )
     ).rejects.toMatchObject({ message: UserErrEnum.invalidVerificationCode });
+    expect(dependencies.findUserByCredentials).not.toHaveBeenCalled();
     expect(dependencies.assertConsumeFrequency).not.toHaveBeenCalled();
   });
 });

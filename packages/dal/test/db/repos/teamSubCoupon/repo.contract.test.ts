@@ -641,6 +641,127 @@ describe.each(
     );
   });
 
+  it('distinguishes trailing ASCII spaces and round-trips long coupon keys (>= 256 ASCII chars) with fg_tsc_key uniqueness', async () => {
+    const teamId = createEntityId();
+    const now = await getServerNow();
+    const future = new Date(now.getTime() + 7 * 24 * 3600 * 1000);
+    const baseKey = `exact-${createEntityId()}`;
+    const trailingSpaceKey = `${baseKey} `;
+    const redeemBaseKey = `redeem-${createEntityId()}`;
+    const redeemSpaceKey = `${redeemBaseKey} `;
+    const longKey = `long-${'k'.repeat(295)}`;
+    expect(longKey.length).toBe(300);
+
+    // 1. K 与 K + " " 互不冲突且查/禁/核销均按原始字节精确匹配
+    expect(
+      await repo.createMany({
+        items: [
+          {
+            key: baseKey,
+            type: CouponTypeEnum.activity,
+            expiredAt: future,
+            subscriptions: [{ type: SubTypeEnum.extraPoints, durationDay: 7, totalPoints: 100 }]
+          },
+          {
+            key: redeemBaseKey,
+            type: CouponTypeEnum.activity,
+            expiredAt: future,
+            subscriptions: [{ type: SubTypeEnum.extraPoints, durationDay: 7, totalPoints: 100 }]
+          }
+        ]
+      })
+    ).toBe(2);
+
+    expect(await repo.findByKey({ key: trailingSpaceKey })).toBeNull();
+    expect(await repo.disableByKeys({ keys: [trailingSpaceKey] })).toBe(0);
+    expect((await repo.findByKey({ key: baseKey }))?.expiredAt).toEqual(future);
+    expect(await repo.markRedeemedByKey({ key: redeemSpaceKey, teamId })).toBe(false);
+    expect((await repo.findByKey({ key: redeemBaseKey }))?.redeemedAt).toBeUndefined();
+
+    // 可同时创建 K 与 K + " " 且重复创建 K + " " 精准报 fg_tsc_key 唯一冲突
+    expect(
+      await repo.createMany({
+        items: [
+          {
+            key: trailingSpaceKey,
+            type: CouponTypeEnum.activity,
+            expiredAt: future,
+            subscriptions: [{ type: SubTypeEnum.extraPoints, durationDay: 7, totalPoints: 200 }]
+          }
+        ]
+      })
+    ).toBe(1);
+    expect((await repo.findByKey({ key: trailingSpaceKey }))?.subscriptions[0]?.totalPoints).toBe(
+      200
+    );
+    expect((await repo.findByKey({ key: baseKey }))?.subscriptions[0]?.totalPoints).toBe(100);
+
+    const dupSpaceErr = await repo
+      .createMany({
+        items: [
+          {
+            key: trailingSpaceKey,
+            type: CouponTypeEnum.activity,
+            expiredAt: future,
+            subscriptions: [{ type: SubTypeEnum.extraPoints, durationDay: 7, totalPoints: 300 }]
+          }
+        ]
+      })
+      .catch((error) => error);
+    expect(dupSpaceErr).toBeInstanceOf(DbUniqueConflictError);
+    if (ctx.dialect === 'oceanbase') {
+      expect(dupSpaceErr).toMatchObject({
+        table: TeamSubCouponTableName,
+        constraint: 'fg_tsc_key'
+      });
+    }
+
+    expect(await repo.disableByKeys({ keys: [trailingSpaceKey] })).toBe(1);
+    expect((await repo.listActive()).map((item) => item.key)).toContain(baseKey);
+    expect((await repo.listActive()).map((item) => item.key)).not.toContain(trailingSpaceKey);
+    expect(await repo.markRedeemedByKey({ key: redeemBaseKey, teamId })).toBe(true);
+
+    // 2. 长券码（>= 256 ASCII 字符）无损存取、核销、禁用及真重复唯一冲突
+    expect(
+      await repo.createMany({
+        items: [
+          {
+            key: longKey,
+            type: CouponTypeEnum.activity,
+            expiredAt: future,
+            subscriptions: [{ type: SubTypeEnum.extraPoints, durationDay: 7, totalPoints: 500 }]
+          }
+        ]
+      })
+    ).toBe(1);
+    const loadedLong = await repo.findByKey({ key: longKey });
+    expect(loadedLong?.key).toBe(longKey);
+
+    const dupLongErr = await repo
+      .createMany({
+        items: [
+          {
+            key: longKey,
+            type: CouponTypeEnum.activity,
+            expiredAt: future,
+            subscriptions: [{ type: SubTypeEnum.extraPoints, durationDay: 7, totalPoints: 600 }]
+          }
+        ]
+      })
+      .catch((error) => error);
+    expect(dupLongErr).toBeInstanceOf(DbUniqueConflictError);
+    if (ctx.dialect === 'oceanbase') {
+      expect(dupLongErr).toMatchObject({ table: TeamSubCouponTableName, constraint: 'fg_tsc_key' });
+    }
+
+    expect(await repo.markRedeemedByKey({ key: longKey, teamId })).toBe(true);
+    expect((await repo.findByKey({ key: longKey }))?.redeemedTeamId).toBe(teamId);
+    expect(await repo.disableByKeys({ keys: [longKey] })).toBe(1);
+    expect((await repo.findByKey({ key: longKey }))?.expiredAt?.getTime()).toBeLessThan(
+      future.getTime()
+    );
+  });
+
   it('commits and rolls back atomically in runInTransaction and enforces line-1 session validation', async () => {
     const teamId = createEntityId();
     const now = await getServerNow();
@@ -752,16 +873,19 @@ describe.each(
 
       const [byKeyPlan] = await explain(() => repo.findByKey({ key: 'explain-ob-coupon-1' }));
       expect(byKeyPlan).toContain('fg_tsc_key');
+      expect(byKeyPlan).not.toContain('TABLE FULL SCAN');
       const [activePlan] = await explain(() => repo.listActive());
       expect(activePlan).toContain('fg_tsc_redeemed_expired_id');
       const [redeemPlan] = await explain(() =>
         repo.markRedeemedByKey({ key: 'explain-ob-coupon-1', teamId: createEntityId() })
       );
       expect(redeemPlan).toContain('fg_tsc_key');
+      expect(redeemPlan).not.toContain('TABLE FULL SCAN');
       const [disablePlan] = await explain(() =>
         repo.disableByKeys({ keys: ['explain-ob-coupon-2'] })
       );
       expect(disablePlan).toContain('fg_tsc_key');
+      expect(disablePlan).not.toContain('TABLE FULL SCAN');
 
       // 81,921 字节 description 及 129 字符 transactionId 写后回读无截断
       const longCouponKey = `long-desc-${createEntityId()}`;
@@ -977,7 +1101,13 @@ describe('TeamSubCouponRepository Mongo-specific behavior, legacy upgrade, hybri
     expect(TEAM_SUB_COUPON_OCEANBASE_DDL).toContain(
       'CREATE TABLE IF NOT EXISTS `team_sub_coupons`'
     );
-    expect(TEAM_SUB_COUPON_OCEANBASE_DDL).toContain('UNIQUE KEY `fg_tsc_key` (`coupon_key`)');
+    expect(TEAM_SUB_COUPON_OCEANBASE_DDL).toContain('`coupon_key` MEDIUMTEXT NOT NULL');
+    expect(TEAM_SUB_COUPON_OCEANBASE_DDL).toContain(
+      '`coupon_key_sha256` CHAR(64) GENERATED ALWAYS AS (SHA2(`coupon_key`, 256)) STORED NOT NULL'
+    );
+    expect(TEAM_SUB_COUPON_OCEANBASE_DDL).toContain(
+      'UNIQUE KEY `fg_tsc_key` (`coupon_key_sha256`)'
+    );
     expect(TEAM_SUB_COUPON_OCEANBASE_DDL).toContain(
       'KEY `fg_tsc_redeemed_expired_id` (`redeemed_at`, `expired_at`, `_id`)'
     );

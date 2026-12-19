@@ -469,7 +469,8 @@ export const coreOceanBaseDdlMigrations: readonly OceanBaseDdlMigration[] = [
 ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;`,
       `CREATE TABLE IF NOT EXISTS \`team_sub_coupons\` (
   \`_id\` VARCHAR(24) NOT NULL,
-  \`coupon_key\` VARCHAR(255) NOT NULL,
+  \`coupon_key\` MEDIUMTEXT NOT NULL,
+  \`coupon_key_sha256\` CHAR(64) GENERATED ALWAYS AS (SHA2(\`coupon_key\`, 256)) STORED NOT NULL,
   \`type\` VARCHAR(64) NULL,
   \`price\` DOUBLE NULL,
   \`paid_amount\` DOUBLE NULL,
@@ -482,7 +483,7 @@ export const coreOceanBaseDdlMigrations: readonly OceanBaseDdlMigration[] = [
   \`expired_at\` DATETIME(3) NULL,
   \`explicit_null_mask\` BIGINT NOT NULL DEFAULT 0,
   PRIMARY KEY (\`_id\`),
-  UNIQUE KEY \`fg_tsc_key\` (\`coupon_key\`),
+  UNIQUE KEY \`fg_tsc_key\` (\`coupon_key_sha256\`),
   KEY \`fg_tsc_redeemed_expired_id\` (\`redeemed_at\`, \`expired_at\`, \`_id\`)
 ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;`,
       `CREATE TABLE IF NOT EXISTS \`team_subscriptions\` (

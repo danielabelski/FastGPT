@@ -23,8 +23,13 @@ import {
   parseOceanBaseIntegerColumn,
   parseOceanBaseJsonColumn,
   parseOceanBaseTinyIntBoolean,
+<<<<<<< HEAD
   parseOceanBaseUtcDate,
   queryOceanBaseServerTime,
+=======
+  sqlBinaryEq,
+  sqlBinaryIn,
+>>>>>>> e1d90c83b (fix(dal): enforce exact byte equality, long coupon keys, and remove dead password wrapper)
   sqlBitmaskClear,
   sqlBitmaskHasAll,
   sqlBitmaskHasAny,
@@ -988,6 +993,29 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
       '\\\\\\^\\$\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|'
     );
 
+    // 原始字节精确判等 / IN（免疫 PAD SPACE 与 NO_BACKSLASH_ESCAPES），非法列名与空数组 fail-closed
+    expect(() => sqlBinaryEq('bad col', 'a')).toThrow(RangeError);
+    expect(() => sqlBinaryIn('bad col', ['a'])).toThrow(RangeError);
+    expect(() => sqlBinaryIn('code', [])).toThrow(RangeError);
+
+    const binaryEqSql = mockDb
+      .selectFrom('ob_helper_items')
+      .select('_id')
+      .where(sqlBinaryEq('code', 'demo \\'))
+      .compile();
+    expect(binaryEqSql.sql).toContain('CAST(`code` AS BINARY) = ?');
+    expect(binaryEqSql.parameters).toEqual([Buffer.from('demo \\', 'utf8')]);
+
+    const binaryInSql = mockDb
+      .selectFrom('ob_helper_items')
+      .select('_id')
+      .where(sqlBinaryIn('t.code', ['demo', 'demo ']))
+      .compile();
+    expect(binaryInSql.sql).toContain('CAST(`t`.`code` AS BINARY) IN (?, ?)');
+    expect(binaryInSql.parameters).toEqual([
+      Buffer.from('demo', 'utf8'),
+      Buffer.from('demo ', 'utf8')
+    ]);
     // NO-PAD UTF-8 字节序：U+FFFF (EF BF BF) < U+1F600 😀 (F0 9F 98 80)，且区分尾空格 ('a' < 'a ')
     expect('\uFFFF' < '😀').toBe(false);
     expect(compareOceanBaseUtf8('\uFFFF', '😀')).toBeLessThan(0);
