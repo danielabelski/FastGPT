@@ -16,10 +16,9 @@ import { AppRepoToken } from '@fastgpt/dal/db/repos/app/repo';
 import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
+import { createHybridS3TtlRuntime } from '#fastgpt/app/test/utils/hybridS3TtlRuntime';
 import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
-import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
-import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import { EmbeddingModelDataSchema } from '@fastgpt/global/core/ai/model/schema';
@@ -33,7 +32,6 @@ import {
   TeamAppCreatePermissionVal,
   TeamDatasetCreatePermissionVal
 } from '@fastgpt/global/support/permission/user/constant';
-import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { getS3AvatarSource } from '@fastgpt/service/common/s3/sources/avatar';
 import * as vectorController from '@fastgpt/service/common/vectorDB/controller';
 import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
@@ -42,12 +40,6 @@ import { getFakeUsers } from '@test/datas/users';
 import { countAppDocs, findAppById } from '@test/utils/appFixture';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
 import { findDatasetDataDocById, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
-import {
-  createHybridAuthReadOnlyMockExecutor,
-  ensureHybridAuthDefaultGroup,
-  HYBRID_AUTH_OCEANBASE_TABLES,
-  selectCoreOceanBaseDdls
-} from '#fastgpt/app/test/utils/hybridAuthOceanBaseFixture';
 import { Call } from '@test/utils/request';
 import { insertResourcePermissionDoc } from '@test/utils/resourcePermissionFixture';
 
@@ -55,82 +47,17 @@ vi.mock('@fastgpt/service/common/string/tiktoken', () => ({
   countPromptTokens: vi.fn().mockResolvedValue(10)
 }));
 
-const s3TtlHybridTables = ['s3_ttls', ...HYBRID_AUTH_OCEANBASE_TABLES] as const;
-const s3TtlHybridDdls = selectCoreOceanBaseDdls(s3TtlHybridTables);
-let sharedObHarness: OceanBaseTestHarness | undefined;
-let sharedObUrl: string | undefined;
-
-const restoreMongoRuntime = async () => {
-  await closeDbRuntime();
-  configureDalRuntime({ dialect: 'mongo' });
-};
-
-const withHybridOceanBaseMongoRuntime = async (
-  fn: () => Promise<void>,
-  options?: { authTeamId?: string }
-) => {
-  const authTeamId = options?.authTeamId;
-  const mockDefaultGroup =
-    !sharedObUrl && authTeamId ? await ensureHybridAuthDefaultGroup(authTeamId) : undefined;
-  await closeDbRuntime();
-  try {
-    if (sharedObUrl) {
-      configureDalRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: sharedObUrl,
-        requireLegacyMongo: true
-      });
-      if (authTeamId) {
-        await ensureHybridAuthDefaultGroup(authTeamId);
-      }
-    } else {
-      const authReadMockOb = createHybridAuthReadOnlyMockExecutor(mockDefaultGroup);
-      configureDalRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_hybrid_boundary',
-        requireLegacyMongo: true,
-        oceanBaseExecutorResolver: () => authReadMockOb.db,
-        transactionRunner: async ({ execute }) => execute({ engine: 'oceanbase-hybrid' })
-      });
-    }
-    await fn();
-  } finally {
-    await restoreMongoRuntime();
-  }
-};
+const hybridRuntime = createHybridS3TtlRuntime();
 
 describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
-  beforeAll(async () => {
-    const obUri = process.env.FASTGPT_TEST_OCEANBASE_URI?.trim();
-    if (!obUri) return;
-    sharedObHarness = await createOceanBaseTestHarness({
-      uri: obUri,
-      tables: [...s3TtlHybridTables],
-      ddls: s3TtlHybridDdls
-    });
-    const row = await sharedObHarness.db
-      .selectNoFrom((eb) => eb.fn<string>('DATABASE', []).as('db'))
-      .executeTakeFirstOrThrow();
-    const parsedUrl = new URL(obUri);
-    parsedUrl.pathname = `/${row.db}`;
-    sharedObUrl = parsedUrl.toString();
-    await restoreMongoRuntime();
-  }, 60_000);
+  beforeAll(() => hybridRuntime.setup(), 60_000);
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    if (getConfiguredDbRuntime()?.dialect !== 'mongo') {
-      await restoreMongoRuntime();
-    }
+    await hybridRuntime.resetAfterEach();
   });
 
-  afterAll(async () => {
-    await closeDbRuntime();
-    await sharedObHarness?.close();
-    sharedObHarness = undefined;
-    sharedObUrl = undefined;
-    configureDalRuntime({ dialect: 'mongo' });
-  }, 60_000);
+  afterAll(() => hybridRuntime.teardown(), 60_000);
 
   it('dataset/create omits S3TtlRepoToken on non-S3 avatars and dataset/update statically declares Dataset/Collection/Permission/S3Ttl repos', async () => {
     const {
@@ -150,7 +77,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
     const managedAvatarUrl = `/api/system/img/${managedAvatarKey}`;
 
     let createdDatasetId = '';
-    await withHybridOceanBaseMongoRuntime(
+    await hybridRuntime.withHybridOceanBaseMongoRuntime(
       async () => {
         const staticOk = await Call(datasetCreateHandler, {
           auth: owner,
@@ -252,7 +179,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
     const managedAvatarUrl = `/api/system/img/${managedAvatarKey}`;
     let createdAppId = '';
 
-    await withHybridOceanBaseMongoRuntime(
+    await hybridRuntime.withHybridOceanBaseMongoRuntime(
       async () => {
         const staticOk = await Call(appCreateHandler, {
           auth: owner,
@@ -398,7 +325,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
 
     const { calls: txCalls } = spyOnRunInTransaction();
 
-    await withHybridOceanBaseMongoRuntime(async () => {
+    await hybridRuntime.withHybridOceanBaseMongoRuntime(async () => {
       const retryStart = txCalls.length;
       await expect(
         retryDocumentTrainingWork({
@@ -542,7 +469,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
       rebuilding: false
     };
 
-    await withHybridOceanBaseMongoRuntime(async () => {
+    await hybridRuntime.withHybridOceanBaseMongoRuntime(async () => {
       // 1. 纯文本自定义索引必须省略 S3TtlRepoToken 并在混合模式下成功写入。
       const plainIndexRes = await createDatasetDataIndex({
         data: baseDataItem,

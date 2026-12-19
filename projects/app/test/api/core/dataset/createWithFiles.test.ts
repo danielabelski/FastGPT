@@ -2,13 +2,11 @@ import { findDatasetRawDoc } from '@test/utils/datasetModelIssueFixture';
 import { addModelTestModel, getModelTestDefaults, setModelTestSnapshot } from '@test/modelCache';
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 import handler from '@/pages/api/core/dataset/createWithFiles';
+import { createHybridS3TtlRuntime } from '#fastgpt/app/test/utils/hybridS3TtlRuntime';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import { DbConfigurationError } from '@fastgpt/dal/db/errors';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
-import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
-import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
 import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
-import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { getCachedSystemModelHandle } from '@fastgpt/service/core/ai/model/catalog/cache';
 import * as dalTransaction from '@fastgpt/dal/db/transaction';
 import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
@@ -28,12 +26,6 @@ import * as teamLimit from '@fastgpt/service/support/permission/teamLimit';
 import type { parseHeaderCertRet } from '@test/mocks/request';
 import { getFakeUsers } from '@test/datas/users';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
-import {
-  createHybridAuthReadOnlyMockExecutor,
-  ensureHybridAuthDefaultGroup,
-  HYBRID_AUTH_OCEANBASE_TABLES,
-  selectCoreOceanBaseDdls
-} from '#fastgpt/app/test/utils/hybridAuthOceanBaseFixture';
 import { Call } from '@test/utils/request';
 
 /** 授予团队成员创建知识库的团队权限。 */
@@ -379,82 +371,17 @@ it('rejects a non-folder parent before creating a dataset with files', async () 
   ).toBe(0);
 });
 
-const s3TtlHybridTables = ['s3_ttls', ...HYBRID_AUTH_OCEANBASE_TABLES] as const;
-const s3TtlHybridDdls = selectCoreOceanBaseDdls(s3TtlHybridTables);
-let sharedObHarness: OceanBaseTestHarness | undefined;
-let sharedObUrl: string | undefined;
-
-const restoreMongoRuntime = async () => {
-  await closeDbRuntime();
-  configureDalRuntime({ dialect: 'mongo' });
-};
-
-const withHybridOceanBaseMongoRuntime = async (
-  fn: () => Promise<void>,
-  options?: { authTeamId?: string }
-) => {
-  const authTeamId = options?.authTeamId;
-  const mockDefaultGroup =
-    !sharedObUrl && authTeamId ? await ensureHybridAuthDefaultGroup(authTeamId) : undefined;
-  await closeDbRuntime();
-  try {
-    if (sharedObUrl) {
-      configureDalRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: sharedObUrl,
-        requireLegacyMongo: true
-      });
-      if (authTeamId) {
-        await ensureHybridAuthDefaultGroup(authTeamId);
-      }
-    } else {
-      const authReadMockOb = createHybridAuthReadOnlyMockExecutor(mockDefaultGroup);
-      configureDalRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_hybrid_boundary',
-        requireLegacyMongo: true,
-        oceanBaseExecutorResolver: () => authReadMockOb.db,
-        transactionRunner: async ({ execute }) => execute({ engine: 'oceanbase-hybrid' })
-      });
-    }
-    await fn();
-  } finally {
-    await restoreMongoRuntime();
-  }
-};
+const hybridRuntime = createHybridS3TtlRuntime();
 
 describe('createWithFiles S3-TTL hybrid mode boundary', () => {
-  beforeAll(async () => {
-    const obUri = process.env.FASTGPT_TEST_OCEANBASE_URI?.trim();
-    if (!obUri) return;
-    sharedObHarness = await createOceanBaseTestHarness({
-      uri: obUri,
-      tables: [...s3TtlHybridTables],
-      ddls: s3TtlHybridDdls
-    });
-    const row = await sharedObHarness.db
-      .selectNoFrom((eb) => eb.fn<string>('DATABASE', []).as('db'))
-      .executeTakeFirstOrThrow();
-    const parsedUrl = new URL(obUri);
-    parsedUrl.pathname = `/${row.db}`;
-    sharedObUrl = parsedUrl.toString();
-    await restoreMongoRuntime();
-  }, 60_000);
+  beforeAll(() => hybridRuntime.setup(), 60_000);
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    if (getConfiguredDbRuntime()?.dialect !== 'mongo') {
-      await restoreMongoRuntime();
-    }
+    await hybridRuntime.resetAfterEach();
   });
 
-  afterAll(async () => {
-    await closeDbRuntime();
-    await sharedObHarness?.close();
-    sharedObHarness = undefined;
-    sharedObUrl = undefined;
-    configureDalRuntime({ dialect: 'mongo' });
-  }, 60_000);
+  afterAll(() => hybridRuntime.teardown(), 60_000);
 
   it('omits S3TtlRepoToken and succeeds in hybrid mode when files is empty and avatar is static', async () => {
     const {
@@ -464,7 +391,7 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
 
     const { calls: txCalls } = spyOnRunInTransaction();
 
-    await withHybridOceanBaseMongoRuntime(
+    await hybridRuntime.withHybridOceanBaseMongoRuntime(
       async () => {
         const res = await Call<
           CreateDatasetWithFilesBody,
@@ -505,9 +432,9 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
 
     const { calls: txCalls } = spyOnRunInTransaction();
 
-    await withHybridOceanBaseMongoRuntime(
+    await hybridRuntime.withHybridOceanBaseMongoRuntime(
       async () => {
-        const copySpy = sharedObUrl
+        const copySpy = hybridRuntime.hasRealOceanBase()
           ? undefined
           : vi
               .spyOn(S3PrivateBucket.prototype, 'copy')
