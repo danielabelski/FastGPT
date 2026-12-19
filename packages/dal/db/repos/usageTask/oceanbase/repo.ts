@@ -6,7 +6,10 @@ import { isPlainRecord } from '@fastgpt/global/common/system/utils';
 import {
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
   OceanBaseRepositoryBase,
-  parseOceanBaseJsonColumn
+  parseOceanBaseJsonColumn,
+  sqlBinaryEq,
+  sqlOceanBaseJson,
+  sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import type { DbRuntime } from '../../../runtime';
 import type { DbSession } from '../../../types';
@@ -97,28 +100,44 @@ export class OceanBaseUsageTaskRepository
     const executor = this.db(tx);
     const payload = StoredUsageSchema.parse(input);
     const payloadHash = digest(canonicalJsonStringify(payload));
-    const serializedPayload = JSON.stringify(payload);
+    const payloadJson = sqlOceanBaseJson(payload);
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const insertRes = await executor
-        .insertInto(UsageTaskTableName)
-        .ignore()
-        .values({
-          _id: payload.eventId,
-          team_id: payload.teamId,
-          created_at: sql<Date>`UTC_TIMESTAMP(3)`,
-          payload_hash: payloadHash,
-          status: 'pending',
-          payload_json: serializedPayload,
-          usage_id: null,
-          settled_at: null,
-          expires_at: null,
-          blocked_at: null,
-          reason: null
-        })
-        .executeTakeFirst();
+      let inserted = false;
+      try {
+        // 避免使用 INSERT IGNORE（会吞掉 1406 等非唯一冲突写错误），仅捕获本表 PRIMARY 重复并走后续状态判定。
+        await this.withUniqueConflict(() =>
+          executor
+            .insertInto(UsageTaskTableName)
+            .values({
+              _id: payload.eventId,
+              team_id: payload.teamId,
+              created_at: sql<Date>`UTC_TIMESTAMP(3)`,
+              payload_hash: payloadHash,
+              status: 'pending',
+              payload_json: payloadJson,
+              usage_id: null,
+              settled_at: null,
+              expires_at: null,
+              blocked_at: null,
+              reason: null
+            })
+            .executeTakeFirst()
+        );
+        inserted = true;
+      } catch (error) {
+        if (
+          !this.isUniqueConflictOnKey({
+            error,
+            table: UsageTaskTableName,
+            keyNames: ['PRIMARY']
+          })
+        ) {
+          throw error;
+        }
+      }
 
-      if (Number(insertRes?.numInsertedOrUpdatedRows ?? 0n) > 0) {
+      if (inserted) {
         return true;
       }
 
@@ -130,7 +149,7 @@ export class OceanBaseUsageTaskRepository
           created_at: sql<Date>`UTC_TIMESTAMP(3)`,
           payload_hash: payloadHash,
           status: 'pending',
-          payload_json: serializedPayload,
+          payload_json: payloadJson,
           usage_id: null,
           settled_at: null,
           expires_at: null,
@@ -171,6 +190,7 @@ export class OceanBaseUsageTaskRepository
       .selectFrom(UsageTaskTableName)
       .select('_id')
       .where('team_id', '=', teamId)
+      .where(sqlBinaryEq('team_id', teamId))
       .where('status', '=', 'pending')
       .where(notExpiredPredicate())
       .limit(1)
@@ -227,6 +247,7 @@ export class OceanBaseUsageTaskRepository
       .selectFrom(UsageTaskTableName)
       .select(['_id', 'team_id', 'payload_hash', 'payload_json'])
       .where('team_id', '=', teamId)
+      .where(sqlBinaryEq('team_id', teamId))
       .where('status', '=', 'pending')
       .where(notExpiredPredicate())
       .orderBy('created_at', 'asc')
@@ -289,9 +310,10 @@ export class OceanBaseUsageTaskRepository
         .set({
           status: 'blocked',
           blocked_at: sql<Date>`UTC_TIMESTAMP(3)`,
-          reason
+          reason: sqlOceanBaseUtf8Bin(reason)
         })
         .where('team_id', '=', teamId)
+        .where(sqlBinaryEq('team_id', teamId))
         .where('status', '=', 'pending')
         .where('_id', 'in', chunk)
         .where(notExpiredPredicate())
@@ -337,6 +359,7 @@ export class OceanBaseUsageTaskRepository
           payload_json: null
         })
         .where('team_id', '=', teamId)
+        .where(sqlBinaryEq('team_id', teamId))
         .where('status', '=', 'pending')
         .where(
           '_id',

@@ -7,7 +7,11 @@ import { injectRepo } from '@fastgpt/dal/db/container';
 import { DbConfigurationError, DbUniqueConflictError } from '@fastgpt/dal/db/errors';
 import { inspectMongoIndexes, syncMongoCollectionIndexes } from '@fastgpt/dal/db/mongo/indexSync';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
-import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
+import {
+  createManagedDbSession,
+  runInTransaction,
+  unwrapNativeDbSession
+} from '@fastgpt/dal/db/transaction';
 import {
   assertLegacyMongoIndexUpgradeInPlace,
   captureAndExplainMongoQuery,
@@ -1579,6 +1583,249 @@ describe('UsageItemRepository contract suite', () => {
           expect(incPlans.length).toBeGreaterThanOrEqual(1);
           expect(incPlans.every((p) => p.includes('fg_usage_items_usage_id'))).toBe(true);
         }
+      });
+
+      it('writes and accumulates backslash modelId/name/model losslessly under OceanBase NO_BACKSLASH_ESCAPES from an empty table', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const repo = injectRepo(UsageItemRepoToken);
+        const obDb = getOceanBaseDb();
+        const teamId = createEntityId();
+        const canonicalHex = '507f1f77bcf86cd799439088';
+
+        const singleUsageId = createEntityId();
+        const bulkSmallUsageId = createEntityId();
+        const bulkLargeUsageId = createEntityId();
+        const createdUsageId = createEntityId();
+        const nullModelUsageId = createEntityId();
+        const hexUsageId = createEntityId();
+        const backfillUsageId = createEntityId();
+
+        await ctx.insertRawRow({
+          table: UsageItemTableName,
+          row: {
+            _id: createEntityId(),
+            team_id: teamId,
+            usage_id: backfillUsageId,
+            name: null,
+            amount: 1,
+            item_type: UsageItemTypeEnum.training_qa,
+            model_id: 'legacy\\m',
+            time: new Date()
+          }
+        });
+
+        await runInTransaction(
+          async (tx) => {
+            const txDb = unwrapNativeDbSession(tx, {
+              dialect: 'oceanbase',
+              datasource: 'main'
+            }) as Kysely<UsageItemDatabase>;
+            const modeRow = await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(
+              txDb
+            );
+            const originalMode = modeRow.rows[0]?.mode ?? '';
+            const strictMode = originalMode.includes('NO_BACKSLASH_ESCAPES')
+              ? originalMode
+              : originalMode.length > 0
+                ? `${originalMode},NO_BACKSLASH_ESCAPES`
+                : 'NO_BACKSLASH_ESCAPES';
+            await sql`SET SESSION sql_mode = ${strictMode}`.execute(txDb);
+            try {
+              // 1. incrementOne 连续两次累加单反斜杠 modelId（空表起写）-> 只保留 1 行且 amount === 6
+              for (let i = 0; i < 2; i += 1) {
+                await repo.incrementOne({
+                  data: {
+                    teamId,
+                    usageId: singleUsageId,
+                    itemType: UsageItemTypeEnum.training_qa,
+                    modelId: 'a\\b',
+                    upsertName: 'Backslash\\One',
+                    amountDelta: 3
+                  },
+                  tx
+                });
+              }
+
+              // 2. bulkIncrement (<= 20) 连续两次累加单反斜杠 modelId -> 只保留 1 行且 amount === 6
+              const smallBatch = [
+                {
+                  teamId,
+                  usageId: bulkSmallUsageId,
+                  itemType: UsageItemTypeEnum.training_qa,
+                  modelId: 'b\\c',
+                  upsertName: 'Backslash\\Small',
+                  amountDelta: 3
+                },
+                {
+                  teamId,
+                  usageId: createEntityId(),
+                  itemType: UsageItemTypeEnum.training_vector,
+                  modelId: 'small-filler\\0',
+                  upsertName: 'Small Filler',
+                  amountDelta: 1
+                }
+              ];
+              await repo.bulkIncrement({ items: smallBatch, tx });
+              await repo.bulkIncrement({ items: smallBatch, tx });
+
+              // 3. bulkIncrement (> 20) 连续两次累加单反斜杠 modelId -> 只保留 1 行且 amount === 6
+              const largeFillers = Array.from({ length: 20 }, (_, idx) => ({
+                teamId,
+                usageId: createEntityId(),
+                itemType: UsageItemTypeEnum.training_vector,
+                modelId: `large-filler\\${idx}`,
+                upsertName: `Large Filler ${idx}`,
+                amountDelta: 1
+              }));
+              const largeBatch = [
+                {
+                  teamId,
+                  usageId: bulkLargeUsageId,
+                  itemType: UsageItemTypeEnum.training_qa,
+                  modelId: 'c\\d',
+                  upsertName: 'Backslash\\Large',
+                  amountDelta: 3
+                },
+                ...largeFillers
+              ];
+              await repo.bulkIncrement({ items: largeBatch, tx });
+              await repo.bulkIncrement({ items: largeBatch, tx });
+
+              // 4. createMany 写入含反斜杠 name/modelId/model，随后 incrementOne 精确累加
+              await repo.createMany({
+                items: [
+                  {
+                    teamId,
+                    usageId: createdUsageId,
+                    name: 'Created\\Name',
+                    itemType: UsageItemTypeEnum.training_qa,
+                    modelId: 'd\\e',
+                    model: 'Model\\Display',
+                    amount: 2
+                  },
+                  {
+                    teamId,
+                    usageId: nullModelUsageId,
+                    name: 'NullModel\\Row',
+                    itemType: UsageItemTypeEnum.training_vector,
+                    amount: 5
+                  }
+                ],
+                tx
+              });
+              await repo.incrementOne({
+                data: {
+                  teamId,
+                  usageId: createdUsageId,
+                  itemType: UsageItemTypeEnum.training_qa,
+                  modelId: 'd\\e',
+                  upsertName: 'ShouldNotOverwrite',
+                  amountDelta: 4
+                },
+                tx
+              });
+
+              // 5. 大写 24-hex modelId 归一化合并 & COALESCE 回填含反斜杠旧行 name
+              await repo.incrementOne({
+                data: {
+                  teamId,
+                  usageId: hexUsageId,
+                  itemType: UsageItemTypeEnum.training_qa,
+                  modelId: canonicalHex.toUpperCase(),
+                  upsertName: 'Hex Row',
+                  amountDelta: 2
+                },
+                tx
+              });
+              await repo.incrementOne({
+                data: {
+                  teamId,
+                  usageId: hexUsageId,
+                  itemType: UsageItemTypeEnum.training_qa,
+                  modelId: canonicalHex,
+                  upsertName: 'Hex Row Ignore',
+                  amountDelta: 4
+                },
+                tx
+              });
+              await repo.incrementOne({
+                data: {
+                  teamId,
+                  usageId: backfillUsageId,
+                  itemType: UsageItemTypeEnum.training_qa,
+                  modelId: 'legacy\\m',
+                  upsertName: 'Filled\\Name',
+                  amountDelta: 2
+                },
+                tx
+              });
+            } finally {
+              await sql`SET SESSION sql_mode = ${originalMode}`.execute(txDb);
+            }
+          },
+          { repos: [UsageItemRepoToken] }
+        );
+
+        const singleRows = await repo.listByUsageIds({ teamId, usageIds: [singleUsageId] });
+        expect(singleRows).toHaveLength(1);
+        expect(singleRows[0]).toMatchObject({
+          modelId: 'a\\b',
+          name: 'Backslash\\One',
+          amount: 6
+        });
+
+        const smallRows = await repo.listByUsageIds({ teamId, usageIds: [bulkSmallUsageId] });
+        expect(smallRows).toHaveLength(1);
+        expect(smallRows[0]).toMatchObject({
+          modelId: 'b\\c',
+          name: 'Backslash\\Small',
+          amount: 6
+        });
+
+        const largeRows = await repo.listByUsageIds({ teamId, usageIds: [bulkLargeUsageId] });
+        expect(largeRows).toHaveLength(1);
+        expect(largeRows[0]).toMatchObject({
+          modelId: 'c\\d',
+          name: 'Backslash\\Large',
+          amount: 6
+        });
+
+        const createdRows = await repo.listByUsageIds({ teamId, usageIds: [createdUsageId] });
+        expect(createdRows).toHaveLength(1);
+        expect(createdRows[0]).toMatchObject({
+          modelId: 'd\\e',
+          name: 'Created\\Name',
+          model: 'Model\\Display',
+          amount: 6
+        });
+
+        const rawNullRow = await obDb
+          .selectFrom(UsageItemTableName)
+          .select(['model_id', 'model', 'name'])
+          .where('usage_id', '=', nullModelUsageId)
+          .executeTakeFirstOrThrow();
+        expect(rawNullRow).toEqual({
+          model_id: null,
+          model: null,
+          name: 'NullModel\\Row'
+        });
+
+        const hexRows = await repo.listByUsageIds({ teamId, usageIds: [hexUsageId] });
+        expect(hexRows).toHaveLength(1);
+        expect(hexRows[0]).toMatchObject({
+          modelId: canonicalHex,
+          amount: 6
+        });
+
+        const backfillRows = await repo.listByUsageIds({ teamId, usageIds: [backfillUsageId] });
+        expect(backfillRows).toHaveLength(1);
+        expect(backfillRows[0]).toMatchObject({
+          modelId: 'legacy\\m',
+          name: 'Filled\\Name',
+          amount: 3
+        });
       });
     });
   }

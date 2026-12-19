@@ -10,7 +10,9 @@ import {
   compareOceanBaseUtf8,
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
   OceanBaseRepositoryBase,
-  sqlBinaryEq
+  sqlBinaryEq,
+  sqlOceanBaseNullableUtf8Bin,
+  sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import type { DbRuntime } from '../../../runtime';
 import type { DbReadOptions, DbWriteOptions } from '../../../types';
@@ -87,7 +89,7 @@ const buildInsertRowFromIncrement = (
     _id: createEntityId(),
     team_id: parsed.teamId,
     usage_id: parsed.usageId,
-    name: parsed.upsertName!,
+    name: sqlOceanBaseUtf8Bin(parsed.upsertName!),
     amount: parsed.amountDelta,
     item_type: parsed.itemType,
     time: parsed.occurredAt ?? sql<Date>`UTC_TIMESTAMP(3)`,
@@ -100,7 +102,7 @@ const buildInsertRowFromIncrement = (
     duration: parsed.durationDelta ? parsed.durationDelta : null,
     pages: parsed.pagesDelta ? parsed.pagesDelta : null,
     count: parsed.countDelta ? parsed.countDelta : null,
-    model_id: parsed.modelId ?? null,
+    model_id: sqlOceanBaseNullableUtf8Bin(parsed.modelId ?? null),
     model: null
   };
 };
@@ -160,7 +162,7 @@ export class OceanBaseUsageItemRepository
         ...(parsed.upsertName !== undefined
           ? {
               // 对齐 Mongo `$ifNull`：仅在旧行 name/time 为 NULL 时补齐，不覆盖已有值（含空串 name）。
-              name: sql`COALESCE(${sql.ref('name')}, ${parsed.upsertName})`,
+              name: sql`COALESCE(${sql.ref('name')}, ${sqlOceanBaseUtf8Bin(parsed.upsertName)})`,
               time:
                 parsed.occurredAt !== undefined
                   ? sql`COALESCE(${sql.ref('time')}, ${parsed.occurredAt})`
@@ -255,7 +257,7 @@ export class OceanBaseUsageItemRepository
             _id: parsed._id ?? createEntityId(),
             team_id: parsed.teamId,
             usage_id: parsed.usageId,
-            name: parsed.name,
+            name: sqlOceanBaseUtf8Bin(parsed.name),
             amount: parsed.amount,
             item_type: parsed.itemType ?? null,
             time: parsed.time ?? now,
@@ -268,8 +270,8 @@ export class OceanBaseUsageItemRepository
             duration: parsed.duration ?? null,
             pages: parsed.pages ?? null,
             count: parsed.count ?? null,
-            model_id: parsed.modelId ?? null,
-            model: parsed.model ?? null
+            model_id: sqlOceanBaseNullableUtf8Bin(parsed.modelId ?? null),
+            model: sqlOceanBaseNullableUtf8Bin(parsed.model ?? null)
           };
         });
       }

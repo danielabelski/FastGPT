@@ -24,7 +24,8 @@ import {
   parseOceanBaseJsonColumn,
   sqlBitmaskHasAny,
   sqlBitmaskHasNone,
-  sqlLikeWithEscape
+  sqlLikeWithEscape,
+  sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import { clampQueryLimit, clampQueryOffset, PersistedDateSchema } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
@@ -521,7 +522,7 @@ export class OceanBaseUsageRepository
       team_id: parsed.teamId,
       tmb_id: parsed.tmbId,
       source: parsed.source,
-      app_name: parsed.appName,
+      app_name: sqlOceanBaseUtf8Bin(parsed.appName),
       total_points: parsed.totalPoints,
       time: docTime,
       created_at: docTime,
@@ -576,7 +577,7 @@ export class OceanBaseUsageRepository
               team_id: parsed.teamId,
               tmb_id: parsed.tmbId,
               source: parsed.source,
-              app_name: parsed.appName,
+              app_name: sqlOceanBaseUtf8Bin(parsed.appName),
               total_points: parsed.totalPoints,
               time: docTime,
               created_at: docTime,

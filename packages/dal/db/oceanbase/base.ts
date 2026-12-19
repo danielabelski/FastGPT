@@ -587,6 +587,30 @@ export const sqlCaseInsensitiveContains = (
 };
 
 /**
+ * 可空字符串的原始 UTF-8 字节写入表达式（`null` 原样透传为 SQL `NULL`）。
+ */
+export const sqlOceanBaseNullableUtf8Bin = (value: string | null): RawBuilder<string> | null =>
+  value === null ? null : sqlOceanBaseUtf8Bin(value);
+
+/**
+ * 将 JSON 值经 `sqlOceanBaseUtf8Bin` 无损序列化并 `CAST(... AS JSON)` 写入 OceanBase，
+ * 避免 `NO_BACKSLASH_ESCAPES` 会话下字符串转义翻倍导致 JSON 内容失真或报 `3140`。
+ */
+export const sqlOceanBaseJson = (value: unknown): RawBuilder<string> => {
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) {
+    throw new TypeError('sqlOceanBaseJson value must be JSON-serializable (got undefined)');
+  }
+  return sql<string>`CAST(${sqlOceanBaseUtf8Bin(serialized)} AS JSON)`;
+};
+
+/**
+ * 可空 JSON 值的无损写入表达式（`null` / `undefined` 原样透传为 SQL `NULL`）。
+ */
+export const sqlOceanBaseNullableJson = (value: unknown): RawBuilder<string> | null =>
+  value === null || value === undefined ? null : sqlOceanBaseJson(value);
+
+/**
  * 构造按原始 UTF-8 字节精确判等的 OceanBase 条件表达式。
  * 通过 `CAST(... AS BINARY)` 配合 `Buffer`（mysql2 文本协议序列化为 `X'...'`）规避
  * `utf8mb4_bin` 的 `PAD SPACE` 尾空格忽略语义以及 `NO_BACKSLASH_ESCAPES` 会话转义差异。

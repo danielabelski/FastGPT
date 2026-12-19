@@ -17,7 +17,11 @@ import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
 import { UsageTaskRepoToken } from '@fastgpt/dal/db/repos/usageTask/repo';
 import type { StoredUsage } from '@fastgpt/dal/db/repos/usageTask/repo.type';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
-import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
+import {
+  createManagedDbSession,
+  runInTransaction,
+  unwrapNativeDbSession
+} from '@fastgpt/dal/db/transaction';
 import {
   createContractBackends,
   createMockOceanBaseKysely,
@@ -89,7 +93,7 @@ describe('UsageTaskRepository OceanBase DDL, L0 SQL & runtime boundaries', () =>
 
   it('enforces line-1 runtime and foreign-dialect DbSession guards on OceanBase and Mongo', async () => {
     const { db, queries } = createMockOceanBaseKysely((q) => {
-      if (q.sql.startsWith('insert ignore into')) {
+      if (q.sql.startsWith('insert into `usage_tasks`')) {
         return { rows: [], numAffectedRows: 1n };
       }
       return { rows: [] };
@@ -104,7 +108,87 @@ describe('UsageTaskRepository OceanBase DDL, L0 SQL & runtime boundaries', () =>
     const repo = injectRepo(UsageTaskRepoToken);
     const event = makeAppendEvent();
     expect(await repo.register(event)).toBe(true);
-    expect(queries[0]?.sql).toContain('insert ignore into `usage_tasks`');
+    expect(queries[0]?.sql).toContain('insert into `usage_tasks`');
+    expect(queries[0]?.sql).not.toContain('insert ignore');
+    expect(queries[0]?.sql).toContain('CAST(CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin AS JSON)');
+
+    // 仅捕获本表 PRIMARY 重复（含无表名前缀的原始 1062 错误）；其他键冲突与非重复写错误原样抛出
+    const createMockWithInsertError = (err: unknown) => {
+      const mock = createMockOceanBaseKysely((q) => {
+        if (q.sql.startsWith('insert into `usage_tasks`')) {
+          throw err;
+        }
+        if (q.sql.startsWith('update `usage_tasks`')) {
+          return { rows: [], numAffectedRows: 0n };
+        }
+        if (q.sql.startsWith('select')) {
+          return {
+            rows: [
+              {
+                status: 'pending',
+                payload_hash: buildCanonicalHash(event)
+              }
+            ]
+          };
+        }
+        return { rows: [] };
+      });
+      return mock;
+    };
+
+    const barePrimaryDup = Object.assign(
+      new Error(`Duplicate entry '${event.eventId}' for key 'PRIMARY'`),
+      { errno: 1062, code: 'ER_DUP_ENTRY' }
+    );
+    const bareDupMock = createMockWithInsertError(barePrimaryDup);
+    await closeDbRuntime();
+    configureDbRuntime({
+      dialect: 'oceanbase',
+      mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
+      oceanBaseExecutorResolver: () => bareDupMock.db
+    });
+    expect(await injectRepo(UsageTaskRepoToken).register(event)).toBe(true);
+    expect(bareDupMock.queries.some((q) => q.sql.startsWith('update `usage_tasks`'))).toBe(true);
+    expect(bareDupMock.queries.some((q) => q.sql.startsWith('select'))).toBe(true);
+
+    const otherKeyDup = Object.assign(new Error("Duplicate entry 'x' for key 'fg_other'"), {
+      errno: 1062,
+      code: 'ER_DUP_ENTRY'
+    });
+    const otherKeyMock = createMockWithInsertError(otherKeyDup);
+    await closeDbRuntime();
+    configureDbRuntime({
+      dialect: 'oceanbase',
+      mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
+      oceanBaseExecutorResolver: () => otherKeyMock.db
+    });
+    await expect(injectRepo(UsageTaskRepoToken).register(event)).rejects.toMatchObject({
+      name: 'DbUniqueConflictError',
+      table: UsageTaskTableName,
+      constraint: 'fg_other'
+    });
+
+    const nonDupErr = Object.assign(new Error("Data too long for column 'reason'"), {
+      errno: 1406,
+      code: 'ER_DATA_TOO_LONG'
+    });
+    const nonDupMock = createMockWithInsertError(nonDupErr);
+    await closeDbRuntime();
+    configureDbRuntime({
+      dialect: 'oceanbase',
+      mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
+      oceanBaseExecutorResolver: () => nonDupMock.db
+    });
+    await expect(injectRepo(UsageTaskRepoToken).register(event)).rejects.toBe(nonDupErr);
+
+    // 恢复正常 mock 供后续会话守卫断言复用
+    await closeDbRuntime();
+    configureDbRuntime({
+      dialect: 'oceanbase',
+      mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
+      oceanBaseExecutorResolver: () => db
+    });
+    const guardedRepo = injectRepo(UsageTaskRepoToken);
 
     const foreignMongo = createManagedDbSession({
       dialect: 'mongo',
@@ -118,11 +202,17 @@ describe('UsageTaskRepository OceanBase DDL, L0 SQL & runtime boundaries', () =>
     });
     try {
       for (const badTx of [foreignMongo.session, wrongDatasourceOb.session]) {
-        await expect(repo.register(event, badTx)).rejects.toThrow(DbConfigurationError);
-        await expect(repo.hasPending(event.teamId, badTx)).rejects.toThrow(DbConfigurationError);
-        await expect(repo.readBatch(event.teamId, 10, badTx)).rejects.toThrow(DbConfigurationError);
-        await expect(repo.settle(event.teamId, [], badTx)).rejects.toThrow(DbConfigurationError);
-        await expect(repo.block(event.teamId, [], 'reason', badTx)).rejects.toThrow(
+        await expect(guardedRepo.register(event, badTx)).rejects.toThrow(DbConfigurationError);
+        await expect(guardedRepo.hasPending(event.teamId, badTx)).rejects.toThrow(
+          DbConfigurationError
+        );
+        await expect(guardedRepo.readBatch(event.teamId, 10, badTx)).rejects.toThrow(
+          DbConfigurationError
+        );
+        await expect(guardedRepo.settle(event.teamId, [], badTx)).rejects.toThrow(
+          DbConfigurationError
+        );
+        await expect(guardedRepo.block(event.teamId, [], 'reason', badTx)).rejects.toThrow(
           DbConfigurationError
         );
       }
@@ -640,7 +730,7 @@ describe('UsageTaskRepository dual-engine contract suite', () => {
           }
         });
         expect(pendingTeamsPlan).toContain('fg_usage_task_status_team');
-        // 过期键复用 register（insert ignore -> update reset）先在事务外提交，避免池连接更新不可见
+        // 过期键复用 register（普通 insert 命中 PRIMARY 1062 -> update reset）先在事务外提交，避免池连接更新不可见
         const reusableEvent = makeAppendEvent({ teamId: expiredTeam });
         expect(await repo.register(reusableEvent)).toBe(true);
         await runInTransaction((tx) => repo.settle(expiredTeam, [reusableEvent], tx), {
@@ -736,6 +826,151 @@ describe('UsageTaskRepository dual-engine contract suite', () => {
           { repos: [UsageTaskRepoToken] }
         );
       }
+    });
+
+    it('rejects trailing-space and invalid teamId across reads, block, and settle without mutating pending tasks', async () => {
+      const teamId = createEntityId();
+      const event = makeAppendEvent({ teamId });
+      expect(await repo.register(event)).toBe(true);
+
+      await runInTransaction(
+        async (tx) => {
+          for (const badTeamId of [`${teamId} `, 'invalid-team']) {
+            expect(await repo.hasPending(badTeamId, tx), badTeamId).toBe(false);
+            expect(await repo.readBatch(badTeamId, 10, tx), badTeamId).toEqual({
+              events: [],
+              invalid: [],
+              hasMore: false
+            });
+            await expect(repo.block(badTeamId, [event.eventId], 'bad', tx)).rejects.toThrow(
+              'Usage block count mismatch'
+            );
+            await expect(repo.settle(badTeamId, [event], tx)).rejects.toThrow(
+              'Usage settlement count mismatch'
+            );
+          }
+
+          // 原合法团队任务必须仍处于 pending 且载荷完整无损
+          expect(await repo.hasPending(teamId, tx)).toBe(true);
+          expect(await repo.readBatch(teamId, 10, tx)).toEqual({
+            events: [event],
+            invalid: [],
+            hasMore: false
+          });
+        },
+        { repos: [UsageTaskRepoToken] }
+      );
+    });
+
+    it('preserves backslashes/quotes under NO_BACKSLASH_ESCAPES and keeps explicit tx healthy after caught duplicate PRIMARY insert', async () => {
+      if (ctx.dialect !== 'oceanbase') {
+        return;
+      }
+
+      const obDb = getOceanBaseDb();
+      const teamId = createEntityId();
+      const backslashEvent: StoredUsage = {
+        eventId: createEntityId(),
+        teamId,
+        occurredAt: new Date('2026-12-10T09:00:00.000Z'),
+        detailMode: 'create',
+        usage: {
+          tmbId: createEntityId(),
+          source: UsageSourceEnum.fastgpt,
+          appName: 'App\\"1\\end',
+          totalPoints: 3,
+          list: [
+            {
+              moduleName: 'Mod\\"a\\b',
+              amount: 3,
+              itemType: UsageItemTypeEnum.training_vector,
+              modelId: 'm\\id',
+              model: 'm\\"disp'
+            }
+          ]
+        }
+      };
+
+      // 先准备一条过期 settled 任务（在事务外提交），验证事务内 register 捕获 1062 后不污染事务且可完成 reset/select/commit
+      const expiredEvent = makeAppendEvent({ teamId });
+      expect(await repo.register(expiredEvent)).toBe(true);
+      await runInTransaction((tx) => repo.settle(teamId, [expiredEvent], tx), {
+        repos: [UsageTaskRepoToken]
+      });
+      await obDb
+        .updateTable(UsageTaskTableName)
+        .set({ expires_at: new Date(Date.now() - 60_000) })
+        .where('_id', '=', expiredEvent.eventId)
+        .execute();
+
+      const resetBackslashEvent: StoredUsage = {
+        ...backslashEvent,
+        eventId: expiredEvent.eventId
+      };
+      const blockReason = 'err\\x"y';
+
+      await runInTransaction(
+        async (tx) => {
+          const txDb = unwrapNativeDbSession(tx, {
+            dialect: 'oceanbase',
+            datasource: 'main'
+          }) as Kysely<UsageTaskDatabase>;
+          const modeRow = await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(
+            txDb
+          );
+          const originalMode = modeRow.rows[0]?.mode ?? '';
+          const strictMode = originalMode.includes('NO_BACKSLASH_ESCAPES')
+            ? originalMode
+            : originalMode.length > 0
+              ? `${originalMode},NO_BACKSLASH_ESCAPES`
+              : 'NO_BACKSLASH_ESCAPES';
+          await sql`SET SESSION sql_mode = ${strictMode}`.execute(txDb);
+          try {
+            // 1. 新建含反斜杠/引号载荷 -> 回读无 3140、无双反斜杠
+            expect(await repo.register(backslashEvent, tx)).toBe(true);
+            // 2. 同载荷 pending 重复插入（显式 tx 内捕获 1062）-> 返回 true
+            expect(await repo.register(backslashEvent, tx)).toBe(true);
+            // 3. 同 eventId 不同载荷（显式 tx 内捕获 1062）-> 抛冲突
+            await expect(
+              repo.register(
+                makeAppendEvent({
+                  eventId: backslashEvent.eventId,
+                  teamId,
+                  items: [{ moduleName: 'Other', amount: 1 }]
+                }),
+                tx
+              )
+            ).rejects.toThrow('Usage event ID conflict');
+            // 4. 过期已结算行在显式 tx 内捕获 1062 后通过 UPDATE reset（同样走 sqlOceanBaseJson）复位成功
+            expect(await repo.register(resetBackslashEvent, tx)).toBe(true);
+
+            const batch = await repo.readBatch(teamId, 10, tx);
+            expect(batch.invalid).toEqual([]);
+            expect(batch.events).toHaveLength(2);
+            expect(batch.events.find((e) => e.eventId === backslashEvent.eventId)).toEqual(
+              backslashEvent
+            );
+            expect(batch.events.find((e) => e.eventId === resetBackslashEvent.eventId)).toEqual(
+              resetBackslashEvent
+            );
+
+            // 5. block 写入含反斜杠 reason，回读原文一致；settled 后事务内再次 register 返回 false
+            await repo.block(teamId, [backslashEvent.eventId], blockReason, tx);
+            await repo.settle(teamId, [resetBackslashEvent], tx);
+            expect(await repo.register(resetBackslashEvent, tx)).toBe(false);
+          } finally {
+            await sql`SET SESSION sql_mode = ${originalMode}`.execute(txDb);
+          }
+        },
+        { repos: [UsageTaskRepoToken] }
+      );
+
+      const blockedRow = await obDb
+        .selectFrom(UsageTaskTableName)
+        .select('reason')
+        .where('_id', '=', backslashEvent.eventId)
+        .executeTakeFirstOrThrow();
+      expect(blockedRow.reason).toBe(blockReason);
     });
   });
 });

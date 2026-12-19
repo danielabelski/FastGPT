@@ -23,13 +23,10 @@ import {
   parseOceanBaseIntegerColumn,
   parseOceanBaseJsonColumn,
   parseOceanBaseTinyIntBoolean,
-<<<<<<< HEAD
   parseOceanBaseUtcDate,
   queryOceanBaseServerTime,
-=======
   sqlBinaryEq,
   sqlBinaryIn,
->>>>>>> e1d90c83b (fix(dal): enforce exact byte equality, long coupon keys, and remove dead password wrapper)
   sqlBitmaskClear,
   sqlBitmaskHasAll,
   sqlBitmaskHasAny,
@@ -38,6 +35,9 @@ import {
   sqlCaseInsensitiveContains,
   sqlLikeWithEscape,
   sqlOceanBaseBinary,
+  sqlOceanBaseJson,
+  sqlOceanBaseNullableJson,
+  sqlOceanBaseNullableUtf8Bin,
   sqlOceanBaseUtf8Bin
 } from '@fastgpt/dal/db/oceanbase/base';
 import {
@@ -1016,6 +1016,47 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
       Buffer.from('demo', 'utf8'),
       Buffer.from('demo ', 'utf8')
     ]);
+
+    // 原始 UTF-8 字节与 JSON 无损写入原语（免疫 NO_BACKSLASH_ESCAPES 文本协议翻倍）
+    const utf8WriteSql = mockDb
+      .insertInto('ob_helper_items')
+      .values({
+        _id: '670000000000000000000001',
+        code: sqlOceanBaseUtf8Bin('a\\b"😀'),
+        score: 1,
+        perm: null,
+        status: sqlOceanBaseUtf8Bin('')
+      })
+      .compile();
+    expect(utf8WriteSql.sql).toContain('CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin');
+    expect(utf8WriteSql.parameters).toContainEqual(Buffer.from('a\\b"😀', 'utf8'));
+    expect(utf8WriteSql.parameters).toContainEqual(Buffer.from('', 'utf8'));
+    expect(sqlOceanBaseNullableUtf8Bin(null)).toBeNull();
+    expect(sqlOceanBaseNullableUtf8Bin('x\\y')).toBeDefined();
+    expect(sqlOceanBaseNullableUtf8Bin('')).toBeDefined();
+
+    const jsonWriteObj = { path: 'a\\b"c', note: '😀' };
+    const jsonWriteSql = mockDb
+      .insertInto('ob_helper_items')
+      .values({
+        _id: '670000000000000000000002',
+        code: sqlOceanBaseJson(jsonWriteObj),
+        score: 1,
+        perm: null,
+        status: 'ok'
+      })
+      .compile();
+    expect(jsonWriteSql.sql).toContain(
+      'CAST(CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin AS JSON)'
+    );
+    expect(jsonWriteSql.parameters).toContainEqual(
+      Buffer.from(JSON.stringify(jsonWriteObj), 'utf8')
+    );
+    expect(() => sqlOceanBaseJson(undefined)).toThrow(TypeError);
+    expect(sqlOceanBaseNullableJson(null)).toBeNull();
+    expect(sqlOceanBaseNullableJson(undefined)).toBeNull();
+    expect(sqlOceanBaseNullableJson({ ok: true })).toBeDefined();
+
     // NO-PAD UTF-8 字节序：U+FFFF (EF BF BF) < U+1F600 😀 (F0 9F 98 80)，且区分尾空格 ('a' < 'a ')
     expect('\uFFFF' < '😀').toBe(false);
     expect(compareOceanBaseUtf8('\uFFFF', '😀')).toBeLessThan(0);

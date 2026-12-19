@@ -14,7 +14,11 @@ import {
 import { inspectMongoIndexes, syncMongoCollectionIndexes } from '@fastgpt/dal/db/mongo/indexSync';
 import { DEFAULT_MONGO_INSERT_CHUNK_SIZE } from '@fastgpt/dal/db/mongo/query';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
-import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
+import {
+  createManagedDbSession,
+  runInTransaction,
+  unwrapNativeDbSession
+} from '@fastgpt/dal/db/transaction';
 import {
   assertLegacyMongoIndexUpgradeInPlace,
   captureAndExplainMongoQuery,
@@ -2882,5 +2886,95 @@ describe.each(backends)('UsageRepository contract ($name)', (backend) => {
     } finally {
       resolveSpy.mockRestore();
     }
+  });
+
+  it('stores and matches backslash appName losslessly under OceanBase NO_BACKSLASH_ESCAPES', async () => {
+    if (ctx.dialect !== 'oceanbase') {
+      return;
+    }
+    const repo = injectRepo(UsageRepoToken);
+    const teamId = createEntityId();
+    const tmbId = createEntityId();
+    const recentTime = new Date(Date.now() - 60_000);
+    const dateStart = new Date(recentTime.getTime() - 60_000);
+    const dateEnd = new Date(recentTime.getTime() + 60_000);
+
+    await runInTransaction(
+      async (tx) => {
+        const txDb = unwrapNativeDbSession(tx, {
+          dialect: 'oceanbase',
+          datasource: 'main'
+        }) as Kysely<UsageDatabase>;
+        const modeRow = await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(
+          txDb
+        );
+        const originalMode = modeRow.rows[0]?.mode ?? '';
+        const strictMode = originalMode.includes('NO_BACKSLASH_ESCAPES')
+          ? originalMode
+          : originalMode.length > 0
+            ? `${originalMode},NO_BACKSLASH_ESCAPES`
+            : 'NO_BACKSLASH_ESCAPES';
+        await sql`SET SESSION sql_mode = ${strictMode}`.execute(txDb);
+        try {
+          await repo.create({
+            data: {
+              teamId,
+              tmbId,
+              source: UsageSourceEnum.fastgpt,
+              appName: 'App\\1',
+              totalPoints: 2,
+              time: recentTime
+            },
+            tx
+          });
+          await repo.createMany({
+            items: [
+              {
+                teamId,
+                tmbId,
+                source: UsageSourceEnum.fastgpt,
+                appName: 'App\\\\1',
+                totalPoints: 3,
+                time: recentTime
+              }
+            ],
+            tx
+          });
+
+          const matched = await repo.findTeamPage({
+            teamId,
+            scope: { kind: 'all' },
+            dateStart,
+            dateEnd,
+            projectName: 'App\\1',
+            tx
+          });
+          expect(matched.total).toBe(1);
+          expect(matched.list.map((r) => r.appName)).toEqual(['App\\1']);
+
+          const rawAll = await repo.findTeamPage({
+            teamId,
+            scope: { kind: 'all' },
+            dateStart,
+            dateEnd,
+            tx
+          });
+          expect(rawAll.list.map((r) => r.appName).sort()).toEqual(['App\\1', 'App\\\\1']);
+
+          const exactSingle = await repo.findTeamPage({
+            teamId,
+            scope: { kind: 'all' },
+            dateStart,
+            dateEnd,
+            projectName: 'App\\\\1',
+            tx
+          });
+          expect(exactSingle.list.map((r) => r.appName)).toEqual(['App\\\\1']);
+        } finally {
+          await sql`SET SESSION sql_mode = ${originalMode}`.execute(txDb);
+        }
+      },
+      { repos: [UsageRepoToken] }
+    );
   });
 });

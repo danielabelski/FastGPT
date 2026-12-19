@@ -8,7 +8,10 @@ import {
   sqlBinaryEq,
   sqlBinaryIn,
   sqlBitmaskClear,
-  sqlBitmaskHasNone
+  sqlBitmaskHasNone,
+  sqlOceanBaseJson,
+  sqlOceanBaseNullableUtf8Bin,
+  sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import { dedupeNonEmptyStrings } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
@@ -175,13 +178,13 @@ export class OceanBaseTeamSubCouponRepository
 
           return {
             _id: parsed._id ?? createEntityId(),
-            coupon_key: parsed.key,
+            coupon_key: sqlOceanBaseUtf8Bin(parsed.key),
             type: parsed.type,
             price: parsed.price ?? null,
             paid_amount: parsed.paidAmount ?? null,
-            transaction_id: parsed.transactionId ?? null,
-            description: parsed.description ?? null,
-            subscriptions_json: JSON.stringify(parsed.subscriptions.map(buildSubDoc)),
+            transaction_id: sqlOceanBaseNullableUtf8Bin(parsed.transactionId ?? null),
+            description: sqlOceanBaseNullableUtf8Bin(parsed.description ?? null),
+            subscriptions_json: sqlOceanBaseJson(parsed.subscriptions.map(buildSubDoc)),
             created_at: createdAt,
             redeemed_at: parsed.redeemedAt ?? null,
             redeemed_team_id: parsed.redeemedTeamId ?? null,
