@@ -22,6 +22,8 @@ import {
 import { TeamDatasetCreatePermissionVal } from '@fastgpt/global/support/permission/user/constant';
 import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
+import { TeamAuditRepoToken } from '@fastgpt/dal/db/repos/teamAudit/repo';
 import type {
   CreateDatasetCollectionWriteInput,
   DatasetCollectionRepository
@@ -43,6 +45,7 @@ import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { parseHeaderCert } from '@fastgpt/service/support/permission/auth/common';
 import { getFakeUsers, getRootUser } from '@test/datas/users';
 import { Call } from '@test/utils/request';
+import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
 
 const datasetCollectionRepoOverrides = vi.hoisted((): Partial<DatasetCollectionRepository> => ({}));
 
@@ -927,9 +930,14 @@ describe('update collection syncChildren', () => {
 
   it('supports tagless updates on companion Mongo and fails closed before callback for tagged updates in mixed mode', async () => {
     const { owner, file } = await fixture();
-    const origRunInTransaction = dalTransaction.runInTransaction;
     const mockOb = createMockOceanBaseKysely(() => ({ rows: [] }));
-    const oceanBaseTxSpy = vi.fn(async ({ execute }) => execute(mockOb.db));
+    const pendingAuditTxPromises: Promise<unknown>[] = [];
+    const oceanBaseTxSpy = vi.fn(({ execute }) => {
+      const promise = execute(mockOb.db);
+      pendingAuditTxPromises.push(promise);
+      return promise;
+    });
+    const txSpy = spyOnRunInTransaction();
 
     try {
       await closeDbRuntime();
@@ -952,15 +960,39 @@ describe('update collection syncChildren', () => {
       });
       expect(taglessRes.code).toBe(200);
       expect((await findCollectionById(file._id))?.name).toBe('mixed-mode-renamed');
-      expect(oceanBaseTxSpy).not.toHaveBeenCalled();
 
-      let callbackExecuted = false;
-      vi.spyOn(dalTransaction, 'runInTransaction').mockImplementationOnce((callback, options) =>
-        origRunInTransaction(async (tx) => {
-          callbackExecuted = true;
-          return callback(tx);
-        }, options)
+      // 无标签改名的主事务不含 TeamAuditRepoToken，仍在伴生 Mongo 提交；
+      // 随后 addAuditLogs 会单独开启 log 数据源的 OceanBase 审计事务（共享池下经 main 事务执行器执行）。
+      const taglessMainCalls = txSpy.calls.filter(
+        (call) => !call.repos.includes(TeamAuditRepoToken)
       );
+      expect(taglessMainCalls).toHaveLength(1);
+      expect(taglessMainCalls[0]?.repos).toEqual([
+        DatasetCollectionRepoToken,
+        DatasetRepoToken,
+        ResourcePermissionRepoToken
+      ]);
+      expect(taglessMainCalls[0]?.options.datasource).toBeUndefined();
+      expect(taglessMainCalls[0]?.callbackRan).toBe(true);
+      expect(taglessMainCalls[0]?.error).toBeUndefined();
+
+      await vi.waitFor(() => {
+        const auditCalls = txSpy.calls.filter((call) => call.repos.includes(TeamAuditRepoToken));
+        expect(auditCalls).toHaveLength(1);
+        expect(auditCalls[0]?.repos).toEqual([TeamAuditRepoToken]);
+        expect(auditCalls[0]?.options.datasource).toBe('log');
+        expect(auditCalls[0]?.callbackRan).toBe(true);
+        expect(oceanBaseTxSpy).toHaveBeenCalledTimes(1);
+      });
+      const auditSettled = await Promise.allSettled(pendingAuditTxPromises);
+      expect(auditSettled.every((result) => result.status === 'fulfilled')).toBe(true);
+      const taglessAuditCalls = txSpy.calls.filter((call) =>
+        call.repos.includes(TeamAuditRepoToken)
+      );
+      expect(taglessAuditCalls[0]?.error).toBeUndefined();
+
+      const taggedStart = txSpy.calls.length;
+      const taggedObStart = oceanBaseTxSpy.mock.calls.length;
       const taggedRes = await Call(updateHandler, {
         auth: owner,
         body: { id: String(file._id), name: 'must-not-persist', tags: ['mixed-tag'] }
@@ -970,8 +1002,13 @@ describe('update collection syncChildren', () => {
       expect(String((taggedRes.error as Error).message)).toContain(
         'Cannot mix oceanbase-capable and mongo-only repositories'
       );
-      expect(callbackExecuted).toBe(false);
-      expect(oceanBaseTxSpy).not.toHaveBeenCalled();
+      const taggedCalls = txSpy.calls.slice(taggedStart);
+      expect(taggedCalls).toHaveLength(1);
+      expect(taggedCalls[0]?.repos).toContain(DatasetCollectionTagV2RepoToken);
+      expect(taggedCalls[0]?.repos).not.toContain(TeamAuditRepoToken);
+      expect(taggedCalls[0]?.callbackRan).toBe(false);
+      expect(taggedCalls[0]?.error).toBeInstanceOf(DbConfigurationError);
+      expect(oceanBaseTxSpy).toHaveBeenCalledTimes(taggedObStart);
       expect((await findCollectionById(file._id))?.name).toBe('mixed-mode-renamed');
       expect(
         await injectRepo(DatasetCollectionTagV2RepoToken).findByName({
@@ -981,6 +1018,8 @@ describe('update collection syncChildren', () => {
         })
       ).toBeNull();
     } finally {
+      txSpy.restore();
+      await Promise.allSettled(pendingAuditTxPromises);
       await closeDbRuntime();
       configureDalRuntime({ dialect: 'mongo' });
     }
