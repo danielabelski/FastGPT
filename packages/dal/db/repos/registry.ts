@@ -32,7 +32,12 @@ import {
 import { chatSubagentItemMongoCollection } from './chatSubagentItem/mongo/schema';
 import { countLimitMongoCollection } from './countLimit/mongo/schema';
 import { datasetMongoCollection } from './dataset/mongo/schema';
+import { DATASET_ANCESTOR_OCEANBASE_DDL, DATASET_OCEANBASE_DDL } from './dataset/oceanbase/table';
 import { datasetCollectionMongoCollection } from './datasetCollection/mongo/schema';
+import {
+  DATASET_COLLECTION_OCEANBASE_DDL,
+  DATASET_COLLECTION_TAG_VALUE_OCEANBASE_DDL
+} from './datasetCollection/oceanbase/table';
 import { datasetCollectionTagMongoCollection } from './datasetCollectionTag/mongo/schema';
 import { datasetCollectionTagV2MongoCollection } from './datasetCollectionTagV2/mongo/schema';
 import {
@@ -215,5 +220,9 @@ export const coreOceanBaseDdls: readonly string[] = [
   MEMBER_GROUP_OCEANBASE_DDL,
   GROUP_MEMBER_OCEANBASE_DDL,
   ORG_OCEANBASE_DDL,
-  ORG_MEMBER_OCEANBASE_DDL
+  ORG_MEMBER_OCEANBASE_DDL,
+  DATASET_OCEANBASE_DDL,
+  DATASET_ANCESTOR_OCEANBASE_DDL,
+  DATASET_COLLECTION_OCEANBASE_DDL,
+  DATASET_COLLECTION_TAG_VALUE_OCEANBASE_DDL
 ];

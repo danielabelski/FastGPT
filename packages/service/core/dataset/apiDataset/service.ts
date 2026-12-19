@@ -135,7 +135,7 @@ export const applyApiDatasetSyncAll = async ({
   if (tx) {
     await apply(tx);
   } else {
-    await runInTransaction(apply, { dialect: 'mongo' });
+    await runInTransaction(apply, { repos: [DatasetRepoToken, DatasetCollectionRepoToken] });
   }
 };
 
@@ -189,8 +189,7 @@ export const applyLegacyApiFileFolders = async ({
   return tx
     ? apply(tx)
     : runInTransaction(apply, {
-        repos: [DatasetRepoToken, DatasetCollectionRepoToken],
-        timeoutScope: 'commit'
+        repos: [DatasetRepoToken, DatasetCollectionRepoToken]
       });
 };
 
@@ -609,7 +608,10 @@ export const createApiDatasetCollection = async ({
     // ACL 迁移必须先于 parentId 写入（要读变更前的父级），两者同一事务
     const correctionResult = await runInTransaction(
       (tx) => bulkMoveCollectionsParent({ teamId, items: corrections, tx }),
-      { dialect: 'mongo', timeoutScope: 'commit' }
+      {
+        repos: [DatasetRepoToken, DatasetCollectionRepoToken, ResourcePermissionRepoToken],
+        timeoutScope: 'commit'
+      }
     );
 
     if (correctionResult.failedIds.length) {
@@ -734,7 +736,7 @@ export const createApiDatasetCollection = async ({
           tx: writeTx
         });
       },
-      { dialect: 'mongo' }
+      { repos: [DatasetRepoToken, DatasetCollectionRepoToken] }
     );
   }
 

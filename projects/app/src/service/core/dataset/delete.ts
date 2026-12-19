@@ -46,7 +46,7 @@ export const deleteDataset = async ({
         await addDatasetDeleteJob({ teamId, datasetId: id });
       });
     },
-    { repos: [DatasetRepoToken, DatasetCollectionRepoToken], timeoutScope: 'commit' }
+    { repos: [DatasetRepoToken, DatasetCollectionRepoToken] }
   );
 
   addAuditLog({

@@ -379,7 +379,14 @@ it('rejects a non-folder parent before creating a dataset with files', async () 
   ).toBe(0);
 });
 
-const s3TtlHybridTables = ['s3_ttls', ...HYBRID_AUTH_OCEANBASE_TABLES] as const;
+const s3TtlHybridTables = [
+  's3_ttls',
+  'datasets',
+  'dataset_ancestors',
+  'dataset_collections',
+  'dataset_collection_tag_values',
+  ...HYBRID_AUTH_OCEANBASE_TABLES
+] as const;
 const s3TtlHybridDdls = selectCoreOceanBaseDdls(s3TtlHybridTables);
 let sharedObHarness: OceanBaseTestHarness | undefined;
 let sharedObUrl: string | undefined;
@@ -456,7 +463,7 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
     configureDalRuntime({ dialect: 'mongo' });
   }, 60_000);
 
-  it('omits S3TtlRepoToken and succeeds in hybrid mode when files is empty and avatar is static', async () => {
+  it('omits S3TtlRepoToken and fails closed in hybrid mode when files is empty and avatar is static', async () => {
     const {
       members: [owner]
     } = await getFakeUsers(1);
@@ -478,12 +485,17 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
           }
         });
 
-        expect(res.code).toBe(200);
+        expect(res.code).toBe(500);
         const createDatasetTx = txCalls.find((call) => call.repos.includes(DatasetRepoToken));
         expect(createDatasetTx).toBeDefined();
-        expect(createDatasetTx!.callbackRan).toBe(true);
+        expect(createDatasetTx!.callbackRan).toBe(false);
+        expect(createDatasetTx!.error).toBeInstanceOf(DbConfigurationError);
         expect(txCalls.every((call) => !call.repos.includes(S3TtlRepoToken))).toBe(true);
-        expect(await injectRepo(DatasetRepoToken).count({ teamId: String(owner.teamId) })).toBe(1);
+        expect(
+          await connectionMongo.connection
+            .collection('datasets')
+            .countDocuments({ teamId: new Types.ObjectId(owner.teamId) })
+        ).toBe(0);
       },
       { authTeamId: String(owner.teamId) }
     );

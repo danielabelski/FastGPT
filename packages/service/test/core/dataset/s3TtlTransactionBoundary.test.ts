@@ -58,7 +58,16 @@ import { countChatItemDocs } from '@test/utils/chatItemFixture';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
 import { countDatasetDataDocs, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
 
-const s3TtlDdls = coreOceanBaseDdls.filter((ddl) => ddl.includes('s3_ttls'));
+const boundaryTables = [
+  's3_ttls',
+  'datasets',
+  'dataset_ancestors',
+  'dataset_collections',
+  'dataset_collection_tag_values'
+];
+const boundaryDdls = coreOceanBaseDdls.filter((ddl) =>
+  boundaryTables.some((table) => ddl.includes(`\`${table}\``))
+);
 let sharedObHarness: OceanBaseTestHarness | undefined;
 let sharedObUrl: string | undefined;
 
@@ -117,8 +126,8 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     if (!obUri) return;
     sharedObHarness = await createOceanBaseTestHarness({
       uri: obUri,
-      tables: ['s3_ttls'],
-      ddls: s3TtlDdls
+      tables: boundaryTables,
+      ddls: boundaryDdls
     });
     const row = await sharedObHarness.db
       .selectNoFrom((eb) => eb.fn<string>('DATABASE', []).as('db'))
@@ -156,19 +165,21 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     const { calls: txCalls } = spyOnRunInTransaction();
 
     await withHybridOceanBaseMongoRuntime(async () => {
-      // 1. 纯 Mongo 目录在混合模式下声明不含 S3TtlRepoToken 的显式 repos 并成功落库。
-      const [folder] = await createCollections({
-        collections: [
-          {
-            teamId,
-            tmbId,
-            datasetId,
-            name: 'hybrid-folder',
-            type: DatasetCollectionTypeEnum.folder
-          }
-        ]
-      });
-      expect(folder.name).toBe('hybrid-folder');
+      // 1. DatasetCollection/Dataset 已具备 OB 能力而 ResourcePermission 仍为 Mongo-only；目录创建省略 S3TtlRepoToken 并在回调前 fail-closed。
+      await expect(
+        createCollections({
+          collections: [
+            {
+              teamId,
+              tmbId,
+              datasetId,
+              name: 'hybrid-folder',
+              type: DatasetCollectionTypeEnum.folder
+            }
+          ]
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(txCalls[0]?.callbackRan).toBe(false);
       expect(txCalls[0]?.options).not.toHaveProperty('dialect');
       expect(txCalls[0]?.repos).toEqual(
         expect.arrayContaining([DatasetCollectionRepoToken, DatasetRepoToken])
@@ -251,30 +262,34 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     };
 
     await withHybridOceanBaseMongoRuntime(async () => {
-      // 1. needsParse 的 link 集合无 S3 fileId：不声明 S3TtlRepoToken，混合模式成功。
-      const linkResult = await createCollectionAndInsertData({
-        dataset,
-        createCollectionParams: {
-          ...baseCollectionParams,
-          type: DatasetCollectionTypeEnum.link,
-          name: 'hybrid-link',
-          rawLink: 'https://example.com'
-        }
-      });
-      expect(linkResult.collectionId).toBeTruthy();
+      // 1. needsParse 的 link 集合无 S3 fileId：省略 S3TtlRepoToken，因混合未迁 ResourcePermission 而在回调前 fail-closed。
+      await expect(
+        createCollectionAndInsertData({
+          dataset,
+          createCollectionParams: {
+            ...baseCollectionParams,
+            type: DatasetCollectionTypeEnum.link,
+            name: 'hybrid-link',
+            rawLink: 'https://example.com'
+          }
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
       expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
 
-      // 2. 纯文本 virtual 集合：不声明 S3TtlRepoToken，混合模式成功。
-      const textResult = await createCollectionAndInsertData({
-        dataset,
-        rawText: 'plain text content without s3 images',
-        createCollectionParams: {
-          ...baseCollectionParams,
-          type: DatasetCollectionTypeEnum.virtual,
-          name: 'hybrid-plain-text'
-        }
-      });
-      expect(textResult.results.insertLen).toBe(1);
+      // 2. 纯文本 virtual 集合：省略 S3TtlRepoToken，因混合未迁 ResourcePermission 而在回调前 fail-closed。
+      await expect(
+        createCollectionAndInsertData({
+          dataset,
+          rawText: 'plain text content without s3 images',
+          createCollectionParams: {
+            ...baseCollectionParams,
+            type: DatasetCollectionTypeEnum.virtual,
+            name: 'hybrid-plain-text'
+          }
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
       expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
 
       // 3. 携带 S3 fileId 的集合：声明 S3TtlRepoToken，混合模式进回调前失败，零写入。
@@ -441,16 +456,16 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     const { calls: txCalls } = spyOnRunInTransaction();
 
     await withHybridOceanBaseMongoRuntime(async () => {
+      // markCollectionsForDeletion 仅声明 [DatasetCollectionRepoToken, S3TtlRepoToken]，已全部具备 OB 能力，直接走 OceanBase。
       const markStart = txCalls.length;
-      await expect(
-        markCollectionsForDeletion({ teamId, datasetId, collectionIds: [collectionId] })
-      ).rejects.toThrow(DbConfigurationError);
+      await markCollectionsForDeletion({ teamId, datasetId, collectionIds: [collectionId] });
       expect(txCalls.slice(markStart)).toHaveLength(1);
-      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.callbackRan).toBe(true);
       expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
+      expect(txCalls.at(-1)?.options).not.toHaveProperty('timeoutScope');
       expect(
         await injectRepo(DatasetCollectionRepoToken).findById({ id: collectionId })
-      ).not.toBeNull();
+      ).toBeNull();
     });
 
     await markCollectionsForDeletion({ teamId, datasetId, collectionIds: [collectionId] });
@@ -856,8 +871,30 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
 
     const { calls: txCalls } = spyOnRunInTransaction();
 
-    // 混合模式下：静态声明 S3TtlRepoToken，在进入回调前 fail-closed 拒绝，零 Mongo 写入。
+    // 混合模式下：DatasetCollection 已在 OB 读回（未入库返回空）不触发 Mongo 写入；纯 Mongo 模式下单次事务完成撤销并登记 TTL。
     await withHybridOceanBaseMongoRuntime(async () => {
+      await injectRepo(DatasetCollectionRepoToken).createMany({
+        items: [
+          {
+            _id: collectionId,
+            teamId,
+            tmbId,
+            datasetId,
+            name: 'sync-static-repos-target',
+            nameSortKey: buildDatasetCollectionNameSortKey('sync-static-repos-target'),
+            type: DatasetCollectionTypeEnum.link,
+            rawLink: 'https://example.com/static-repos',
+            hashRawText: rawTextHash,
+            training: {
+              status: 'active',
+              usageId,
+              revision: 1,
+              parse: { status: 'active', rawTextS3Key: revertRawTextS3Key }
+            }
+          }
+        ]
+      });
+      txCalls.length = 0;
       await expect(
         syncCollection(
           {

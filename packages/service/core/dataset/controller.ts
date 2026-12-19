@@ -159,8 +159,7 @@ export async function beginWebsiteRebuild(input: {
         DatasetSynonymRepoToken,
         DatasetSynonymMappingRepoToken,
         S3TtlRepoToken
-      ],
-      timeoutScope: 'commit'
+      ]
     });
   }
 

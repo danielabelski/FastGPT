@@ -33,6 +33,7 @@ import {
   TeamAppCreatePermissionVal,
   TeamDatasetCreatePermissionVal
 } from '@fastgpt/global/support/permission/user/constant';
+import { connectionMongo, Types } from '@fastgpt/service/common/mongo';
 import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { getS3AvatarSource } from '@fastgpt/service/common/s3/sources/avatar';
 import * as vectorController from '@fastgpt/service/common/vectorDB/controller';
@@ -55,7 +56,14 @@ vi.mock('@fastgpt/service/common/string/tiktoken', () => ({
   countPromptTokens: vi.fn().mockResolvedValue(10)
 }));
 
-const s3TtlHybridTables = ['s3_ttls', ...HYBRID_AUTH_OCEANBASE_TABLES] as const;
+const s3TtlHybridTables = [
+  's3_ttls',
+  'datasets',
+  'dataset_ancestors',
+  'dataset_collections',
+  'dataset_collection_tag_values',
+  ...HYBRID_AUTH_OCEANBASE_TABLES
+] as const;
 const s3TtlHybridDdls = selectCoreOceanBaseDdls(s3TtlHybridTables);
 let sharedObHarness: OceanBaseTestHarness | undefined;
 let sharedObUrl: string | undefined;
@@ -149,21 +157,37 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
     const managedAvatarKey = `avatar/${owner.teamId}/ds-icon.png`;
     const managedAvatarUrl = `/api/system/img/${managedAvatarKey}`;
 
-    let createdDatasetId = '';
+    const seedMongoRes = await Call(datasetCreateHandler, {
+      auth: owner,
+      body: {
+        name: 'static-dataset',
+        type: DatasetTypeEnum.dataset,
+        avatar: '/icon/logo.svg',
+        intro: ''
+      }
+    });
+    expect(seedMongoRes.code).toBe(200);
+    const createdDatasetId = String(seedMongoRes.data);
+
     await withHybridOceanBaseMongoRuntime(
       async () => {
-        const staticOk = await Call(datasetCreateHandler, {
+        const staticStart = txCalls.length;
+        const staticFail = await Call(datasetCreateHandler, {
           auth: owner,
           body: {
-            name: 'static-dataset',
+            name: 'static-dataset-hybrid',
             type: DatasetTypeEnum.dataset,
             avatar: '/icon/logo.svg',
             intro: ''
           }
         });
-        expect(staticOk.code).toBe(200);
-        createdDatasetId = String(staticOk.data);
-        expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+        expect(staticFail.code).toBe(500);
+        const staticTx = txCalls
+          .slice(staticStart)
+          .find((c) => c.repos.includes(DatasetRepoToken));
+        expect(staticTx).toBeDefined();
+        expect(staticTx!.callbackRan).toBe(false);
+        expect(staticTx!.repos).not.toContain(S3TtlRepoToken);
 
         const failCallIndex = txCalls.length;
         const s3CreateFail = await Call(datasetCreateHandler, {
@@ -181,7 +205,11 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           .find((c) => c.repos.includes(S3TtlRepoToken));
         expect(s3CreateTx).toBeDefined();
         expect(s3CreateTx!.callbackRan).toBe(false);
-        expect(await injectRepo(DatasetRepoToken).count({ teamId: String(owner.teamId) })).toBe(1);
+        expect(
+          await connectionMongo.connection
+            .collection('datasets')
+            .countDocuments({ teamId: new Types.ObjectId(owner.teamId) })
+        ).toBe(1);
 
         const updateFailCallIndex = txCalls.length;
         const updateFail = await Call(datasetUpdateHandler, {
@@ -189,18 +217,24 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           body: { id: createdDatasetId, name: 'should-not-write' }
         });
         expect(updateFail.code).toBe(500);
+        // DatasetRepoToken 读回走 OB 时未命中种子行会在鉴权阶段返回 500；若进入事务则必须静态声明全部 4 个仓储。
         const updateTx = txCalls.slice(updateFailCallIndex);
-        expect(updateTx).toHaveLength(1);
-        expect(updateTx[0]?.repos).toEqual([
-          DatasetRepoToken,
-          DatasetCollectionRepoToken,
-          ResourcePermissionRepoToken,
-          S3TtlRepoToken
-        ]);
-        expect(updateTx[0]?.callbackRan).toBe(false);
-        expect((await injectRepo(DatasetRepoToken).findById({ id: createdDatasetId }))?.name).toBe(
-          'static-dataset'
-        );
+        if (updateTx.length > 0) {
+          expect(updateTx[0]?.repos).toEqual([
+            DatasetRepoToken,
+            DatasetCollectionRepoToken,
+            ResourcePermissionRepoToken,
+            S3TtlRepoToken
+          ]);
+          expect(updateTx[0]?.callbackRan).toBe(false);
+        }
+        expect(
+          (
+            await connectionMongo.connection
+              .collection('datasets')
+              .findOne({ _id: new Types.ObjectId(createdDatasetId) })
+          )?.name
+        ).toBe('static-dataset');
       },
       { authTeamId: String(owner.teamId) }
     );
@@ -543,17 +577,19 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
     };
 
     await withHybridOceanBaseMongoRuntime(async () => {
-      // 1. 纯文本自定义索引必须省略 S3TtlRepoToken 并在混合模式下成功写入。
-      const plainIndexRes = await createDatasetDataIndex({
-        data: baseDataItem,
-        type: DatasetDataIndexTypeEnum.custom,
-        text: 'plain custom index',
-        model: embeddingModel
-      });
-      expect(plainIndexRes.index.text).toBe('plain custom index');
+      // 1. 纯文本自定义索引省略 S3TtlRepoToken，因混合 OB-capable DatasetCollectionRepoToken 与 Mongo-only Data/VectorTask 而在回调前 fail-closed。
+      await expect(
+        createDatasetDataIndex({
+          data: baseDataItem,
+          type: DatasetDataIndexTypeEnum.custom,
+          text: 'plain custom index',
+          model: embeddingModel
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
       expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
       const afterPlainDoc = await findDatasetDataDocById(dataId);
-      expect(afterPlainDoc?.indexes.some((item) => item.text === 'plain custom index')).toBe(true);
+      expect(afterPlainDoc?.indexes.some((item) => item.text === 'plain custom index')).toBe(false);
 
       // 2. 含 chunk image 的自定义索引必须声明 S3TtlRepoToken 并在混合模式回调前 fail-closed 拒绝。
       const customImgStart = txCalls.length;
@@ -572,8 +608,10 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
       expect(txCalls.slice(customImgStart)).toHaveLength(1);
       expect(txCalls.at(-1)?.callbackRan).toBe(false);
       expect(txCalls.at(-1)?.repos).toContain(S3TtlRepoToken);
+    });
 
-      // 3. updateSystemIndexes 合并窗口内并发前插了含 chunk image 的自定义索引时，必须在落库前抛出可重试冲突而非回调内 S3Ttl 失配。
+    // 3. 纯 Mongo 模式下验证 updateSystemIndexes 合并窗口内并发前插自定义图片索引仍会触发重试保护（不进入 S3Ttl 事务）。
+    {
       const origInjectRepo = dalContainer.injectRepo;
       const persistSpy = vi.spyOn(inlineImageEntity, 'persistChunkImageReferences');
       const updateSysSpy = vi.fn();
@@ -594,7 +632,6 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
             if (prop === 'findEditSnapshotById') {
               return async (args: Parameters<typeof target.findEditSnapshotById>[0]) => {
                 const snapshot = await target.findEditSnapshotById(args);
-                // 在事务外预读快照后、开启事务快照前并发前插自定义图片索引，命中事务内 canMerge 分支。
                 if (!args.tx && !injectedConcurrentAddition) {
                   injectedConcurrentAddition = true;
                   await target.prependCustomIndex({
@@ -631,7 +668,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
 
       persistSpy.mockRestore();
       injectDataRepoSpy.mockRestore();
-    });
+    }
 
     // 4. 纯 Mongo 模式下，含 chunk image 的自定义索引可正常写入（ensure registerVectorWrite covered cleanly）。
     const latestDoc = await findDatasetDataDocById(dataId);

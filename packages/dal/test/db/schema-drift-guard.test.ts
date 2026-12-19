@@ -54,8 +54,6 @@ const PENDING_OCEANBASE_REPOS = new Set([
   'chatItemResponse',
   'chatSubagentItem',
   'countLimit',
-  'dataset',
-  'datasetCollection',
   'datasetData',
   'datasetParseChunk',
   'datasetQaTraining',

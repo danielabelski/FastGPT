@@ -1,13 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DatasetCollectionTypeEnum, DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
-import {
-  OwnerRoleVal,
-  PerResourceTypeEnum,
-  ReadRoleVal
-} from '@fastgpt/global/support/permission/constant';
-import { injectRepo } from '@fastgpt/dal/db/container';
-import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
-import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
+import { OwnerRoleVal, ReadRoleVal } from '@fastgpt/global/support/permission/constant';
+import { DbConfigurationError } from '@fastgpt/dal/db/errors';
 import { closeDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
 import { createMockOceanBaseKysely } from '@fastgpt/dal/db/testing';
 import { runInTransaction } from '@fastgpt/dal/db/transaction';
@@ -15,7 +9,7 @@ import { Types } from '@fastgpt/service/common/mongo';
 import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { AppRegistrationService } from '@fastgpt/service/support/appRegistration/service';
 
-// 验证真实 MongoDB 事务与伴生 Mongo Runtime 协同，取消全局 sessionRun mock。
+// 验证真实事务路由与外方言拒绝行为，取消全局 sessionRun mock。
 vi.unmock('@fastgpt/service/common/mongo/sessionRun');
 
 const { bridgeClientSessionToDbSession, mongoSessionRun } =
@@ -23,17 +17,14 @@ const { bridgeClientSessionToDbSession, mongoSessionRun } =
 const { applyApiDatasetSyncAll } = await import('@fastgpt/service/core/dataset/apiDataset/service');
 const { applyCollectionPermissionStates } =
   await import('@fastgpt/service/core/dataset/apiDataset/permission/writer');
-const { buildDatasetCollectionNameSortKey } =
-  await import('@fastgpt/service/core/dataset/collection/sortKey');
-const { countResourcePermissionDocs } = await import('@test/utils/resourcePermissionFixture');
 
-describe('OceanBase mixed-mode compatibility for Mongo-only API dataset repositories', () => {
+describe('OceanBase mixed-mode routing after PR OB-19 dataset/datasetCollection adaptation', () => {
   afterEach(async () => {
     await closeDbRuntime();
     configureDalRuntime({ dialect: 'mongo' });
   });
 
-  it('keeps API dataset syncAll and permission writes working on Mongo while routing dual-engine repos to OceanBase', async () => {
+  it('routes all-OB applyApiDatasetSyncAll to OceanBase and fails closed for mixed ResourcePermission transactions and foreign Mongo tx', async () => {
     await closeDbRuntime();
 
     const mockOb = createMockOceanBaseKysely((query) =>
@@ -55,120 +46,61 @@ describe('OceanBase mixed-mode compatibility for Mongo-only API dataset reposito
     const tmbId = String(new Types.ObjectId());
     const readerTmbId = String(new Types.ObjectId());
     const datasetId = String(new Types.ObjectId());
-    const pausedFolderId = String(new Types.ObjectId());
     const childFileId = String(new Types.ObjectId());
     const apiDatasetServer = {
       apiServer: { baseUrl: 'https://example.com' },
       permissionSync: true
     };
 
-    await injectRepo(DatasetRepoToken).create({
-      data: {
-        _id: datasetId,
-        teamId,
-        tmbId,
-        name: 'mixed-mode-api-dataset',
-        type: DatasetTypeEnum.apiDataset,
-        syncAll: false,
-        collectionPermissionEnabled: true,
-        apiDatasetServer
-      }
-    });
-    await injectRepo(DatasetCollectionRepoToken).createMany({
-      items: [
-        {
-          _id: pausedFolderId,
+    // 1. 外部 Mongo 事务传入已具备 OB 能力的 DatasetRepoToken 必须 fail-closed 拒绝，零 OB SQL。
+    await expect(
+      mongoSessionRun(async (session) => {
+        await applyApiDatasetSyncAll({
           teamId,
           datasetId,
-          tmbId,
-          name: 'paused-folder',
-          nameSortKey: buildDatasetCollectionNameSortKey('paused-folder'),
-          type: DatasetCollectionTypeEnum.folder,
-          apiFileId: 'folder-1',
-          syncChildren: false,
-          inheritPermission: true
-        },
-        {
-          _id: childFileId,
-          teamId,
-          datasetId,
-          tmbId,
-          parentId: null,
-          name: 'child-file',
-          nameSortKey: buildDatasetCollectionNameSortKey('child-file'),
-          type: DatasetCollectionTypeEnum.apiFile,
-          apiFileId: 'file-1',
-          inheritPermission: true
-        }
-      ]
-    });
-
-    // 1. 模拟 dataset/update.ts：外层 mongoSessionRun + bridgeClientSessionToDbSession 开启 syncAll
-    await mongoSessionRun(async (session) => {
-      await applyApiDatasetSyncAll({
-        teamId,
-        datasetId,
-        tx: bridgeClientSessionToDbSession(session),
-        updateDataset: true
-      });
-    });
-
-    expect((await injectRepo(DatasetRepoToken).findById({ id: datasetId }))?.syncAll).toBe(true);
-    expect(
-      (await injectRepo(DatasetCollectionRepoToken).findById({ id: pausedFolderId }))?.syncChildren
-    ).toBe(true);
-
-    // 2. 自建事务路径：applyApiDatasetSyncAll（无外部 tx）与 applyCollectionPermissionStates 均自动走 Mongo 事务
-    await injectRepo(DatasetCollectionRepoToken).updateMetadataById({
-      id: pausedFolderId,
-      syncChildren: false
-    });
-    await applyApiDatasetSyncAll({ teamId, datasetId });
-    expect(
-      (await injectRepo(DatasetCollectionRepoToken).findById({ id: pausedFolderId }))?.syncChildren
-    ).toBe(true);
-
-    const permissionResult = await applyCollectionPermissionStates({
-      teamId,
-      datasetId,
-      states: [
-        {
-          collectionId: childFileId,
-          type: DatasetCollectionTypeEnum.apiFile,
-          parentId: null,
-          collaborators: [
-            { tmbId, permission: OwnerRoleVal },
-            { tmbId: readerTmbId, permission: ReadRoleVal }
-          ],
-          currentCollaborators: [],
-          isIndependent: false,
-          changed: true
-        }
-      ],
-      expectedApiDatasetServer: apiDatasetServer
-    });
-    expect(permissionResult).toEqual({ updated: 1 });
-    expect(
-      (await injectRepo(DatasetCollectionRepoToken).findById({ id: childFileId }))
-        ?.inheritPermission
-    ).toBe(false);
-    expect(
-      await countResourcePermissionDocs({
-        teamId,
-        resourceType: PerResourceTypeEnum.collection,
-        resourceId: childFileId,
-        tmbId: readerTmbId,
-        permission: ReadRoleVal
+          tx: bridgeClientSessionToDbSession(session),
+          updateDataset: true
+        });
       })
-    ).toBe(1);
-
-    // 3. 全程未触发 OceanBase 事务，而双引擎服务（AppRegistration）与默认事务仍严格走 OceanBase
+    ).rejects.toThrow(DbConfigurationError);
     expect(oceanBaseTxSpy).not.toHaveBeenCalled();
     expect(mockOb.queries).toHaveLength(0);
 
+    // 2. 自建事务路径：applyApiDatasetSyncAll 仅声明 [DatasetRepoToken, DatasetCollectionRepoToken]，直接走 OceanBase。
+    await applyApiDatasetSyncAll({ teamId, datasetId, updateDataset: true });
+    expect(oceanBaseTxSpy).toHaveBeenCalledTimes(1);
+    expect(mockOb.queries.some((q) => q.sql.includes('`datasets`'))).toBe(true);
+    expect(mockOb.queries.some((q) => q.sql.includes('`dataset_collections`'))).toBe(true);
+
+    // 3. applyCollectionPermissionStates 混用 OB-capable 仓储与 Mongo-only ResourcePermissionRepoToken，在回调前 fail-closed。
+    const obCallsBeforePerm = oceanBaseTxSpy.mock.calls.length;
+    await expect(
+      applyCollectionPermissionStates({
+        teamId,
+        datasetId,
+        states: [
+          {
+            collectionId: childFileId,
+            type: DatasetCollectionTypeEnum.apiFile,
+            parentId: null,
+            collaborators: [
+              { tmbId, permission: OwnerRoleVal },
+              { tmbId: readerTmbId, permission: ReadRoleVal }
+            ],
+            currentCollaborators: [],
+            isIndependent: false,
+            changed: true
+          }
+        ],
+        expectedApiDatasetServer: apiDatasetServer
+      })
+    ).rejects.toThrow(DbConfigurationError);
+    expect(oceanBaseTxSpy).toHaveBeenCalledTimes(obCallsBeforePerm);
+
+    // 4. 默认事务与双引擎服务（AppRegistration）继续严格走 OceanBase。
     const defaultTxDialect = await runInTransaction(async (tx) => tx.dialect);
     expect(defaultTxDialect).toBe('oceanbase');
-    expect(oceanBaseTxSpy).toHaveBeenCalledTimes(1);
+    expect(oceanBaseTxSpy).toHaveBeenCalledTimes(2);
 
     const appRegService = new AppRegistrationService();
     const registered = await appRegService.registerApp({
@@ -177,7 +109,8 @@ describe('OceanBase mixed-mode compatibility for Mongo-only API dataset reposito
       appId: String(new Types.ObjectId())
     });
     expect(registered.teamId).toBe(teamId);
-    expect(oceanBaseTxSpy).toHaveBeenCalledTimes(2);
+    expect(oceanBaseTxSpy).toHaveBeenCalledTimes(3);
     expect(mockOb.queries.some((q) => q.sql.includes('app_registrations'))).toBe(true);
+    expect(DatasetTypeEnum.apiDataset).toBe('apiDataset');
   });
 });

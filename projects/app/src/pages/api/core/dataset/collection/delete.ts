@@ -229,8 +229,7 @@ async function handler(req: ApiRequestProps) {
       }
     },
     {
-      repos: [DatasetCollectionRepoToken, DatasetRepoToken, S3TtlRepoToken],
-      timeoutScope: 'commit'
+      repos: [DatasetCollectionRepoToken, DatasetRepoToken, S3TtlRepoToken]
     }
   );
 
