@@ -30,7 +30,6 @@ import {
 } from '../../../oceanbase/base';
 import { clampQueryLimit } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
-import { unwrapNativeDbSession } from '../../../transaction';
 import type { DbReadOptions, DbSession, DbWriteOptions } from '../../../types';
 import {
   ResourcePermissionCollaboratorIdWriteSchema,
@@ -80,6 +79,7 @@ const RESOURCE_PERMISSION_SELECT_COLUMNS = [
   'team_id',
   'resource_type',
   'resource_id',
+  'resource_id_is_null',
   'resource_name',
   'collaborator_type',
   'collaborator_id',
@@ -157,7 +157,12 @@ export class OceanBaseResourcePermissionRepository
       teamId: row.team_id,
       resourceType: row.resource_type,
       permission: parseOceanBaseIntegerColumn(row.permission),
-      ...(row.resource_id !== EMPTY_SENTINEL ? { resourceId: row.resource_id } : {}),
+      // 与 MongoDB 原始文档及 ReadSchema 保持一致：显式 null 透传 null，缺失字段省略属性。
+      ...(row.resource_id !== EMPTY_SENTINEL
+        ? { resourceId: row.resource_id }
+        : row.resource_id_is_null === 1
+          ? { resourceId: null }
+          : {}),
       ...(row.resource_name !== EMPTY_SENTINEL ? { resourceName: row.resource_name } : {}),
       ...buildCollaboratorIdSpread(row.collaborator_type, row.collaborator_id)
     };
@@ -174,13 +179,6 @@ export class OceanBaseResourcePermissionRepository
       permission: parseOceanBaseIntegerColumn(row.permission),
       ...buildCollaboratorIdSpread(row.collaborator_type, row.collaborator_id)
     };
-  }
-
-  private isInActiveTransaction(tx: DbSession | undefined): boolean {
-    return (
-      tx !== undefined &&
-      unwrapNativeDbSession(tx, { dialect: 'oceanbase', datasource: this.datasource }) !== undefined
-    );
   }
 
   private normalizeOptionalResourceIdFilter(resourceId?: string): string | null {
@@ -315,12 +313,14 @@ export class OceanBaseResourcePermissionRepository
     teamId,
     resourceType,
     resourceId = EMPTY_SENTINEL,
+    resourceIdIsNull = 0,
     collaborator,
     permission
   }: {
     teamId: string;
     resourceType: PerResourceTypeEnum;
     resourceId?: string;
+    resourceIdIsNull?: 0 | 1;
     collaborator: ResolvedCollaborator;
     permission: number;
   }): ResourcePermissionOceanBaseRow {
@@ -329,6 +329,7 @@ export class OceanBaseResourcePermissionRepository
       team_id: teamId,
       resource_type: resourceType,
       resource_id: resourceId,
+      resource_id_is_null: resourceIdIsNull,
       resource_name: EMPTY_SENTINEL,
       collaborator_type: collaborator.type,
       collaborator_id: collaborator.id,
@@ -735,7 +736,11 @@ export class OceanBaseResourcePermissionRepository
       .where('team_id', '=', normalizedTeamId)
       .where('resource_type', '=', resourceType)
       .where((eb) =>
-        eb.or([eb('resource_id', '!=', EMPTY_SENTINEL), eb('resource_name', '!=', EMPTY_SENTINEL)])
+        eb.or([
+          eb('resource_id', '!=', EMPTY_SENTINEL),
+          eb('resource_id_is_null', '=', 1),
+          eb('resource_name', '!=', EMPTY_SENTINEL)
+        ])
       )
       .execute();
 
@@ -1114,10 +1119,10 @@ export class OceanBaseResourcePermissionRepository
     const resolvedCollaborator = resolveCollaboratorPrincipal(
       ResourcePermissionCollaboratorIdWriteSchema.parse(collaborator)
     );
-    const normalizedResourceId =
-      resourceId !== undefined && resourceId !== EMPTY_SENTINEL
-        ? EntityIdStringSchema.parse(resourceId)
-        : EMPTY_SENTINEL;
+    const hasResourceId = resourceId !== undefined && resourceId !== EMPTY_SENTINEL;
+    const normalizedResourceId = hasResourceId
+      ? EntityIdStringSchema.parse(resourceId)
+      : EMPTY_SENTINEL;
 
     await this.withUniqueConflict(
       () =>
@@ -1128,6 +1133,8 @@ export class OceanBaseResourcePermissionRepository
               teamId: normalizedTeamId,
               resourceType: parsedType,
               resourceId: normalizedResourceId,
+              // 团队级首次 upsert 写入显式 null 存在性标记；冲突更新不覆写该列，保留 replaceTeam 缺失态。
+              resourceIdIsNull: hasResourceId ? 0 : 1,
               collaborator: resolvedCollaborator,
               permission: parsedPermission
             })
@@ -1255,8 +1262,8 @@ export class OceanBaseResourcePermissionRepository
     collaborators: readonly ResourcePermissionCollaboratorWriteInput[];
     tx: DbSession;
   }): Promise<void> {
-    const executor = this.db(tx);
-    if (!this.isInActiveTransaction(tx)) {
+    const writeTx = this.prepareWriteTx(tx);
+    if (tx === undefined) {
       throw new DbConfigurationError(
         'ResourcePermissionRepository.replaceResource requires an active transaction'
       );
@@ -1275,21 +1282,23 @@ export class OceanBaseResourcePermissionRepository
       });
     });
 
-    await executor
-      .deleteFrom(ResourcePermissionTableName)
-      .where('team_id', '=', normalizedTeamId)
-      .where('resource_type', '=', parsedType)
-      .where('resource_id', '=', normalizedResourceId)
-      .execute();
+    await writeTx.run(async (executor, activeTx) => {
+      await executor
+        .deleteFrom(ResourcePermissionTableName)
+        .where('team_id', '=', normalizedTeamId)
+        .where('resource_type', '=', parsedType)
+        .where('resource_id', '=', normalizedResourceId)
+        .execute();
 
-    if (rows.length === 0) {
-      return;
-    }
+      if (rows.length === 0) {
+        return;
+      }
 
-    await this.insertChunked({
-      rows,
-      chunkSize: RESOURCE_PERMISSION_CHUNK_SIZE,
-      tx
+      await this.insertChunked({
+        rows,
+        chunkSize: RESOURCE_PERMISSION_CHUNK_SIZE,
+        tx: activeTx
+      });
     });
   }
 
@@ -1304,8 +1313,8 @@ export class OceanBaseResourcePermissionRepository
     resources: readonly ResourcePermissionSnapshotWriteInput[];
     tx: DbSession;
   }): Promise<void> {
-    const executor = this.db(tx);
-    if (!this.isInActiveTransaction(tx)) {
+    const writeTx = this.prepareWriteTx(tx);
+    if (tx === undefined) {
       throw new DbConfigurationError(
         'ResourcePermissionRepository.replaceResources requires an active transaction'
       );
@@ -1322,27 +1331,29 @@ export class OceanBaseResourcePermissionRepository
       resources
     });
 
-    for (const chunk of this.chunkBatch(resourceIds, RESOURCE_PERMISSION_CHUNK_SIZE)) {
-      await executor
-        .deleteFrom(ResourcePermissionTableName)
-        .where('team_id', '=', normalizedTeamId)
-        .where('resource_type', '=', parsedType)
-        .where(
-          'resource_id',
-          chunk.length === 1 ? '=' : 'in',
-          chunk.length === 1 ? chunk[0]! : chunk
-        )
-        .execute();
-    }
+    await writeTx.run(async (executor, activeTx) => {
+      for (const chunk of this.chunkBatch(resourceIds, RESOURCE_PERMISSION_CHUNK_SIZE)) {
+        await executor
+          .deleteFrom(ResourcePermissionTableName)
+          .where('team_id', '=', normalizedTeamId)
+          .where('resource_type', '=', parsedType)
+          .where(
+            'resource_id',
+            chunk.length === 1 ? '=' : 'in',
+            chunk.length === 1 ? chunk[0]! : chunk
+          )
+          .execute();
+      }
 
-    if (rows.length === 0) {
-      return;
-    }
+      if (rows.length === 0) {
+        return;
+      }
 
-    await this.insertChunked({
-      rows,
-      chunkSize: RESOURCE_PERMISSION_CHUNK_SIZE,
-      tx
+      await this.insertChunked({
+        rows,
+        chunkSize: RESOURCE_PERMISSION_CHUNK_SIZE,
+        tx: activeTx
+      });
     });
   }
 
@@ -1355,8 +1366,8 @@ export class OceanBaseResourcePermissionRepository
     collaborators: readonly ResourcePermissionCollaboratorWriteInput[];
     tx: DbSession;
   }): Promise<void> {
-    const executor = this.db(tx);
-    if (!this.isInActiveTransaction(tx)) {
+    const writeTx = this.prepareWriteTx(tx);
+    if (tx === undefined) {
       throw new DbConfigurationError(
         'ResourcePermissionRepository.replaceTeam requires an active transaction'
       );
@@ -1372,21 +1383,23 @@ export class OceanBaseResourcePermissionRepository
       });
     });
 
-    await executor
-      .deleteFrom(ResourcePermissionTableName)
-      .where('team_id', '=', normalizedTeamId)
-      .where('resource_type', '=', PerResourceTypeEnumValue.team)
-      .where('resource_id', '=', EMPTY_SENTINEL)
-      .execute();
+    await writeTx.run(async (executor, activeTx) => {
+      await executor
+        .deleteFrom(ResourcePermissionTableName)
+        .where('team_id', '=', normalizedTeamId)
+        .where('resource_type', '=', PerResourceTypeEnumValue.team)
+        .where('resource_id', '=', EMPTY_SENTINEL)
+        .execute();
 
-    if (rows.length === 0) {
-      return;
-    }
+      if (rows.length === 0) {
+        return;
+      }
 
-    await this.insertChunked({
-      rows,
-      chunkSize: RESOURCE_PERMISSION_CHUNK_SIZE,
-      tx
+      await this.insertChunked({
+        rows,
+        chunkSize: RESOURCE_PERMISSION_CHUNK_SIZE,
+        tx: activeTx
+      });
     });
   }
 
@@ -1401,8 +1414,8 @@ export class OceanBaseResourcePermissionRepository
     patches: readonly ResourcePermissionPatchWriteInput[];
     tx: DbSession;
   }): Promise<void> {
-    const executor = this.db(tx);
-    if (!this.isInActiveTransaction(tx)) {
+    const writeTx = this.prepareWriteTx(tx);
+    if (tx === undefined) {
       throw new DbConfigurationError(
         'ResourcePermissionRepository.patchResources requires an active transaction'
       );
@@ -1467,37 +1480,15 @@ export class OceanBaseResourcePermissionRepository
       bucket.push({ resourceId: item.resourceId, collaborator: item.collaborator });
     }
 
-    // 1. Delete 阶段（按 3 参数/元组计入总绑定参数预算 <= DEFAULT_OCEANBASE_MAX_BIND_PARAMS）
-    for (const chunk of chunkOceanBaseByParamBudget({
-      items: deleteItems,
-      estimateParams: () => 3,
-      maxParams: DEFAULT_OCEANBASE_MAX_BIND_PARAMS - 4
-    })) {
-      await executor
-        .deleteFrom(ResourcePermissionTableName)
-        .where('team_id', '=', normalizedTeamId)
-        .where('resource_type', '=', parsedType)
-        .where('resource_name', '=', EMPTY_SENTINEL)
-        .$if(chunk.length === 1, (qb) =>
-          qb
-            .where('resource_id', '=', chunk[0]!.resourceId)
-            .where('collaborator_type', '=', chunk[0]!.collaborator.type)
-            .where('collaborator_id', '=', chunk[0]!.collaborator.id)
-        )
-        .$if(chunk.length > 1, (qb) => qb.where(this.buildKeyTupleFilter(chunk)))
-        .execute();
-    }
-
-    // 2. Update 阶段（按 permission 分桶并按参数预算批量更新，核对匹配行数，缺失则转可重试事务冲突）
-    for (const [permissionVal, items] of updatesByPermission.entries()) {
+    await writeTx.run(async (executor) => {
+      // 1. Delete 阶段（按 3 参数/元组计入总绑定参数预算 <= DEFAULT_OCEANBASE_MAX_BIND_PARAMS）
       for (const chunk of chunkOceanBaseByParamBudget({
-        items,
+        items: deleteItems,
         estimateParams: () => 3,
         maxParams: DEFAULT_OCEANBASE_MAX_BIND_PARAMS - 4
       })) {
-        const result = await executor
-          .updateTable(ResourcePermissionTableName)
-          .set({ permission: permissionVal })
+        await executor
+          .deleteFrom(ResourcePermissionTableName)
           .where('team_id', '=', normalizedTeamId)
           .where('resource_type', '=', parsedType)
           .where('resource_name', '=', EMPTY_SENTINEL)
@@ -1508,45 +1499,69 @@ export class OceanBaseResourcePermissionRepository
               .where('collaborator_id', '=', chunk[0]!.collaborator.id)
           )
           .$if(chunk.length > 1, (qb) => qb.where(this.buildKeyTupleFilter(chunk)))
-          .executeTakeFirst();
+          .execute();
+      }
 
-        if (Number(result.numUpdatedRows ?? 0n) !== chunk.length) {
-          throw new DbTransactionConflictError(
-            new Error('Resource permission update matched fewer rows than expected')
-          );
+      // 2. Update 阶段（按 permission 分桶并按参数预算批量更新，核对匹配行数，缺失则转可重试事务冲突）
+      for (const [permissionVal, items] of updatesByPermission.entries()) {
+        for (const chunk of chunkOceanBaseByParamBudget({
+          items,
+          estimateParams: () => 3,
+          maxParams: DEFAULT_OCEANBASE_MAX_BIND_PARAMS - 4
+        })) {
+          const result = await executor
+            .updateTable(ResourcePermissionTableName)
+            .set({ permission: permissionVal })
+            .where('team_id', '=', normalizedTeamId)
+            .where('resource_type', '=', parsedType)
+            .where('resource_name', '=', EMPTY_SENTINEL)
+            .$if(chunk.length === 1, (qb) =>
+              qb
+                .where('resource_id', '=', chunk[0]!.resourceId)
+                .where('collaborator_type', '=', chunk[0]!.collaborator.type)
+                .where('collaborator_id', '=', chunk[0]!.collaborator.id)
+            )
+            .$if(chunk.length > 1, (qb) => qb.where(this.buildKeyTupleFilter(chunk)))
+            .executeTakeFirst();
+
+          if (Number(result.numUpdatedRows ?? 0n) !== chunk.length) {
+            throw new DbTransactionConflictError(
+              new Error('Resource permission update matched fewer rows than expected')
+            );
+          }
         }
       }
-    }
 
-    // 3. Insert 阶段（精准区分业务唯一键冲突与主键/未知异常）
-    try {
-      for (const chunk of this.chunkBatch(insertRows, RESOURCE_PERMISSION_CHUNK_SIZE)) {
-        await executor.insertInto(ResourcePermissionTableName).values(chunk).execute();
-      }
-    } catch (error) {
-      if (isDbTransactionOutcomeUnknownError(error)) {
+      // 3. Insert 阶段（精准区分业务唯一键冲突与主键/未知异常）
+      try {
+        for (const chunk of this.chunkBatch(insertRows, RESOURCE_PERMISSION_CHUNK_SIZE)) {
+          await executor.insertInto(ResourcePermissionTableName).values(chunk).execute();
+        }
+      } catch (error) {
+        if (isDbTransactionOutcomeUnknownError(error)) {
+          throw error;
+        }
+        if (isDbTransientConflictError(error)) {
+          throw new DbTransactionConflictError(error, 'Resource permission patch write conflict');
+        }
+        if (
+          this.isUniqueConflictOnKey({
+            error,
+            keyNames: [UNIQUE_RES_CLB_INDEX_NAME]
+          })
+        ) {
+          throw new DbTransactionConflictError(error, 'Resource permission patch insert conflict');
+        }
+        if (isDbUniqueConflictError(error)) {
+          throw new DbUniqueConflictError({
+            table: this.tableName,
+            constraint: extractOceanBaseDuplicateKeyName(error),
+            cause: error
+          });
+        }
         throw error;
       }
-      if (isDbTransientConflictError(error)) {
-        throw new DbTransactionConflictError(error, 'Resource permission patch write conflict');
-      }
-      if (
-        this.isUniqueConflictOnKey({
-          error,
-          keyNames: [UNIQUE_RES_CLB_INDEX_NAME]
-        })
-      ) {
-        throw new DbTransactionConflictError(error, 'Resource permission patch insert conflict');
-      }
-      if (isDbUniqueConflictError(error)) {
-        throw new DbUniqueConflictError({
-          table: this.tableName,
-          constraint: extractOceanBaseDuplicateKeyName(error),
-          cause: error
-        });
-      }
-      throw error;
-    }
+    });
   }
 
   async applyRowMutations({
@@ -1558,8 +1573,8 @@ export class OceanBaseResourcePermissionRepository
     operations: readonly ResourcePermissionRowMutationWriteInput[];
     tx: DbSession;
   }): Promise<void> {
-    const executor = this.db(tx);
-    if (!this.isInActiveTransaction(tx)) {
+    const writeTx = this.prepareWriteTx(tx);
+    if (tx === undefined) {
       throw new DbConfigurationError(
         'ResourcePermissionRepository.applyRowMutations requires an active transaction'
       );
@@ -1571,73 +1586,75 @@ export class OceanBaseResourcePermissionRepository
 
     const parsedOps = operations.map((op) => ResourcePermissionRowMutationWriteSchema.parse(op));
 
-    const flushPendingDeletes = async (deleteIds: string[]) => {
-      if (deleteIds.length === 0) {
-        return;
-      }
-      for (const chunk of this.chunkBatch(deleteIds, RESOURCE_PERMISSION_CHUNK_SIZE)) {
-        await executor
-          .deleteFrom(ResourcePermissionTableName)
-          .where('team_id', '=', normalizedTeamId)
-          .where('_id', chunk.length === 1 ? '=' : 'in', chunk.length === 1 ? chunk[0]! : chunk)
-          .execute();
-      }
-      deleteIds.length = 0;
-    };
+    await writeTx.run(async (executor) => {
+      const flushPendingDeletes = async (deleteIds: string[]) => {
+        if (deleteIds.length === 0) {
+          return;
+        }
+        for (const chunk of this.chunkBatch(deleteIds, RESOURCE_PERMISSION_CHUNK_SIZE)) {
+          await executor
+            .deleteFrom(ResourcePermissionTableName)
+            .where('team_id', '=', normalizedTeamId)
+            .where('_id', chunk.length === 1 ? '=' : 'in', chunk.length === 1 ? chunk[0]! : chunk)
+            .execute();
+        }
+        deleteIds.length = 0;
+      };
 
-    const pendingDeleteIds: string[] = [];
-    for (const op of parsedOps) {
-      if (op.action === 'delete') {
-        pendingDeleteIds.push(op.id);
-        continue;
-      }
+      const pendingDeleteIds: string[] = [];
+      for (const op of parsedOps) {
+        if (op.action === 'delete') {
+          pendingDeleteIds.push(op.id);
+          continue;
+        }
 
-      await flushPendingDeletes(pendingDeleteIds);
+        await flushPendingDeletes(pendingDeleteIds);
 
-      if (op.action === 'updatePermission') {
-        await executor
-          .updateTable(ResourcePermissionTableName)
-          .set({ permission: op.permission })
-          .where('_id', '=', op.id)
-          .where('team_id', '=', normalizedTeamId)
-          .execute();
-        continue;
-      }
+        if (op.action === 'updatePermission') {
+          await executor
+            .updateTable(ResourcePermissionTableName)
+            .set({ permission: op.permission })
+            .where('_id', '=', op.id)
+            .where('team_id', '=', normalizedTeamId)
+            .execute();
+          continue;
+        }
 
-      if (op.action === 'reassignTmb') {
+        if (op.action === 'reassignTmb') {
+          await this.withUniqueConflict(
+            () =>
+              executor
+                .updateTable(ResourcePermissionTableName)
+                .set({
+                  collaborator_type: 'tmb',
+                  collaborator_id: op.tmbId,
+                  ...(op.permission !== undefined ? { permission: op.permission } : {})
+                })
+                .where('_id', '=', op.id)
+                .where('team_id', '=', normalizedTeamId)
+                .execute(),
+            { table: ResourcePermissionTableName, constraint: UNIQUE_RES_CLB_INDEX_NAME }
+          );
+          continue;
+        }
+
         await this.withUniqueConflict(
           () =>
             executor
               .updateTable(ResourcePermissionTableName)
               .set({
-                collaborator_type: 'tmb',
-                collaborator_id: op.tmbId,
-                ...(op.permission !== undefined ? { permission: op.permission } : {})
+                collaborator_type: 'org',
+                collaborator_id: op.orgId
               })
               .where('_id', '=', op.id)
               .where('team_id', '=', normalizedTeamId)
               .execute(),
           { table: ResourcePermissionTableName, constraint: UNIQUE_RES_CLB_INDEX_NAME }
         );
-        continue;
       }
 
-      await this.withUniqueConflict(
-        () =>
-          executor
-            .updateTable(ResourcePermissionTableName)
-            .set({
-              collaborator_type: 'org',
-              collaborator_id: op.orgId
-            })
-            .where('_id', '=', op.id)
-            .where('team_id', '=', normalizedTeamId)
-            .execute(),
-        { table: ResourcePermissionTableName, constraint: UNIQUE_RES_CLB_INDEX_NAME }
-      );
-    }
-
-    await flushPendingDeletes(pendingDeleteIds);
+      await flushPendingDeletes(pendingDeleteIds);
+    });
   }
 
   async deleteByResource({

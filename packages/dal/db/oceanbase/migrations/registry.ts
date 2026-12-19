@@ -460,6 +460,7 @@ export const coreOceanBaseDdlMigrations: readonly OceanBaseDdlMigration[] = [
   \`team_id\` VARCHAR(24) NOT NULL,
   \`resource_type\` VARCHAR(32) NOT NULL,
   \`resource_id\` VARCHAR(128) NOT NULL DEFAULT '',
+  \`resource_id_is_null\` TINYINT(1) NOT NULL DEFAULT 0,
   \`resource_name\` VARCHAR(255) NOT NULL DEFAULT '',
   \`collaborator_type\` VARCHAR(16) NOT NULL,
   \`collaborator_id\` VARCHAR(24) NOT NULL,

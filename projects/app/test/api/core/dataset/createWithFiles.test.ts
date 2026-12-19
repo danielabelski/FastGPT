@@ -7,6 +7,7 @@ import { DbConfigurationError } from '@fastgpt/dal/db/errors';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
 import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
 import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
+import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import { DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import { configureDalRuntime } from '@fastgpt/service/common/db/dalRuntime';
 import { getCachedSystemModelHandle } from '@fastgpt/service/core/ai/model/catalog/cache';
@@ -29,12 +30,15 @@ import type { parseHeaderCertRet } from '@test/mocks/request';
 import { getFakeUsers } from '@test/datas/users';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
 import {
-  createHybridAuthReadOnlyMockExecutor,
-  ensureHybridAuthDefaultGroup,
   HYBRID_AUTH_OCEANBASE_TABLES,
   selectCoreOceanBaseDdls
 } from '#fastgpt/app/test/utils/hybridAuthOceanBaseFixture';
 import { Call } from '@test/utils/request';
+import {
+  restoreMongoRuntime,
+  seedOceanBaseTeamPermissionRow,
+  withHybridOceanBaseMongoRuntime
+} from '#fastgpt/app/test/utils/hybridPermissionOceanBaseFixture';
 
 /** 授予团队成员创建知识库的团队权限。 */
 const grantDatasetCreatePermission = (user: parseHeaderCertRet) =>
@@ -379,49 +383,14 @@ it('rejects a non-folder parent before creating a dataset with files', async () 
   ).toBe(0);
 });
 
-const s3TtlHybridTables = ['s3_ttls', ...HYBRID_AUTH_OCEANBASE_TABLES] as const;
+const s3TtlHybridTables = [
+  's3_ttls',
+  'resource_permissions',
+  ...HYBRID_AUTH_OCEANBASE_TABLES
+] as const;
 const s3TtlHybridDdls = selectCoreOceanBaseDdls(s3TtlHybridTables);
 let sharedObHarness: OceanBaseTestHarness | undefined;
 let sharedObUrl: string | undefined;
-
-const restoreMongoRuntime = async () => {
-  await closeDbRuntime();
-  configureDalRuntime({ dialect: 'mongo' });
-};
-
-const withHybridOceanBaseMongoRuntime = async (
-  fn: () => Promise<void>,
-  options?: { authTeamId?: string }
-) => {
-  const authTeamId = options?.authTeamId;
-  const mockDefaultGroup =
-    !sharedObUrl && authTeamId ? await ensureHybridAuthDefaultGroup(authTeamId) : undefined;
-  await closeDbRuntime();
-  try {
-    if (sharedObUrl) {
-      configureDalRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: sharedObUrl,
-        requireLegacyMongo: true
-      });
-      if (authTeamId) {
-        await ensureHybridAuthDefaultGroup(authTeamId);
-      }
-    } else {
-      const authReadMockOb = createHybridAuthReadOnlyMockExecutor(mockDefaultGroup);
-      configureDalRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_hybrid_boundary',
-        requireLegacyMongo: true,
-        oceanBaseExecutorResolver: () => authReadMockOb.db,
-        transactionRunner: async ({ execute }) => execute({ engine: 'oceanbase-hybrid' })
-      });
-    }
-    await fn();
-  } finally {
-    await restoreMongoRuntime();
-  }
-};
 
 describe('createWithFiles S3-TTL hybrid mode boundary', () => {
   beforeAll(async () => {
@@ -461,6 +430,12 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
       members: [owner]
     } = await getFakeUsers(1);
     await grantDatasetCreatePermission(owner);
+    const permissionRow = await seedOceanBaseTeamPermissionRow({
+      teamId: String(owner.teamId),
+      tmbId: String(owner.tmbId),
+      permission: TeamDatasetCreatePermissionVal,
+      oceanBaseUrl: sharedObUrl
+    });
 
     const { calls: txCalls } = spyOnRunInTransaction();
 
@@ -478,14 +453,20 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
           }
         });
 
-        expect(res.code).toBe(200);
+        expect(res.code).toBe(500);
         const createDatasetTx = txCalls.find((call) => call.repos.includes(DatasetRepoToken));
         expect(createDatasetTx).toBeDefined();
-        expect(createDatasetTx!.callbackRan).toBe(true);
+        expect(createDatasetTx!.callbackRan).toBe(false);
+        expect(createDatasetTx!.error).toBeInstanceOf(DbConfigurationError);
+        expect(createDatasetTx!.repos).toContain(ResourcePermissionRepoToken);
         expect(txCalls.every((call) => !call.repos.includes(S3TtlRepoToken))).toBe(true);
-        expect(await injectRepo(DatasetRepoToken).count({ teamId: String(owner.teamId) })).toBe(1);
+        expect(await injectRepo(DatasetRepoToken).count({ teamId: String(owner.teamId) })).toBe(0);
       },
-      { authTeamId: String(owner.teamId) }
+      {
+        oceanBaseUrl: sharedObUrl,
+        seededPermissionRows: [permissionRow],
+        authTeamId: String(owner.teamId)
+      }
     );
   });
 
@@ -494,6 +475,12 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
       members: [owner]
     } = await getFakeUsers(1);
     await grantDatasetCreatePermission(owner);
+    const permissionRow = await seedOceanBaseTeamPermissionRow({
+      teamId: String(owner.teamId),
+      tmbId: String(owner.tmbId),
+      permission: TeamDatasetCreatePermissionVal,
+      oceanBaseUrl: sharedObUrl
+    });
 
     const { fileId, bucket } = seedTeamTempFile(owner.teamId, 'hybrid-fail.pdf');
     const managedAvatar = `/api/system/img/avatar/${owner.teamId}/hybrid-ds-avatar.png`;
@@ -547,7 +534,11 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
           copySpy?.mockRestore();
         }
       },
-      { authTeamId: String(owner.teamId) }
+      {
+        oceanBaseUrl: sharedObUrl,
+        seededPermissionRows: [permissionRow],
+        authTeamId: String(owner.teamId)
+      }
     );
 
     const copiedKeys: string[] = [];

@@ -7,6 +7,7 @@ export type ResourcePermissionOceanBaseRow = {
   team_id: string;
   resource_type: string;
   resource_id: string;
+  resource_id_is_null: number;
   resource_name: string;
   collaborator_type: string;
   collaborator_id: string;
@@ -25,6 +26,8 @@ export type ResourcePermissionDatabase = {
  * - 17 条 Mongo 部分/二级索引收敛为 4 条复合 B-tree 索引（`fg_rp_*` 均 <= 63 字节），
  *   并将 `tmbId`/`groupId`/`orgId` 三选一协作者列归一为 `(collaborator_type, collaborator_id)`；
  * - `resource_id` 与 `resource_name` 使用空串 `''` 非空哨兵规避 SQL `UNIQUE KEY` 中 `NULL != NULL` 漏洞；
+ * - `resource_id_is_null` 区分团队级历史显式 `null`（`upsertCollaborator` 首次插入）与字段缺失（`replaceTeam`），
+ *   不纳入唯一键，确保两态共享同一唯一约束槽位并保持 `findByTeam` 与 Mongo `$exists` 语义一致；
  * - `resource_id` 取 `VARCHAR(128)` 兼容历史非 24-hex 字符串模型资源 ID（如 `'model-with-manage'`）；
  * - `permission` 取 `BIGINT` 无损承载非负安全整数权限位（含 > 32 位存量值）及 SQL 按位过滤。
  */
@@ -33,6 +36,7 @@ export const RESOURCE_PERMISSION_OCEANBASE_DDL = `CREATE TABLE IF NOT EXISTS \`r
   \`team_id\` VARCHAR(24) NOT NULL,
   \`resource_type\` VARCHAR(32) NOT NULL,
   \`resource_id\` VARCHAR(128) NOT NULL DEFAULT '',
+  \`resource_id_is_null\` TINYINT(1) NOT NULL DEFAULT 0,
   \`resource_name\` VARCHAR(255) NOT NULL DEFAULT '',
   \`collaborator_type\` VARCHAR(16) NOT NULL,
   \`collaborator_id\` VARCHAR(24) NOT NULL,
