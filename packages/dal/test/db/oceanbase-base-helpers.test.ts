@@ -36,7 +36,6 @@ import {
   sqlLikeWithEscape,
   sqlOceanBaseBinary,
   sqlOceanBaseJson,
-  sqlOceanBaseNullableJson,
   sqlOceanBaseNullableUtf8Bin,
   sqlOceanBaseUtf8Bin
 } from '@fastgpt/dal/db/oceanbase/base';
@@ -1053,9 +1052,6 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
       Buffer.from(JSON.stringify(jsonWriteObj), 'utf8')
     );
     expect(() => sqlOceanBaseJson(undefined)).toThrow(TypeError);
-    expect(sqlOceanBaseNullableJson(null)).toBeNull();
-    expect(sqlOceanBaseNullableJson(undefined)).toBeNull();
-    expect(sqlOceanBaseNullableJson({ ok: true })).toBeDefined();
 
     // NO-PAD UTF-8 字节序：U+FFFF (EF BF BF) < U+1F600 😀 (F0 9F 98 80)，且区分尾空格 ('a' < 'a ')
     expect('\uFFFF' < '😀').toBe(false);

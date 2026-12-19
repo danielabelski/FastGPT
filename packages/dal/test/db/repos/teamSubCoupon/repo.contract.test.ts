@@ -21,11 +21,7 @@ import {
 import { TeamSubCouponRepoToken } from '@fastgpt/dal/db/repos/teamSubCoupon/repo';
 import { CreateTeamSubCouponWriteSchema } from '@fastgpt/dal/db/repos/teamSubCoupon/repo.type';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
-import {
-  createManagedDbSession,
-  runInTransaction,
-  unwrapNativeDbSession
-} from '@fastgpt/dal/db/transaction';
+import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
 import {
   assertLegacyMongoIndexUpgradeInPlace,
   captureAndExplainMongoQuery,
@@ -34,6 +30,7 @@ import {
   createMongoTestHarness,
   explainCapturedOceanBaseQueries,
   getCurrentMongoServerTime,
+  withOceanBaseNoBackslashEscapesInTx,
   type ContractBackendContext,
   type MongoTestHarness
 } from '@fastgpt/dal/testing';
@@ -949,63 +946,50 @@ describe.each(
 
     await runInTransaction(
       async (tx) => {
-        const txDb = unwrapNativeDbSession(tx, {
-          dialect: 'oceanbase',
-          datasource: 'main'
-        }) as Kysely<TeamSubCouponDatabase>;
-        const modeRow = await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(
-          txDb
-        );
-        const originalMode = modeRow.rows[0]?.mode ?? '';
-        const strictMode = originalMode.includes('NO_BACKSLASH_ESCAPES')
-          ? originalMode
-          : originalMode.length > 0
-            ? `${originalMode},NO_BACKSLASH_ESCAPES`
-            : 'NO_BACKSLASH_ESCAPES';
-        await sql`SET SESSION sql_mode = ${strictMode}`.execute(txDb);
-        try {
-          expect(
-            await repo.createMany({
-              items: [
-                {
-                  key: keyA,
-                  type: CouponTypeEnum.activity,
-                  transactionId: 'tx\\1',
-                  description: 'desc\\1"q',
-                  expiredAt: future,
-                  subscriptions: [
-                    { type: SubTypeEnum.extraPoints, durationDay: 7, totalPoints: 50 }
-                  ]
-                },
-                {
-                  key: keyB,
-                  type: CouponTypeEnum.activity,
-                  expiredAt: future,
-                  subscriptions: [
-                    { type: SubTypeEnum.extraPoints, durationDay: 7, totalPoints: 60 }
-                  ]
-                }
-              ],
-              tx
-            })
-          ).toBe(2);
+        await withOceanBaseNoBackslashEscapesInTx({
+          tx,
+          run: async () => {
+            expect(
+              await repo.createMany({
+                items: [
+                  {
+                    key: keyA,
+                    type: CouponTypeEnum.activity,
+                    transactionId: 'tx\\1',
+                    description: 'desc\\1"q',
+                    expiredAt: future,
+                    subscriptions: [
+                      { type: SubTypeEnum.extraPoints, durationDay: 7, totalPoints: 50 }
+                    ]
+                  },
+                  {
+                    key: keyB,
+                    type: CouponTypeEnum.activity,
+                    expiredAt: future,
+                    subscriptions: [
+                      { type: SubTypeEnum.extraPoints, durationDay: 7, totalPoints: 60 }
+                    ]
+                  }
+                ],
+                tx
+              })
+            ).toBe(2);
 
-          const found = await repo.findByKey({ key: keyA, tx });
-          expect(found).toMatchObject({
-            key: keyA,
-            transactionId: 'tx\\1',
-            description: 'desc\\1"q'
-          });
-          expect(await repo.findByKey({ key: doubleKeyA, tx })).toBeNull();
+            const found = await repo.findByKey({ key: keyA, tx });
+            expect(found).toMatchObject({
+              key: keyA,
+              transactionId: 'tx\\1',
+              description: 'desc\\1"q'
+            });
+            expect(await repo.findByKey({ key: doubleKeyA, tx })).toBeNull();
 
-          expect(await repo.markRedeemedByKey({ key: doubleKeyA, teamId, tx })).toBe(false);
-          expect(await repo.markRedeemedByKey({ key: keyA, teamId, tx })).toBe(true);
+            expect(await repo.markRedeemedByKey({ key: doubleKeyA, teamId, tx })).toBe(false);
+            expect(await repo.markRedeemedByKey({ key: keyA, teamId, tx })).toBe(true);
 
-          expect(await repo.disableByKeys({ keys: [doubleKeyB], tx })).toBe(0);
-          expect(await repo.disableByKeys({ keys: [keyB], tx })).toBe(1);
-        } finally {
-          await sql`SET SESSION sql_mode = ${originalMode}`.execute(txDb);
-        }
+            expect(await repo.disableByKeys({ keys: [doubleKeyB], tx })).toBe(0);
+            expect(await repo.disableByKeys({ keys: [keyB], tx })).toBe(1);
+          }
+        });
       },
       { repos: [TeamSubCouponRepoToken] }
     );

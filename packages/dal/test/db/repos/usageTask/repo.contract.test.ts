@@ -17,16 +17,13 @@ import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
 import { UsageTaskRepoToken } from '@fastgpt/dal/db/repos/usageTask/repo';
 import type { StoredUsage } from '@fastgpt/dal/db/repos/usageTask/repo.type';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
-import {
-  createManagedDbSession,
-  runInTransaction,
-  unwrapNativeDbSession
-} from '@fastgpt/dal/db/transaction';
+import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
 import {
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
   explainCapturedOceanBaseQueries,
+  withOceanBaseNoBackslashEscapesInTx,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
 import {
@@ -136,17 +133,21 @@ describe('UsageTaskRepository OceanBase DDL, L0 SQL & runtime boundaries', () =>
       return mock;
     };
 
+    const switchOceanBaseExecutor = async (executor: typeof db) => {
+      await closeDbRuntime();
+      configureDbRuntime({
+        dialect: 'oceanbase',
+        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
+        oceanBaseExecutorResolver: () => executor
+      });
+    };
+
     const barePrimaryDup = Object.assign(
       new Error(`Duplicate entry '${event.eventId}' for key 'PRIMARY'`),
       { errno: 1062, code: 'ER_DUP_ENTRY' }
     );
     const bareDupMock = createMockWithInsertError(barePrimaryDup);
-    await closeDbRuntime();
-    configureDbRuntime({
-      dialect: 'oceanbase',
-      mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
-      oceanBaseExecutorResolver: () => bareDupMock.db
-    });
+    await switchOceanBaseExecutor(bareDupMock.db);
     expect(await injectRepo(UsageTaskRepoToken).register(event)).toBe(true);
     expect(bareDupMock.queries.some((q) => q.sql.startsWith('update `usage_tasks`'))).toBe(true);
     expect(bareDupMock.queries.some((q) => q.sql.startsWith('select'))).toBe(true);
@@ -156,12 +157,7 @@ describe('UsageTaskRepository OceanBase DDL, L0 SQL & runtime boundaries', () =>
       code: 'ER_DUP_ENTRY'
     });
     const otherKeyMock = createMockWithInsertError(otherKeyDup);
-    await closeDbRuntime();
-    configureDbRuntime({
-      dialect: 'oceanbase',
-      mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
-      oceanBaseExecutorResolver: () => otherKeyMock.db
-    });
+    await switchOceanBaseExecutor(otherKeyMock.db);
     await expect(injectRepo(UsageTaskRepoToken).register(event)).rejects.toMatchObject({
       name: 'DbUniqueConflictError',
       table: UsageTaskTableName,
@@ -173,21 +169,11 @@ describe('UsageTaskRepository OceanBase DDL, L0 SQL & runtime boundaries', () =>
       code: 'ER_DATA_TOO_LONG'
     });
     const nonDupMock = createMockWithInsertError(nonDupErr);
-    await closeDbRuntime();
-    configureDbRuntime({
-      dialect: 'oceanbase',
-      mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
-      oceanBaseExecutorResolver: () => nonDupMock.db
-    });
+    await switchOceanBaseExecutor(nonDupMock.db);
     await expect(injectRepo(UsageTaskRepoToken).register(event)).rejects.toBe(nonDupErr);
 
     // 恢复正常 mock 供后续会话守卫断言复用
-    await closeDbRuntime();
-    configureDbRuntime({
-      dialect: 'oceanbase',
-      mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt',
-      oceanBaseExecutorResolver: () => db
-    });
+    await switchOceanBaseExecutor(db);
     const guardedRepo = injectRepo(UsageTaskRepoToken);
 
     const foreignMongo = createManagedDbSession({
@@ -911,56 +897,43 @@ describe('UsageTaskRepository dual-engine contract suite', () => {
 
       await runInTransaction(
         async (tx) => {
-          const txDb = unwrapNativeDbSession(tx, {
-            dialect: 'oceanbase',
-            datasource: 'main'
-          }) as Kysely<UsageTaskDatabase>;
-          const modeRow = await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(
-            txDb
-          );
-          const originalMode = modeRow.rows[0]?.mode ?? '';
-          const strictMode = originalMode.includes('NO_BACKSLASH_ESCAPES')
-            ? originalMode
-            : originalMode.length > 0
-              ? `${originalMode},NO_BACKSLASH_ESCAPES`
-              : 'NO_BACKSLASH_ESCAPES';
-          await sql`SET SESSION sql_mode = ${strictMode}`.execute(txDb);
-          try {
-            // 1. 新建含反斜杠/引号载荷 -> 回读无 3140、无双反斜杠
-            expect(await repo.register(backslashEvent, tx)).toBe(true);
-            // 2. 同载荷 pending 重复插入（显式 tx 内捕获 1062）-> 返回 true
-            expect(await repo.register(backslashEvent, tx)).toBe(true);
-            // 3. 同 eventId 不同载荷（显式 tx 内捕获 1062）-> 抛冲突
-            await expect(
-              repo.register(
-                makeAppendEvent({
-                  eventId: backslashEvent.eventId,
-                  teamId,
-                  items: [{ moduleName: 'Other', amount: 1 }]
-                }),
-                tx
-              )
-            ).rejects.toThrow('Usage event ID conflict');
-            // 4. 过期已结算行在显式 tx 内捕获 1062 后通过 UPDATE reset（同样走 sqlOceanBaseJson）复位成功
-            expect(await repo.register(resetBackslashEvent, tx)).toBe(true);
+          await withOceanBaseNoBackslashEscapesInTx({
+            tx,
+            run: async () => {
+              // 1. 新建含反斜杠/引号载荷 -> 回读无 3140、无双反斜杠
+              expect(await repo.register(backslashEvent, tx)).toBe(true);
+              // 2. 同载荷 pending 重复插入（显式 tx 内捕获 1062）-> 返回 true
+              expect(await repo.register(backslashEvent, tx)).toBe(true);
+              // 3. 同 eventId 不同载荷（显式 tx 内捕获 1062）-> 抛冲突
+              await expect(
+                repo.register(
+                  makeAppendEvent({
+                    eventId: backslashEvent.eventId,
+                    teamId,
+                    items: [{ moduleName: 'Other', amount: 1 }]
+                  }),
+                  tx
+                )
+              ).rejects.toThrow('Usage event ID conflict');
+              // 4. 过期已结算行在显式 tx 内捕获 1062 后通过 UPDATE reset（同样走 sqlOceanBaseJson）复位成功
+              expect(await repo.register(resetBackslashEvent, tx)).toBe(true);
 
-            const batch = await repo.readBatch(teamId, 10, tx);
-            expect(batch.invalid).toEqual([]);
-            expect(batch.events).toHaveLength(2);
-            expect(batch.events.find((e) => e.eventId === backslashEvent.eventId)).toEqual(
-              backslashEvent
-            );
-            expect(batch.events.find((e) => e.eventId === resetBackslashEvent.eventId)).toEqual(
-              resetBackslashEvent
-            );
+              const batch = await repo.readBatch(teamId, 10, tx);
+              expect(batch.invalid).toEqual([]);
+              expect(batch.events).toHaveLength(2);
+              expect(batch.events.find((e) => e.eventId === backslashEvent.eventId)).toEqual(
+                backslashEvent
+              );
+              expect(batch.events.find((e) => e.eventId === resetBackslashEvent.eventId)).toEqual(
+                resetBackslashEvent
+              );
 
-            // 5. block 写入含反斜杠 reason，回读原文一致；settled 后事务内再次 register 返回 false
-            await repo.block(teamId, [backslashEvent.eventId], blockReason, tx);
-            await repo.settle(teamId, [resetBackslashEvent], tx);
-            expect(await repo.register(resetBackslashEvent, tx)).toBe(false);
-          } finally {
-            await sql`SET SESSION sql_mode = ${originalMode}`.execute(txDb);
-          }
+              // 5. block 写入含反斜杠 reason，回读原文一致；settled 后事务内再次 register 返回 false
+              await repo.block(teamId, [backslashEvent.eventId], blockReason, tx);
+              await repo.settle(teamId, [resetBackslashEvent], tx);
+              expect(await repo.register(resetBackslashEvent, tx)).toBe(false);
+            }
+          });
         },
         { repos: [UsageTaskRepoToken] }
       );

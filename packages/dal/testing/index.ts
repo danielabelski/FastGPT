@@ -23,7 +23,7 @@ import {
   type DbFallbackMongoConfig,
   type DbRuntime
 } from '../db/runtime';
-import { createManagedDbSession, runInTransaction } from '../db/transaction';
+import { createManagedDbSession, runInTransaction, unwrapNativeDbSession } from '../db/transaction';
 import type {
   DbDatasource,
   DbDialect,
@@ -965,6 +965,48 @@ export const captureAndExplainOceanBaseQueries = async ({
     stripForUpdate
   });
   return { queries, plans: entries.map((entry) => entry.plan) };
+};
+
+/**
+ * 在已有 OceanBase 事务会话上临时启用 `NO_BACKSLASH_ESCAPES` 执行测试回调，
+ * 并在 `finally` 中恢复该连接原有的 `@@SESSION.sql_mode`；不改变外层事务边界与提交/回滚语义。
+ */
+export const withOceanBaseNoBackslashEscapesInTx = async <T>({
+  tx,
+  datasource = 'main',
+  run
+}: {
+  tx: DbSession;
+  datasource?: DbDatasource;
+  run: () => Promise<T>;
+}): Promise<T> => {
+  const { sql } = loadKyselySync();
+  const txDb = unwrapNativeDbSession<Kysely<Record<string, unknown>>>(tx, {
+    dialect: 'oceanbase',
+    datasource
+  });
+  if (txDb === undefined) {
+    throw new DbConfigurationError(
+      'withOceanBaseNoBackslashEscapesInTx requires an active OceanBase DbSession'
+    );
+  }
+  const modeRow = await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txDb);
+  const originalMode = modeRow.rows[0]?.mode ?? '';
+  const hasNoBackslashEscapes = originalMode
+    .split(',')
+    .map((item) => item.trim())
+    .includes('NO_BACKSLASH_ESCAPES');
+  const strictMode = hasNoBackslashEscapes
+    ? originalMode
+    : originalMode.length > 0
+      ? `${originalMode},NO_BACKSLASH_ESCAPES`
+      : 'NO_BACKSLASH_ESCAPES';
+  await sql`SET SESSION sql_mode = ${strictMode}`.execute(txDb);
+  try {
+    return await run();
+  } finally {
+    await sql`SET SESSION sql_mode = ${originalMode}`.execute(txDb);
+  }
 };
 
 /**
