@@ -128,17 +128,6 @@ type TemplateContent = Omit<
 };
 const logger = getLogger(LogCategories.MODULE.APP.TEMPLATE);
 
-/** 事务内重读发现托管 S3 头像而预声明遗漏 `S3TtlRepoToken` 时触发回滚并升级重跑。 */
-class S3TtlRequiredError extends Error {
-  constructor() {
-    super('S3TtlRepoToken is required for managed template avatar mutation');
-    this.name = 'S3TtlRequiredError';
-  }
-}
-
-const hasManagedAvatar = (avatar?: string | null) =>
-  getS3AvatarSource().extractManagedKey(avatar) !== null;
-
 export type AppTemplateDataDeps = {
   appTemplateRepo?: AppTemplateRepository;
   appTemplateTypeRepo?: AppTemplateTypeRepository;
@@ -257,45 +246,8 @@ export class AppTemplateData extends VersionedDataCache<AppTemplateSchemaType[]>
     }, repos);
   }
 
-  /**
-   * 按事务外预读结果动态裁剪 `{ repos }`；若并发写入导致事务内读取到托管 S3 头像，
-   * 通过 `S3TtlRequiredError` 回滚当前事务并补齐 `S3TtlRepoToken` 重跑一次。
-   */
-  private async mutateWithOptionalS3Ttl(
-    operation: (activeTx: DbSession, includesS3Ttl: boolean) => Promise<void>,
-    tx: DbSession | undefined,
-    needsS3Ttl: boolean
-  ) {
-    if (tx !== undefined) {
-      await this.mutate((activeTx) => operation(activeTx, true), tx, [
-        AppTemplateRepoToken,
-        S3TtlRepoToken
-      ]);
-      return;
-    }
-
-    const repos: readonly RepoToken<object>[] = needsS3Ttl
-      ? [AppTemplateRepoToken, S3TtlRepoToken]
-      : [AppTemplateRepoToken];
-
-    try {
-      await this.mutate((activeTx) => operation(activeTx, needsS3Ttl), undefined, repos);
-    } catch (error) {
-      if (needsS3Ttl || !(error instanceof S3TtlRequiredError)) {
-        throw error;
-      }
-      await this.mutate((activeTx) => operation(activeTx, true), undefined, [
-        AppTemplateRepoToken,
-        S3TtlRepoToken
-      ]);
-    }
-  }
-
-  /** 创建商业模板并在同一事务中保留头像（无托管 S3 头像时裁剪为单仓储以兼容混合模式）。 */
+  /** 创建商业模板并在同一事务中保留头像。 */
   async create(data: TemplateContent, tx?: DbSession) {
-    const repos: readonly RepoToken<object>[] = hasManagedAvatar(data.avatar)
-      ? [AppTemplateRepoToken, S3TtlRepoToken]
-      : [AppTemplateRepoToken];
     await this.mutate(
       async (activeTx) => {
         await this.appTemplateRepo.create({
@@ -306,7 +258,7 @@ export class AppTemplateData extends VersionedDataCache<AppTemplateSchemaType[]>
         await getS3AvatarSource().refreshAvatar(data.avatar, undefined, activeTx);
       },
       tx,
-      repos
+      [AppTemplateRepoToken, S3TtlRepoToken]
     );
   }
 
@@ -315,18 +267,10 @@ export class AppTemplateData extends VersionedDataCache<AppTemplateSchemaType[]>
     { templateId, ...data }: Partial<TemplateContent> & { templateId: string },
     tx?: DbSession
   ): Promise<{ name?: string }> {
-    const isCommunity = isPluginSystemTemplate(templateId);
-    const shouldCheckAvatar = !isCommunity && data.avatar !== undefined;
-    let needsS3Ttl = shouldCheckAvatar && data.avatar !== '' && hasManagedAvatar(data.avatar);
-    if (tx === undefined && shouldCheckAvatar && !needsS3Ttl) {
-      const existingMeta = await this.appTemplateRepo.findMetaByTemplateId({ templateId });
-      needsS3Ttl = hasManagedAvatar(existingMeta?.avatar);
-    }
-
     let updatedName: string | undefined;
-    await this.mutateWithOptionalS3Ttl(
-      async (activeTx, includesS3Ttl) => {
-        updatedName = undefined;
+    await this.mutate(
+      async (activeTx) => {
+        const isCommunity = isPluginSystemTemplate(templateId);
         const previous = await this.appTemplateRepo.upsertByTemplateId(
           isCommunity
             ? {
@@ -342,10 +286,7 @@ export class AppTemplateData extends VersionedDataCache<AppTemplateSchemaType[]>
               }
         );
         updatedName = isCommunity ? undefined : (data.name ?? previous?.name);
-        if (shouldCheckAvatar) {
-          if (!includesS3Ttl && hasManagedAvatar(previous?.avatar)) {
-            throw new S3TtlRequiredError();
-          }
+        if (!isCommunity && data.avatar !== undefined) {
           // 模板更新接口以空串表示显式清空头像，转换为 refreshAvatar 的 null 清空语义以回收旧头像；
           // 省略 avatar（undefined）则保留增量更新语义不触发清理。
           await getS3AvatarSource().refreshAvatar(
@@ -356,38 +297,27 @@ export class AppTemplateData extends VersionedDataCache<AppTemplateSchemaType[]>
         }
       },
       tx,
-      needsS3Ttl
+      [AppTemplateRepoToken, S3TtlRepoToken]
     );
     return { name: updatedName };
   }
 
   /** 删除模板并在同一事务中预约清理其托管头像，提交后使所有进程的模板快照失效，并返回已删元信息供审计复用。 */
   async delete(templateId: string, tx?: DbSession): Promise<{ name?: string } | null> {
-    const isCommunity = isPluginSystemTemplate(templateId);
-    let needsS3Ttl = false;
-    if (tx === undefined && !isCommunity) {
-      const existingMeta = await this.appTemplateRepo.findMetaByTemplateId({ templateId });
-      needsS3Ttl = hasManagedAvatar(existingMeta?.avatar);
-    }
-
     let deletedMeta: { name?: string } | null = null;
-    await this.mutateWithOptionalS3Ttl(
-      async (activeTx, includesS3Ttl) => {
-        deletedMeta = null;
+    await this.mutate(
+      async (activeTx) => {
         const deleted = await this.appTemplateRepo.deleteByTemplateId({
           templateId,
           tx: activeTx
         });
         deletedMeta = deleted ? { name: deleted.name } : null;
-        if (!isCommunity && deleted?.avatar) {
-          if (!includesS3Ttl && hasManagedAvatar(deleted.avatar)) {
-            throw new S3TtlRequiredError();
-          }
+        if (!isPluginSystemTemplate(templateId) && deleted?.avatar) {
           await getS3AvatarSource().deleteAvatar(deleted.avatar, activeTx);
         }
       },
       tx,
-      needsS3Ttl
+      [AppTemplateRepoToken, S3TtlRepoToken]
     );
     return deletedMeta;
   }

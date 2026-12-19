@@ -37,16 +37,56 @@ const OCEANBASE_DUP_KEY_TRAILING_RE =
 
 /**
  * 将 UTF-8 字符串按字节绑定（`mysql2` 文本协议输出十六进制字面量 `X'...'`）并显式转为 `utf8mb4_bin`，
- * 规避会话开启 `NO_BACKSLASH_ESCAPES` 时字符串参数反斜杠翻倍导致的漏匹配，同时兼容前缀索引范围扫描。
+ * 规避会话开启 `NO_BACKSLASH_ESCAPES` 时字符串参数反斜杠翻倍导致的漏匹配或写入改值，同时兼容前缀索引范围扫描。
  */
 export const sqlOceanBaseUtf8Bin = (value: string): RawBuilder<string> =>
   sql<string>`CONVERT(${Buffer.from(value, 'utf8')} USING utf8mb4) COLLATE utf8mb4_bin`;
+
+/**
+ * 可空 UTF-8 字符串的无损字节绑定辅助：传入 `null` 时保留 SQL `NULL`，其余经 `sqlOceanBaseUtf8Bin` 绑定。
+ */
+export const sqlOceanBaseNullableUtf8Bin = (value: string | null): RawBuilder<string> | null =>
+  value === null ? null : sqlOceanBaseUtf8Bin(value);
+
+/**
+ * 将任意可 JSON 序列化的值按 UTF-8 字节绑定并 `CAST(... AS JSON)`，
+ * 避免 `mysql2` 文本协议在 `NO_BACKSLASH_ESCAPES` 会话下转义引号/反斜杠触发 `ER_INVALID_JSON_TEXT (3140)`。
+ */
+export const sqlOceanBaseJson = (value: unknown): RawBuilder<string> => {
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) {
+    throw new TypeError('sqlOceanBaseJson value must be JSON-serializable (got undefined)');
+  }
+  return sql<string>`CAST(${sqlOceanBaseUtf8Bin(serialized)} AS JSON)`;
+};
+
+/**
+ * 可空 JSON 值的无损字节绑定辅助：传入 `null` 或 `undefined` 时返回 SQL `NULL`，其余经 `sqlOceanBaseJson` 绑定。
+ */
+export const sqlOceanBaseNullableJson = (value: unknown): RawBuilder<string> | null =>
+  value === null || value === undefined ? null : sqlOceanBaseJson(value);
 
 /**
  * 将 UTF-8 字符串按字节绑定并转为 `BINARY`，用于逐字节精确比较（区分尾部空格且免疫 `NO_BACKSLASH_ESCAPES` 反斜杠翻倍）。
  */
 export const sqlOceanBaseBinary = (value: string): RawBuilder<Buffer> =>
   sql<Buffer>`CAST(${Buffer.from(value, 'utf8')} AS BINARY)`;
+
+/**
+ * 构造基于 `CAST(col AS BINARY)` 的逐字节相等谓词（区分大小写、反斜杠与尾部空格，免疫 `NO_BACKSLASH_ESCAPES`）。
+ */
+export const sqlBinaryEquals = (column: string, value: string): RawBuilder<SqlBool> => {
+  const validColumn = assertOceanBaseIdentifier(column, 'BINARY equality column');
+  return sql<SqlBool>`CAST(${sql.ref(validColumn)} AS BINARY) = ${sqlOceanBaseBinary(value)}`;
+};
+
+/**
+ * 构造基于 `CAST(col AS BINARY)` 的逐字节不等谓词（区分大小写、反斜杠与尾部空格，免疫 `NO_BACKSLASH_ESCAPES`）。
+ */
+export const sqlBinaryNotEquals = (column: string, value: string): RawBuilder<SqlBool> => {
+  const validColumn = assertOceanBaseIdentifier(column, 'BINARY inequality column');
+  return sql<SqlBool>`CAST(${sql.ref(validColumn)} AS BINARY) != ${sqlOceanBaseBinary(value)}`;
+};
 
 export const assertValidOceanBaseChunkSize = (chunkSize: number): void => {
   if (

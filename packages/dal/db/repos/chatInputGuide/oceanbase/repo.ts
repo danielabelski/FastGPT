@@ -1,7 +1,11 @@
 import { createEntityId, toUniqueEntityIds } from '@fastgpt/global/common/string/entityId';
 import { hashStr } from '@fastgpt/global/common/string/tools';
 import { isDbUniqueConflictError } from '../../../errors';
-import { OceanBaseRepositoryBase, sqlCaseInsensitiveContains } from '../../../oceanbase/base';
+import {
+  OceanBaseRepositoryBase,
+  sqlCaseInsensitiveContains,
+  sqlOceanBaseUtf8Bin
+} from '../../../oceanbase/base';
 import { clampQueryLimit, clampQueryOffset } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
 import type { DbSession } from '../../../types';
@@ -216,7 +220,7 @@ export class OceanBaseChatInputGuideRepository
         .map((text) => ({
           _id: createEntityId(),
           app_id: parsed.appId,
-          text
+          text: sqlOceanBaseUtf8Bin(text)
         }));
       if (rows.length === 0) {
         continue;
@@ -274,7 +278,7 @@ export class OceanBaseChatInputGuideRepository
     const result = await this.withUniqueConflict(() =>
       executor
         .updateTable(ChatInputGuideTableName)
-        .set({ text: parsed.text })
+        .set({ text: sqlOceanBaseUtf8Bin(parsed.text) })
         .where('_id', '=', normalizedId)
         .where('app_id', '=', normalizedAppId)
         .executeTakeFirst()

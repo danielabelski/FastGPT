@@ -1164,6 +1164,130 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
           { repos: [AppTemplateRepoToken] }
         );
       });
+
+      it('writes, updates, and deletes backslash templates and JSON workflows under NO_BACKSLASH_ESCAPES enabled before writes', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const normalTplId = 'tpl-write\\normal';
+        const escapeTplId = 'tpl-write\\escape';
+        const tag = 'tag-write\\one';
+        const workflow = { nodes: [], edges: [] };
+
+        await repo.create({
+          templateId: normalTplId,
+          name: 'Normal\\Name',
+          type: 'advanced',
+          tags: [tag],
+          workflow
+        });
+
+        const created = await runInTransaction(
+          async (tx) => {
+            const txExec = getOceanBaseExecutor({ tx });
+            const origMode =
+              (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txExec))
+                .rows[0]?.mode ?? '';
+            await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+              txExec
+            );
+            try {
+              const row = await repo.create({
+                templateId: escapeTplId,
+                name: 'Escape\\Name',
+                type: 'advanced',
+                tags: [tag],
+                workflow,
+                tx
+              });
+              expect((await repo.findByTemplateId({ templateId: escapeTplId, tx }))?._id).toBe(
+                row._id
+              );
+              return row;
+            } finally {
+              await sql`SET SESSION sql_mode = ${origMode}`.execute(txExec);
+            }
+          },
+          { repos: [AppTemplateRepoToken] }
+        );
+
+        const obDb = getOceanBaseExecutor({ runtime: getDbRuntime() });
+        const raw = (
+          await sql<{ id_bytes: string | number; name_bytes: string | number }>`
+            SELECT OCTET_LENGTH(\`template_id\`) AS id_bytes, OCTET_LENGTH(\`name\`) AS name_bytes
+            FROM \`app_templates\` WHERE \`_id\` = ${created._id}
+          `.execute(obDb)
+        ).rows[0];
+        expect(Number(raw?.id_bytes)).toBe(Buffer.byteLength(escapeTplId, 'utf8'));
+        expect(Number(raw?.name_bytes)).toBe(Buffer.byteLength('Escape\\Name', 'utf8'));
+
+        const rawTag = (
+          await sql<{ tag: string; tag_bytes: string | number }>`
+            SELECT \`tag\`, OCTET_LENGTH(\`tag\`) AS tag_bytes
+            FROM \`app_template_tags\` WHERE \`template_row_id\` = ${created._id}
+          `.execute(obDb)
+        ).rows[0];
+        expect(rawTag?.tag).toBe(tag);
+        expect(Number(rawTag?.tag_bytes)).toBe(Buffer.byteLength(tag, 'utf8'));
+
+        const postCommit = await repo.findByTemplateId({ templateId: escapeTplId });
+        expect(postCommit?._id).toBe(created._id);
+        expect(postCommit?.tags).toEqual([tag]);
+        expect(postCommit?.workflow).toEqual(workflow);
+
+        await runInTransaction(
+          async (tx) => {
+            const txExec = getOceanBaseExecutor({ tx });
+            const origMode =
+              (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txExec))
+                .rows[0]?.mode ?? '';
+            await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+              txExec
+            );
+            try {
+              await repo.upsertByTemplateId({
+                templateId: escapeTplId,
+                name: 'Updated\\Name',
+                workflow: {
+                  nodes: [],
+                  edges: [{ source: 'a\\b', sourceHandle: 's', target: 'b', targetHandle: 't' }]
+                },
+                tags: ['tag-write\\updated'],
+                tx
+              });
+              expect(await repo.deleteByTag({ tag: 'tag-write\\updated', tx })).toBe(1);
+            } finally {
+              await sql`SET SESSION sql_mode = ${origMode}`.execute(txExec);
+            }
+          },
+          { repos: [AppTemplateRepoToken] }
+        );
+        expect(await repo.findByTemplateId({ templateId: escapeTplId })).toBeNull();
+        expect(await repo.findByTemplateId({ templateId: normalTplId })).not.toBeNull();
+      });
+
+      it('rejects abnormal TINYINT(1) value 2 instead of coercing it to true', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const badId = createEntityId();
+        await ctx.insertRawRow({
+          table: AppTemplateTableName,
+          row: {
+            _id: badId,
+            template_id: 'tpl-bad-bool',
+            name: 'Bad Bool',
+            has_tags: 0,
+            is_active: 2,
+            promote_tags: '[]',
+            hide_tags: '[]',
+            sort_order: 0
+          }
+        });
+        await expect(repo.findByTemplateId({ templateId: 'tpl-bad-bool' })).rejects.toThrow(
+          DbRecordCorruptedError
+        );
+      });
     });
   }
 });

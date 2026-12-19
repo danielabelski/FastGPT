@@ -225,7 +225,13 @@ describe('OutLinkRepository OceanBase DDL & L0 SQL behavior', () => {
     const id = createEntityId();
 
     const { db, queries } = createMockOceanBaseKysely((q) => {
-      if (q.sql.startsWith('insert into') && q.parameters.includes('wecom:dup_bot_1')) {
+      const hasParam = (target: string) =>
+        q.parameters.some(
+          (param) =>
+            param === target ||
+            (Buffer.isBuffer(param) && param.equals(Buffer.from(target, 'utf8')))
+        );
+      if (q.sql.startsWith('insert into') && hasParam('wecom:dup_bot_1')) {
         throw Object.assign(
           new Error("Duplicate entry 'dup_bot_1' for key 'fg_outlinks_wecom_bot_hash'"),
           {
@@ -3137,6 +3143,202 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
           },
           { repos: [OutLinkRepoToken] }
         );
+      });
+
+      it('writes default limits, backslash shareIds, and WeChat cursors losslessly under NO_BACKSLASH_ESCAPES enabled before writes', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const teamId = createEntityId();
+        const tmbId = createEntityId();
+        const appId = createEntityId();
+        const normalShareId = 'share-write\\normal';
+        const escapeShareId = 'share-write\\escape';
+        const wxShareId = 'wx-write\\escape';
+        const wxToken = 'tok-write\\1';
+        const wxBaseUrl = 'https://wx.example/write\\path';
+        const wxLoginTime = '2026-12-20\\01';
+        const initialBuf = 'buf-write\\initial';
+        const nextBuf = 'buf-write\\next';
+
+        await repo.create({
+          data: {
+            shareId: normalShareId,
+            teamId,
+            tmbId,
+            appId,
+            type: PublishChannelEnum.share,
+            name: 'Normal\\Share',
+            usagePoints: 0,
+            showRunningStatus: false,
+            showSkillReferences: false,
+            showCite: false,
+            showFullText: false,
+            canDownloadSource: false,
+            showWholeResponse: false
+          }
+        });
+
+        const { shareRow, wxRow } = await runInTransaction(
+          async (tx) => {
+            const txExec = getOceanBaseExecutor({ tx });
+            const origMode =
+              (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txExec))
+                .rows[0]?.mode ?? '';
+            await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+              txExec
+            );
+            try {
+              const createdShare = await repo.create({
+                data: {
+                  shareId: escapeShareId,
+                  teamId,
+                  tmbId,
+                  appId,
+                  type: PublishChannelEnum.share,
+                  name: 'Escape\\Share',
+                  usagePoints: 0,
+                  showRunningStatus: false,
+                  showSkillReferences: false,
+                  showCite: false,
+                  showFullText: false,
+                  canDownloadSource: false,
+                  showWholeResponse: false
+                },
+                tx
+              });
+              const createdWx = await repo.create({
+                data: {
+                  shareId: wxShareId,
+                  teamId,
+                  tmbId,
+                  appId,
+                  type: PublishChannelEnum.wechat,
+                  name: 'WeChat\\Escape',
+                  usagePoints: 0,
+                  showRunningStatus: false,
+                  showSkillReferences: false,
+                  showCite: false,
+                  showFullText: false,
+                  canDownloadSource: false,
+                  showWholeResponse: false,
+                  app: {
+                    status: 'online',
+                    token: wxToken,
+                    baseUrl: wxBaseUrl,
+                    loginTime: wxLoginTime,
+                    syncBuf: initialBuf
+                  }
+                },
+                tx
+              });
+
+              expect(
+                await repo.advanceWechatSyncBuf({
+                  shareId: wxShareId,
+                  binding: { token: wxToken, baseUrl: wxBaseUrl, loginTime: wxLoginTime },
+                  expectedSyncBuf: initialBuf,
+                  nextSyncBuf: nextBuf,
+                  tx
+                })
+              ).toBe(true);
+              expect(
+                await repo.existsWechatCursorBinding({
+                  shareId: wxShareId,
+                  binding: { token: wxToken, baseUrl: wxBaseUrl, loginTime: wxLoginTime },
+                  expectedSyncBuf: nextBuf,
+                  tx
+                })
+              ).toBe(true);
+
+              return { shareRow: createdShare, wxRow: createdWx };
+            } finally {
+              await sql`SET SESSION sql_mode = ${origMode}`.execute(txExec);
+            }
+          },
+          { repos: [OutLinkRepoToken] }
+        );
+
+        const obDb = getOceanBaseExecutor({ runtime: getDbRuntime() });
+        const rawShare = (
+          await sql<{ share_bytes: string | number }>`
+            SELECT OCTET_LENGTH(\`share_id\`) AS share_bytes FROM \`outlinks\` WHERE \`_id\` = ${shareRow._id}
+          `.execute(obDb)
+        ).rows[0];
+        const rawNormal = (
+          await sql<{ share_bytes: string | number }>`
+            SELECT OCTET_LENGTH(\`share_id\`) AS share_bytes FROM \`outlinks\` WHERE \`share_id\` = ${normalShareId}
+          `.execute(obDb)
+        ).rows[0];
+        expect(Number(rawShare?.share_bytes)).toBe(Buffer.byteLength(escapeShareId, 'utf8'));
+        expect(Number(rawNormal?.share_bytes)).toBe(Buffer.byteLength(normalShareId, 'utf8'));
+
+        const readShare = await repo.findByShareIdAndType({
+          shareId: escapeShareId,
+          type: PublishChannelEnum.share
+        });
+        expect(readShare?.limit).toEqual({
+          QPM: OUT_LINK_DEFAULT_QPM,
+          maxUsagePoints: OUT_LINK_DEFAULT_MAX_USAGE_POINTS
+        });
+
+        const rawWx = (
+          await sql<{ sync_buf: string; sync_bytes: string | number; app_sync: string | null }>`
+            SELECT \`wechat_sync_buf\` AS sync_buf,
+                   OCTET_LENGTH(\`wechat_sync_buf\`) AS sync_bytes,
+                   JSON_UNQUOTE(JSON_EXTRACT(\`app\`, '$.syncBuf')) AS app_sync
+            FROM \`outlinks\` WHERE \`_id\` = ${wxRow._id}
+          `.execute(obDb)
+        ).rows[0];
+        expect(rawWx?.sync_buf).toBe(nextBuf);
+        expect(rawWx?.app_sync).toBe(nextBuf);
+        expect(Number(rawWx?.sync_bytes)).toBe(Buffer.byteLength(nextBuf, 'utf8'));
+
+        const activeWx = await repo.findActiveWechatByShareId({ shareId: wxShareId });
+        expect(activeWx?.app.syncBuf).toBe(nextBuf);
+        expect(
+          await repo.advanceWechatSyncBuf({
+            shareId: wxShareId,
+            binding: { token: wxToken, baseUrl: wxBaseUrl, loginTime: wxLoginTime },
+            expectedSyncBuf: nextBuf,
+            nextSyncBuf: 'buf-write\\final'
+          })
+        ).toBe(true);
+        expect((await repo.findActiveWechatByShareId({ shareId: wxShareId }))?.app.syncBuf).toBe(
+          'buf-write\\final'
+        );
+      });
+
+      it('rejects abnormal TINYINT(1) value 2 instead of coercing it to true', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const badId = createEntityId();
+        await ctx.insertRawRow({
+          table: OutLinkTableName,
+          row: {
+            _id: badId,
+            share_id: 'share-bad-bool',
+            team_id: createEntityId(),
+            tmb_id: createEntityId(),
+            app_id: createEntityId(),
+            type: PublishChannelEnum.share,
+            name: 'Bad Bool',
+            usage_points: 0,
+            show_cite: 2,
+            limit_config: JSON.stringify({
+              QPM: OUT_LINK_DEFAULT_QPM,
+              maxUsagePoints: OUT_LINK_DEFAULT_MAX_USAGE_POINTS
+            }),
+            wecom_bot_id: `other:${badId}`
+          }
+        });
+        await expect(
+          repo.findByShareIdAndType({
+            shareId: 'share-bad-bool',
+            type: PublishChannelEnum.share
+          })
+        ).rejects.toThrow(DbRecordCorruptedError);
       });
     });
   }

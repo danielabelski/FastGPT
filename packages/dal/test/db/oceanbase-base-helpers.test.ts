@@ -32,9 +32,14 @@ import {
   sqlBitmaskHasAny,
   sqlBitmaskHasNone,
   sqlBitmaskOr,
+  sqlBinaryEquals,
+  sqlBinaryNotEquals,
   sqlCaseInsensitiveContains,
   sqlLikeWithEscape,
   sqlOceanBaseBinary,
+  sqlOceanBaseJson,
+  sqlOceanBaseNullableJson,
+  sqlOceanBaseNullableUtf8Bin,
   sqlOceanBaseUtf8Bin
 } from '@fastgpt/dal/db/oceanbase/base';
 import { closeDbRuntime, configureDbRuntime, DbRuntime } from '@fastgpt/dal/db/runtime';
@@ -1648,6 +1653,7 @@ describe('@fastgpt/dal/db/oceanbase/base live OceanBase primitives', () => {
         CREATE TABLE \`ob_backslash_probe\` (
           \`_id\` VARCHAR(24) NOT NULL,
           \`code\` VARCHAR(64) NOT NULL,
+          \`payload\` JSON NULL,
           \`label\` VARCHAR(32) NOT NULL,
           PRIMARY KEY (\`_id\`),
           KEY \`fg_ob0_bs_code\` (\`code\`)
@@ -1683,7 +1689,17 @@ describe('@fastgpt/dal/db/oceanbase/base live OceanBase primitives', () => {
               const rows = (
                 await sql<{ label: string }>`
                   SELECT \`label\` FROM \`ob_backslash_probe\`
-                  WHERE CAST(\`code\` AS BINARY) = ${sqlOceanBaseBinary(target)}
+                  WHERE ${sqlBinaryEquals('code', target)}
+                  ORDER BY \`label\` ASC
+                `.execute(conn)
+              ).rows;
+              return rows.map((row) => row.label);
+            };
+            const matchBinaryNot = async (target: string) => {
+              const rows = (
+                await sql<{ label: string }>`
+                  SELECT \`label\` FROM \`ob_backslash_probe\`
+                  WHERE ${sqlBinaryNotEquals('code', target)}
                   ORDER BY \`label\` ASC
                 `.execute(conn)
               ).rows;
@@ -1697,6 +1713,57 @@ describe('@fastgpt/dal/db/oceanbase/base live OceanBase primitives', () => {
             expect(await matchBinary('a\\b')).toEqual(['bs1']);
             expect(await matchBinary('a\\\\b')).toEqual(['bs2']);
             expect(await matchBinary('a\\b ')).toEqual(['bs1sp']);
+            expect(await matchBinaryNot('a\\b')).toEqual(['bs1sp', 'bs2']);
+
+            // NO_BACKSLASH_ESCAPES 下经共享原语写入空串、单/双反斜杠文本与 JSON（含纯 ASCII 对象与数组），无 3140 且字节无损
+            const jsonWriteId = createEntityId();
+            const emptyWriteId = createEntityId();
+            await sql`
+              INSERT INTO \`ob_backslash_probe\` (\`_id\`, \`code\`, \`payload\`, \`label\`)
+              VALUES
+                (${jsonWriteId}, ${sqlOceanBaseUtf8Bin('w\\1')}, ${sqlOceanBaseJson({
+                  plain: 'hello',
+                  nodes: [],
+                  slash: 'x\\y',
+                  quote: 'a"b',
+                  empty: ''
+                })}, 'json-write'),
+                (${emptyWriteId}, ${sqlOceanBaseUtf8Bin('')}, ${sqlOceanBaseNullableJson(null)}, 'empty-write')
+            `.execute(conn);
+
+            const jsonRead = (
+              await sql<{ code: string; code_bytes: string | number; payload: unknown }>`
+                SELECT \`code\`, OCTET_LENGTH(\`code\`) AS code_bytes, \`payload\`
+                FROM \`ob_backslash_probe\`
+                WHERE \`_id\` = ${jsonWriteId}
+              `.execute(conn)
+            ).rows[0];
+            expect(jsonRead?.code).toBe('w\\1');
+            expect(Number(jsonRead?.code_bytes)).toBe(Buffer.byteLength('w\\1', 'utf8'));
+            expect(parseOceanBaseJsonColumn(jsonRead?.payload)).toEqual({
+              plain: 'hello',
+              nodes: [],
+              slash: 'x\\y',
+              quote: 'a"b',
+              empty: ''
+            });
+
+            const emptyRead = (
+              await sql<{ code: string; code_bytes: string | number; payload: unknown }>`
+                SELECT \`code\`, OCTET_LENGTH(\`code\`) AS code_bytes, \`payload\`
+                FROM \`ob_backslash_probe\`
+                WHERE \`_id\` = ${emptyWriteId}
+              `.execute(conn)
+            ).rows[0];
+            expect(emptyRead?.code).toBe('');
+            expect(Number(emptyRead?.code_bytes)).toBe(0);
+            expect(emptyRead?.payload).toBeNull();
+
+            // 验证 sqlOceanBaseJson('') 序列化为合法 JSON 字符串 ""
+            const emptyJsonStr = (
+              await sql<{ val: unknown }>`SELECT ${sqlOceanBaseJson('')} AS val`.execute(conn)
+            ).rows[0]?.val;
+            expect(parseOceanBaseJsonColumn(emptyJsonStr)).toBe('');
           } finally {
             await sql`SET SESSION sql_mode = ${origMode}`.execute(conn);
           }
@@ -1738,5 +1805,61 @@ describe('@fastgpt/dal/db/oceanbase/base live OceanBase primitives', () => {
     expect(parseOceanBaseTinyIntBoolean(1)).toBe(true);
     expect(parseOceanBaseTinyIntBoolean(2)).toBe(2);
     expect(parseOceanBaseTinyIntBoolean('1')).toBe('1');
+  });
+
+  it('compiles nullable utf8mb4_bin, JSON, and BINARY equality helpers safely and rejects invalid inputs', () => {
+    expect(sqlOceanBaseNullableUtf8Bin(null)).toBeNull();
+    expect(sqlOceanBaseNullableJson(null)).toBeNull();
+    expect(sqlOceanBaseNullableJson(undefined)).toBeNull();
+    expect(() => sqlOceanBaseJson(undefined)).toThrow(TypeError);
+    expect(() => sqlOceanBaseJson(() => 'fn')).toThrow(TypeError);
+    expect(() => sqlBinaryEquals('bad col', 'v')).toThrow(RangeError);
+    expect(() => sqlBinaryNotEquals('a..b', 'v')).toThrow(RangeError);
+
+    const { db } = createMockOceanBaseKysely(() => ({ rows: [] }));
+    const emptyTextSql = db
+      .selectFrom('ob_helper_items')
+      .select('_id')
+      .where('code', '=', sqlOceanBaseUtf8Bin(''))
+      .compile();
+    expect(emptyTextSql.sql).toContain('CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin');
+    expect(emptyTextSql.parameters).toEqual([Buffer.from('', 'utf8')]);
+
+    const jsonCompiled = db
+      .selectFrom('ob_helper_items')
+      .select('_id')
+      .where('code', '=', sqlOceanBaseJson({ slash: 'a\\b', quote: 'x"y' }))
+      .compile();
+    expect(jsonCompiled.sql).toContain(
+      'CAST(CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin AS JSON)'
+    );
+    expect(jsonCompiled.parameters).toEqual([
+      Buffer.from(JSON.stringify({ slash: 'a\\b', quote: 'x"y' }), 'utf8')
+    ]);
+
+    const emptyJsonCompiled = db
+      .selectFrom('ob_helper_items')
+      .select('_id')
+      .where('code', '=', sqlOceanBaseJson(''))
+      .compile();
+    expect(emptyJsonCompiled.parameters).toEqual([Buffer.from('""', 'utf8')]);
+
+    const eqCompiled = db
+      .selectFrom('ob_helper_items')
+      .select('_id')
+      .where(sqlBinaryEquals('ob_helper_items.code', 'a\\b '))
+      .compile();
+    expect(eqCompiled.sql).toContain(
+      'CAST(`ob_helper_items`.`code` AS BINARY) = CAST(? AS BINARY)'
+    );
+    expect(eqCompiled.parameters).toEqual([Buffer.from('a\\b ', 'utf8')]);
+
+    const neqCompiled = db
+      .selectFrom('ob_helper_items')
+      .select('_id')
+      .where(sqlBinaryNotEquals('code', ''))
+      .compile();
+    expect(neqCompiled.sql).toContain('CAST(`code` AS BINARY) != CAST(? AS BINARY)');
+    expect(neqCompiled.parameters).toEqual([Buffer.from('', 'utf8')]);
   });
 });

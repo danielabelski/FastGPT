@@ -717,6 +717,60 @@ describe('AppLogKeysRepository dual-engine live contract (MongoDB + OceanBase/Se
         expect(deletePlan).toContain('app_log_keys(fg_app_log_keys_app_id)');
         expect(deletePlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_log_keys/);
       });
+
+      it('upserts non-empty logKeys JSON losslessly under SeekDB NO_BACKSLASH_ESCAPES enabled before writes', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const teamId = createEntityId();
+        const normalAppId = createEntityId();
+        const escapeAppId = createEntityId();
+        const initialKeys = [
+          { key: AppLogKeysEnum.USER, enable: true },
+          { key: AppLogKeysEnum.TITLE, enable: false }
+        ];
+        const nextKeys = [{ key: AppLogKeysEnum.SOURCE, enable: true }];
+
+        await repo.upsert({
+          data: { teamId, appId: normalAppId, logKeys: initialKeys }
+        });
+
+        await runInTransaction(
+          async (tx) => {
+            const txExec = getOceanBaseExecutor({ tx });
+            const origMode =
+              (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txExec))
+                .rows[0]?.mode ?? '';
+            await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+              txExec
+            );
+            try {
+              await repo.upsert({
+                data: { teamId, appId: escapeAppId, logKeys: initialKeys },
+                tx
+              });
+              expect(
+                (await repo.findByTeamAndApp({ teamId, appId: escapeAppId, tx }))?.logKeys
+              ).toEqual(initialKeys);
+              await repo.upsert({
+                data: { teamId, appId: escapeAppId, logKeys: nextKeys },
+                tx
+              });
+            } finally {
+              await sql`SET SESSION sql_mode = ${origMode}`.execute(txExec);
+            }
+          },
+          { repos: [AppLogKeysRepoToken] }
+        );
+
+        await repo.upsert({
+          data: { teamId, appId: normalAppId, logKeys: nextKeys }
+        });
+
+        expect((await repo.findByTeamAndApp({ teamId, appId: escapeAppId }))?.logKeys).toEqual(
+          (await repo.findByTeamAndApp({ teamId, appId: normalAppId }))?.logKeys
+        );
+      });
     });
   }
 });

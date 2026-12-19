@@ -1,5 +1,9 @@
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
-import { OceanBaseRepositoryBase, parseOceanBaseJsonColumn } from '../../../oceanbase/base';
+import {
+  OceanBaseRepositoryBase,
+  parseOceanBaseJsonColumn,
+  sqlOceanBaseJson
+} from '../../../oceanbase/base';
 import type { DbRuntime } from '../../../runtime';
 import type { DbSession } from '../../../types';
 import {
@@ -68,7 +72,7 @@ export class OceanBaseAppLogKeysRepository
   async upsert({ data, tx }: { data: UpsertAppLogKeysWriteInput; tx?: DbSession }): Promise<void> {
     const _executor = this.db(tx);
     const parsed = UpsertAppLogKeysWriteSchema.parse(data);
-    const serializedLogKeys = JSON.stringify(parsed.logKeys);
+    const logKeysSql = sqlOceanBaseJson(parsed.logKeys);
 
     // 依赖 UNIQUE KEY (team_id, app_id) 执行原子 INSERT ... ON DUPLICATE KEY UPDATE。
     await this.upsertRow({
@@ -76,10 +80,10 @@ export class OceanBaseAppLogKeysRepository
         _id: createEntityId(),
         team_id: parsed.teamId,
         app_id: parsed.appId,
-        log_keys: serializedLogKeys
+        log_keys: logKeysSql
       },
       update: {
-        log_keys: serializedLogKeys
+        log_keys: logKeysSql
       },
       tx
     });

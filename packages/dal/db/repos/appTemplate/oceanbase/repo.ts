@@ -1,11 +1,16 @@
-import { sql, type RawBuilder, type Selectable, type SqlBool } from 'kysely';
+import type { Selectable } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { hashStr } from '@fastgpt/global/common/string/tools';
 import {
   minimizeOceanBasePlainObjectForCreate,
   OceanBaseRepositoryBase,
   parseOceanBaseJsonColumn,
-  sqlOceanBaseBinary
+  parseOceanBaseTinyIntBoolean,
+  sqlBinaryEquals,
+  sqlOceanBaseJson,
+  sqlOceanBaseNullableJson,
+  sqlOceanBaseNullableUtf8Bin,
+  sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import { clampQueryLimit } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
@@ -82,13 +87,6 @@ type AppTemplateJoinedRow = AppTemplateParentRow & { tag: string | null };
 
 const APP_TEMPLATE_TAG_DELETE_BATCH_SIZE = 500;
 const DEFAULT_APP_TEMPLATE_ORDER = -1;
-const EMPTY_JSON_ARRAY = '[]';
-
-const sqlBinaryEquals = (column: 'template_id' | 'tag', value: string): RawBuilder<SqlBool> =>
-  sql<SqlBool>`CAST(${sql.ref(column)} AS BINARY) = ${sqlOceanBaseBinary(value)}`;
-
-const toNullableBoolean = (value: number | boolean | null): boolean | null =>
-  value === null ? null : Boolean(value);
 
 const buildUnsetColumnPatch = (
   unsetFields?: readonly AppTemplateUnsettableField[]
@@ -158,14 +156,14 @@ export class OceanBaseAppTemplateRepository
       author: row.author,
       tags: Boolean(row.has_tags) ? tags : undefined,
       type: row.type,
-      isActive: toNullableBoolean(row.is_active),
-      isPromoted: toNullableBoolean(row.is_promoted),
+      isActive: parseOceanBaseTinyIntBoolean(row.is_active),
+      isPromoted: parseOceanBaseTinyIntBoolean(row.is_promoted),
       promoteTags: parseOceanBaseJsonColumn(row.promote_tags),
       hideTags: parseOceanBaseJsonColumn(row.hide_tags),
       recommendText: row.recommend_text,
       experienceUrl: row.experience_url,
       userGuide: parseOceanBaseJsonColumn(row.user_guide),
-      isQuickTemplate: toNullableBoolean(row.is_quick_template),
+      isQuickTemplate: parseOceanBaseTinyIntBoolean(row.is_quick_template),
       order: row.sort_order,
       workflow: parseOceanBaseJsonColumn(row.workflow)
     };
@@ -226,7 +224,7 @@ export class OceanBaseAppTemplateRepository
         rows: tags.map((tag, index) => ({
           template_row_id: templateRowId,
           tag_order: index,
-          tag
+          tag: sqlOceanBaseUtf8Bin(tag)
         })),
         tx
       });
@@ -425,24 +423,24 @@ export class OceanBaseAppTemplateRepository
             .insertInto(AppTemplateTableName)
             .values({
               _id: id,
-              template_id: parsed.templateId,
-              name: parsed.name,
-              intro: parsed.intro ?? null,
-              avatar: parsed.avatar ?? null,
-              author: parsed.author ?? null,
+              template_id: sqlOceanBaseUtf8Bin(parsed.templateId),
+              name: sqlOceanBaseUtf8Bin(parsed.name),
+              intro: sqlOceanBaseNullableUtf8Bin(parsed.intro ?? null),
+              avatar: sqlOceanBaseNullableUtf8Bin(parsed.avatar ?? null),
+              author: sqlOceanBaseNullableUtf8Bin(parsed.author ?? null),
               has_tags: hasTags,
-              type: parsed.type,
+              type: sqlOceanBaseUtf8Bin(parsed.type),
               is_active: parsed.isActive !== undefined ? (parsed.isActive ? 1 : 0) : null,
               is_promoted: parsed.isPromoted !== undefined ? (parsed.isPromoted ? 1 : 0) : null,
-              promote_tags: JSON.stringify(promoteTags),
-              hide_tags: JSON.stringify(hideTags),
-              recommend_text: parsed.recommendText ?? null,
-              experience_url: parsed.experienceUrl ?? null,
-              user_guide: parsed.userGuide !== undefined ? JSON.stringify(parsed.userGuide) : null,
+              promote_tags: sqlOceanBaseJson(promoteTags),
+              hide_tags: sqlOceanBaseJson(hideTags),
+              recommend_text: sqlOceanBaseNullableUtf8Bin(parsed.recommendText ?? null),
+              experience_url: sqlOceanBaseNullableUtf8Bin(parsed.experienceUrl ?? null),
+              user_guide: sqlOceanBaseNullableJson(parsed.userGuide),
               is_quick_template:
                 parsed.isQuickTemplate !== undefined ? (parsed.isQuickTemplate ? 1 : 0) : null,
               sort_order: order,
-              workflow: normalizedWorkflow !== undefined ? JSON.stringify(normalizedWorkflow) : null
+              workflow: sqlOceanBaseNullableJson(normalizedWorkflow)
             })
             .execute(),
         { table: AppTemplateTableName }
@@ -454,7 +452,7 @@ export class OceanBaseAppTemplateRepository
           rows: parsed.tags.map((tag, index) => ({
             template_row_id: id,
             tag_order: index,
-            tag
+            tag: sqlOceanBaseUtf8Bin(tag)
           })),
           tx: activeTx
         });
@@ -508,26 +506,40 @@ export class OceanBaseAppTemplateRepository
 
       if (existing !== undefined) {
         const updateSet: Record<string, unknown> = { ...unsetColumns };
-        if (!hasUnset('name') && parsed.name !== undefined) updateSet.name = parsed.name;
-        if (!hasUnset('intro') && parsed.intro !== undefined) updateSet.intro = parsed.intro;
-        if (!hasUnset('avatar') && parsed.avatar !== undefined) updateSet.avatar = parsed.avatar;
-        if (!hasUnset('author') && parsed.author !== undefined) updateSet.author = parsed.author;
-        if (!hasUnset('type') && parsed.type !== undefined) updateSet.type = parsed.type;
+        if (!hasUnset('name') && parsed.name !== undefined) {
+          updateSet.name = sqlOceanBaseUtf8Bin(parsed.name);
+        }
+        if (!hasUnset('intro') && parsed.intro !== undefined) {
+          updateSet.intro = sqlOceanBaseNullableUtf8Bin(parsed.intro);
+        }
+        if (!hasUnset('avatar') && parsed.avatar !== undefined) {
+          updateSet.avatar = sqlOceanBaseNullableUtf8Bin(parsed.avatar);
+        }
+        if (!hasUnset('author') && parsed.author !== undefined) {
+          updateSet.author = sqlOceanBaseUtf8Bin(parsed.author);
+        }
+        if (!hasUnset('type') && parsed.type !== undefined) {
+          updateSet.type = sqlOceanBaseUtf8Bin(parsed.type);
+        }
         if (parsed.isActive !== undefined) updateSet.is_active = parsed.isActive ? 1 : 0;
         if (parsed.isPromoted !== undefined) updateSet.is_promoted = parsed.isPromoted ? 1 : 0;
         if (parsed.promoteTags !== undefined) {
-          updateSet.promote_tags = JSON.stringify(parsed.promoteTags);
+          updateSet.promote_tags = sqlOceanBaseJson(parsed.promoteTags);
         }
         if (parsed.hideTags !== undefined) {
-          updateSet.hide_tags = JSON.stringify(parsed.hideTags);
+          updateSet.hide_tags = sqlOceanBaseJson(parsed.hideTags);
         }
-        if (parsed.recommendText !== undefined) updateSet.recommend_text = parsed.recommendText;
-        if (parsed.experienceUrl !== undefined) updateSet.experience_url = parsed.experienceUrl;
+        if (parsed.recommendText !== undefined) {
+          updateSet.recommend_text = sqlOceanBaseUtf8Bin(parsed.recommendText);
+        }
+        if (parsed.experienceUrl !== undefined) {
+          updateSet.experience_url = sqlOceanBaseUtf8Bin(parsed.experienceUrl);
+        }
         if (!hasUnset('userGuide')) {
           if (parsed.userGuide === null) {
             updateSet.user_guide = null;
           } else if (parsed.userGuide !== undefined) {
-            updateSet.user_guide = JSON.stringify(parsed.userGuide);
+            updateSet.user_guide = sqlOceanBaseJson(parsed.userGuide);
           }
         }
         if (parsed.isQuickTemplate !== undefined) {
@@ -535,7 +547,7 @@ export class OceanBaseAppTemplateRepository
         }
         if (parsed.order !== undefined) updateSet.sort_order = parsed.order;
         if (!hasUnset('workflow') && parsed.workflow !== undefined) {
-          updateSet.workflow = JSON.stringify(parsed.workflow);
+          updateSet.workflow = sqlOceanBaseJson(parsed.workflow);
         }
 
         const shouldUpdateTags = !unsetTags && parsed.tags !== undefined;
@@ -573,32 +585,30 @@ export class OceanBaseAppTemplateRepository
             .insertInto(AppTemplateTableName)
             .values({
               _id: newId,
-              template_id: parsed.templateId,
-              name: !hasUnset('name') ? (parsed.name ?? null) : null,
-              intro: !hasUnset('intro') ? (parsed.intro ?? null) : null,
-              avatar: !hasUnset('avatar') ? (parsed.avatar ?? null) : null,
-              author: !hasUnset('author') ? (parsed.author ?? null) : null,
+              template_id: sqlOceanBaseUtf8Bin(parsed.templateId),
+              name: !hasUnset('name') ? sqlOceanBaseNullableUtf8Bin(parsed.name ?? null) : null,
+              intro: !hasUnset('intro') ? sqlOceanBaseNullableUtf8Bin(parsed.intro ?? null) : null,
+              avatar: !hasUnset('avatar')
+                ? sqlOceanBaseNullableUtf8Bin(parsed.avatar ?? null)
+                : null,
+              author: !hasUnset('author')
+                ? sqlOceanBaseNullableUtf8Bin(parsed.author ?? null)
+                : null,
               has_tags: shouldInsertTags ? 1 : 0,
-              type: !hasUnset('type') ? (parsed.type ?? null) : null,
+              type: !hasUnset('type') ? sqlOceanBaseNullableUtf8Bin(parsed.type ?? null) : null,
               is_active: parsed.isActive !== undefined ? (parsed.isActive ? 1 : 0) : null,
               is_promoted: parsed.isPromoted !== undefined ? (parsed.isPromoted ? 1 : 0) : null,
-              promote_tags: JSON.stringify(parsed.promoteTags ?? []),
-              hide_tags: JSON.stringify(parsed.hideTags ?? []),
-              recommend_text: parsed.recommendText ?? null,
-              experience_url: parsed.experienceUrl ?? null,
-              user_guide:
-                !hasUnset('userGuide') &&
-                parsed.userGuide !== undefined &&
-                parsed.userGuide !== null
-                  ? JSON.stringify(parsed.userGuide)
-                  : null,
+              promote_tags: sqlOceanBaseJson(parsed.promoteTags ?? []),
+              hide_tags: sqlOceanBaseJson(parsed.hideTags ?? []),
+              recommend_text: sqlOceanBaseNullableUtf8Bin(parsed.recommendText ?? null),
+              experience_url: sqlOceanBaseNullableUtf8Bin(parsed.experienceUrl ?? null),
+              user_guide: !hasUnset('userGuide')
+                ? sqlOceanBaseNullableJson(parsed.userGuide)
+                : null,
               is_quick_template:
                 parsed.isQuickTemplate !== undefined ? (parsed.isQuickTemplate ? 1 : 0) : null,
               sort_order: parsed.order ?? DEFAULT_APP_TEMPLATE_ORDER,
-              workflow:
-                !hasUnset('workflow') && parsed.workflow !== undefined
-                  ? JSON.stringify(parsed.workflow)
-                  : null
+              workflow: !hasUnset('workflow') ? sqlOceanBaseNullableJson(parsed.workflow) : null
             })
             .execute(),
         { table: AppTemplateTableName }
@@ -610,7 +620,7 @@ export class OceanBaseAppTemplateRepository
           rows: parsed.tags.map((tag, index) => ({
             template_row_id: newId,
             tag_order: index,
-            tag
+            tag: sqlOceanBaseUtf8Bin(tag)
           })),
           tx: activeTx
         });
@@ -666,10 +676,10 @@ export class OceanBaseAppTemplateRepository
                   .insertInto(AppTemplateTableName)
                   .values({
                     _id: createEntityId(),
-                    template_id: item.templateId,
+                    template_id: sqlOceanBaseUtf8Bin(item.templateId),
                     has_tags: 0,
-                    promote_tags: EMPTY_JSON_ARRAY,
-                    hide_tags: EMPTY_JSON_ARRAY,
+                    promote_tags: sqlOceanBaseJson([]),
+                    hide_tags: sqlOceanBaseJson([]),
                     sort_order: item.order
                   })
                   .execute(),
@@ -727,10 +737,10 @@ export class OceanBaseAppTemplateRepository
                   .insertInto(AppTemplateTableName)
                   .values({
                     _id: createEntityId(),
-                    template_id: item.templateId,
+                    template_id: sqlOceanBaseUtf8Bin(item.templateId),
                     has_tags: 0,
-                    promote_tags: EMPTY_JSON_ARRAY,
-                    hide_tags: EMPTY_JSON_ARRAY,
+                    promote_tags: sqlOceanBaseJson([]),
+                    hide_tags: sqlOceanBaseJson([]),
                     sort_order: DEFAULT_APP_TEMPLATE_ORDER,
                     is_quick_template: isQuickFlag
                   })

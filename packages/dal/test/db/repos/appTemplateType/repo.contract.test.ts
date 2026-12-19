@@ -422,6 +422,91 @@ describe('AppTemplateTypeRepository dual-engine live contract (MongoDB + OceanBa
           { repos: [AppTemplateTypeRepoToken] }
         );
       });
+
+      it('upserts and updates backslash typeId and typeName losslessly under NO_BACKSLASH_ESCAPES enabled before writes', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const normalTypeId = 'tpl-type\\normal';
+        const escapeTypeId = 'tpl-type\\escape';
+        const initialName = 'Cat\\Alpha';
+        const updatedName = 'Cat\\Beta';
+
+        const normalCreated = await repo.upsert({
+          typeId: normalTypeId,
+          typeName: initialName,
+          typeOrder: 3
+        });
+
+        const escapeCreated = await runInTransaction(
+          async (tx) => {
+            const txExec = getOceanBaseExecutor({ tx });
+            const origMode =
+              (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txExec))
+                .rows[0]?.mode ?? '';
+            await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+              txExec
+            );
+            try {
+              return await repo.upsert({
+                typeId: escapeTypeId,
+                typeName: initialName,
+                typeOrder: 3,
+                tx
+              });
+            } finally {
+              await sql`SET SESSION sql_mode = ${origMode}`.execute(txExec);
+            }
+          },
+          { repos: [AppTemplateTypeRepoToken] }
+        );
+
+        expect(escapeCreated.typeId).toBe(escapeTypeId);
+        expect(escapeCreated.typeName).toBe(initialName);
+        expect(escapeCreated.typeOrder).toBe(normalCreated.typeOrder);
+
+        const obDb = getOceanBaseExecutor({ runtime: getDbRuntime() });
+        const raw = (
+          await sql<{ id_bytes: string | number; name_bytes: string | number }>`
+            SELECT OCTET_LENGTH(\`type_id\`) AS id_bytes, OCTET_LENGTH(\`type_name\`) AS name_bytes
+            FROM \`app_template_types\` WHERE \`_id\` = ${escapeCreated._id}
+          `.execute(obDb)
+        ).rows[0];
+        expect(Number(raw?.id_bytes)).toBe(Buffer.byteLength(escapeTypeId, 'utf8'));
+        expect(Number(raw?.name_bytes)).toBe(Buffer.byteLength(initialName, 'utf8'));
+
+        await runInTransaction(
+          async (tx) => {
+            const txExec = getOceanBaseExecutor({ tx });
+            const origMode =
+              (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txExec))
+                .rows[0]?.mode ?? '';
+            await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+              txExec
+            );
+            try {
+              const updated = await repo.upsert({
+                typeId: escapeTypeId,
+                typeName: updatedName,
+                tx
+              });
+              expect(updated._id).toBe(escapeCreated._id);
+              expect(updated.typeName).toBe(updatedName);
+              expect(updated.typeOrder).toBe(3);
+            } finally {
+              await sql`SET SESSION sql_mode = ${origMode}`.execute(txExec);
+            }
+          },
+          { repos: [AppTemplateTypeRepoToken] }
+        );
+
+        expect(await repo.findByTypeId({ typeId: escapeTypeId })).toEqual({
+          _id: escapeCreated._id,
+          typeId: escapeTypeId,
+          typeName: updatedName,
+          typeOrder: 3
+        });
+      });
     });
   }
 });

@@ -2,6 +2,7 @@ import { sql } from 'kysely';
 import { Types, type Model } from 'mongoose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
+import { hashStr } from '@fastgpt/global/common/string/tools';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import {
   DbConfigurationError,
@@ -195,25 +196,30 @@ describe('ChatInputGuideRepository OceanBase DDL & L0 SQL behavior', () => {
   it('retries row-by-row strictly on concurrent 1062 and propagates non-1062 errors without INSERT IGNORE', async () => {
     const appId = createEntityId();
     let batchAttempted = false;
+    const hasParam = (params: readonly unknown[], target: string) =>
+      params.some(
+        (param) =>
+          param === target || (Buffer.isBuffer(param) && param.equals(Buffer.from(target, 'utf8')))
+      );
     const { db, queries } = createMockOceanBaseKysely((q) => {
       if (q.sql.startsWith('select')) {
         return { rows: [] };
       }
       if (q.sql.startsWith('insert into')) {
-        if (!batchAttempted && q.parameters.includes('dup') && q.parameters.includes('fresh')) {
+        if (!batchAttempted && hasParam(q.parameters, 'dup') && hasParam(q.parameters, 'fresh')) {
           batchAttempted = true;
           throw Object.assign(
             new Error("Duplicate entry 'hash' for key 'fg_input_guide_app_text_sha'"),
             { code: 'ER_DUP_ENTRY', errno: 1062 }
           );
         }
-        if (q.parameters.includes('dup')) {
+        if (hasParam(q.parameters, 'dup')) {
           throw Object.assign(
             new Error("Duplicate entry 'hash' for key 'fg_input_guide_app_text_sha'"),
             { code: 'ER_DUP_ENTRY', errno: 1062 }
           );
         }
-        if (q.parameters.includes('too-long')) {
+        if (hasParam(q.parameters, 'too-long')) {
           throw Object.assign(new Error("Data too long for column 'text' at row 1"), {
             code: 'ER_DATA_TOO_LONG',
             errno: 1406
@@ -1030,6 +1036,108 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
         );
         expect(searchRecentPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*chat_input_guides/);
         expect(searchRecentPlan).toContain('REGEXP_LIKE');
+      });
+
+      it('writes and updates backslash texts losslessly under SeekDB NO_BACKSLASH_ESCAPES enabled before writes', async () => {
+        if (ctx.dialect !== 'oceanbase') {
+          return;
+        }
+        const normalAppId = createEntityId();
+        const escapeAppId = createEntityId();
+        const singleText = 'guide\\path\\single';
+        const batchTexts = ['batch\\one', 'batch\\two'];
+        const updatedText = 'updated\\value';
+
+        // 正常模式对照
+        expect(
+          await repo.createManyIgnoreDuplicates({
+            data: { appId: normalAppId, textList: [singleText, ...batchTexts] }
+          })
+        ).toBe(3);
+
+        // 先开启 NO_BACKSLASH_ESCAPES 再写入（单条与批量）
+        await runInTransaction(
+          async (tx) => {
+            const txExec = getOceanBaseExecutor({ tx });
+            const origMode =
+              (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txExec))
+                .rows[0]?.mode ?? '';
+            await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+              txExec
+            );
+            try {
+              expect(
+                await repo.createManyIgnoreDuplicates({
+                  data: { appId: escapeAppId, textList: [singleText] },
+                  tx
+                })
+              ).toBe(1);
+              expect(
+                await repo.createManyIgnoreDuplicates({
+                  data: { appId: escapeAppId, textList: [singleText, ...batchTexts] },
+                  tx
+                })
+              ).toBe(2);
+            } finally {
+              await sql`SET SESSION sql_mode = ${origMode}`.execute(txExec);
+            }
+          },
+          { repos: [ChatInputGuideRepoToken] }
+        );
+
+        // 提交后无损回读与字节长度核验（与正常模式对照一致）
+        const obDb = getOceanBaseExecutor({ runtime: getDbRuntime() });
+        const [normalRaw, escapeRaw] = await Promise.all([
+          sql<{ text: string; bytes: string | number; text_sha256: string }>`
+            SELECT \`text\`, OCTET_LENGTH(\`text\`) AS bytes, \`text_sha256\`
+            FROM \`chat_input_guides\` WHERE \`app_id\` = ${normalAppId} ORDER BY \`text\` ASC
+          `.execute(obDb),
+          sql<{ text: string; bytes: string | number; text_sha256: string }>`
+            SELECT \`text\`, OCTET_LENGTH(\`text\`) AS bytes, \`text_sha256\`
+            FROM \`chat_input_guides\` WHERE \`app_id\` = ${escapeAppId} ORDER BY \`text\` ASC
+          `.execute(obDb)
+        ]);
+        expect(escapeRaw.rows).toEqual(normalRaw.rows);
+        for (const text of [singleText, ...batchTexts]) {
+          const matched = escapeRaw.rows.find((row) => row.text === text);
+          expect(matched).toBeDefined();
+          expect(Number(matched?.bytes)).toBe(Buffer.byteLength(text, 'utf8'));
+          expect(matched?.text_sha256).toBe(hashStr(text));
+        }
+
+        const searchHit = await repo.findPage({ appId: escapeAppId, searchKey: singleText });
+        expect(searchHit.total).toBe(1);
+        expect(searchHit.list[0]?.text).toBe(singleText);
+
+        // NO_BACKSLASH_ESCAPES 下条件更新同样无损
+        const targetId = searchHit.list[0]!._id;
+        await runInTransaction(
+          async (tx) => {
+            const txExec = getOceanBaseExecutor({ tx });
+            const origMode =
+              (await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(txExec))
+                .rows[0]?.mode ?? '';
+            await sql`SET SESSION sql_mode = ${origMode ? `${origMode},NO_BACKSLASH_ESCAPES` : 'NO_BACKSLASH_ESCAPES'}`.execute(
+              txExec
+            );
+            try {
+              expect(
+                await repo.updateTextById({
+                  id: targetId,
+                  appId: escapeAppId,
+                  data: { text: updatedText },
+                  tx
+                })
+              ).toEqual({ matchedCount: 1, modifiedCount: 1 });
+            } finally {
+              await sql`SET SESSION sql_mode = ${origMode}`.execute(txExec);
+            }
+          },
+          { repos: [ChatInputGuideRepoToken] }
+        );
+        const afterUpdate = await repo.findPage({ appId: escapeAppId, searchKey: updatedText });
+        expect(afterUpdate.total).toBe(1);
+        expect(afterUpdate.list[0]?.text).toBe(updatedText);
       });
     });
   }

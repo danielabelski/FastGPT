@@ -18,7 +18,13 @@ import {
   minimizeOceanBasePlainObjectForCreate,
   OceanBaseRepositoryBase,
   parseOceanBaseJsonColumn,
+  parseOceanBaseTinyIntBoolean,
+  sqlBinaryEquals,
+  sqlBinaryNotEquals,
   sqlOceanBaseBinary,
+  sqlOceanBaseJson,
+  sqlOceanBaseNullableJson,
+  sqlOceanBaseNullableUtf8Bin,
   sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import { dedupeNonEmptyStrings, PersistedDateSchema } from '../../../parse';
@@ -118,12 +124,6 @@ type OutLinkBinaryColumn =
 const sqlUtf8BinEquals = (column: OutLinkBinaryColumn, value: string): RawBuilder<SqlBool> =>
   sql<SqlBool>`${sql.ref(column)} = ${sqlOceanBaseUtf8Bin(value)}`;
 
-const sqlBinaryEquals = (column: OutLinkBinaryColumn, value: string): RawBuilder<SqlBool> =>
-  sql<SqlBool>`CAST(${sql.ref(column)} AS BINARY) = ${sqlOceanBaseBinary(value)}`;
-
-const sqlBinaryNotEquals = (column: OutLinkBinaryColumn, value: string): RawBuilder<SqlBool> =>
-  sql<SqlBool>`CAST(${sql.ref(column)} AS BINARY) != ${sqlOceanBaseBinary(value)}`;
-
 /**
  * 提取 `app.connectionStatusMeta.lastReportedAt` 中显式写入的有效 `Date`，
  * 仅在侧列持久化真实 `Date` 写入，避免回读时将用户显式传入的 ISO 字符串误转换为 `Date`。
@@ -174,9 +174,6 @@ const parseLimitColumn = (value: unknown): unknown => {
   return parsed;
 };
 
-const toNullableBoolean = (value: number | boolean | null): boolean | null =>
-  value === null ? null : Boolean(value);
-
 const buildLimitWritePayload = (limit: OutLinkLimitWriteInput) => ({
   ...(limit.expiredTime !== undefined ? { expiredTime: limit.expiredTime } : {}),
   QPM: limit.QPM ?? OUT_LINK_DEFAULT_QPM,
@@ -221,19 +218,14 @@ const extractWechatHotColumns = ({ type, app }: { type: string; app: unknown }) 
     };
   }
   return {
-    wechat_status: extractStringField(app, 'status'),
-    wechat_token: extractStringField(app, 'token'),
-    wechat_base_url: extractStringField(app, 'baseUrl'),
-    wechat_login_time: extractStringField(app, 'loginTime'),
-    wechat_binding_id: extractStringField(app, 'bindingId'),
-    wechat_qr_attempt_id: extractStringField(app, 'qrAttemptId'),
-    wechat_sync_buf: extractStringField(app, 'syncBuf')
+    wechat_status: sqlOceanBaseNullableUtf8Bin(extractStringField(app, 'status')),
+    wechat_token: sqlOceanBaseNullableUtf8Bin(extractStringField(app, 'token')),
+    wechat_base_url: sqlOceanBaseNullableUtf8Bin(extractStringField(app, 'baseUrl')),
+    wechat_login_time: sqlOceanBaseNullableUtf8Bin(extractStringField(app, 'loginTime')),
+    wechat_binding_id: sqlOceanBaseNullableUtf8Bin(extractStringField(app, 'bindingId')),
+    wechat_qr_attempt_id: sqlOceanBaseNullableUtf8Bin(extractStringField(app, 'qrAttemptId')),
+    wechat_sync_buf: sqlOceanBaseNullableUtf8Bin(extractStringField(app, 'syncBuf'))
   };
-};
-
-const sqlJsonLiteral = (value: unknown): RawBuilder<unknown> => {
-  const serialized = JSON.stringify(value);
-  return sql`CAST(${sqlOceanBaseUtf8Bin(serialized)} AS JSON)`;
 };
 
 const buildJsonPatchExpression = ({
@@ -262,7 +254,7 @@ const buildJsonPatchExpression = ({
   }
 
   const setArgs = sql.join(
-    entries.map(([jsonPath, val]) => sql`${jsonPath}, ${sqlJsonLiteral(val)}`),
+    entries.map(([jsonPath, val]) => sql`${jsonPath}, ${sqlOceanBaseJson(val)}`),
     sql`, `
   );
   const withSets = sql<unknown>`JSON_SET(${safeBase}, ${setArgs})`;
@@ -283,7 +275,7 @@ const buildWechatColumnCase = (value: string | null): RawBuilder<string | null> 
     ? sql<string | null>`NULL`
     : sql<
         string | null
-      >`CASE WHEN ${sql.ref('type')} = ${PublishChannelEnum.wechat} THEN ${value} ELSE NULL END`;
+      >`CASE WHEN ${sql.ref('type')} = ${PublishChannelEnum.wechat} THEN ${sqlOceanBaseUtf8Bin(value)} ELSE NULL END`;
 
 /** 发布渠道（`outlinks`）领域仓储的 OceanBase（Kysely + mysql2）策略实现。 */
 export class OceanBaseOutLinkRepository
@@ -342,21 +334,21 @@ export class OceanBaseOutLinkRepository
       name: row.name,
       usagePoints: row.usage_points,
       lastTime: row.last_time,
-      showRunningStatus: toNullableBoolean(row.show_running_status),
-      showSkillReferences: toNullableBoolean(row.show_skill_references),
-      showCite: toNullableBoolean(row.show_cite),
-      showFullText: toNullableBoolean(row.show_full_text),
-      canDownloadSource: toNullableBoolean(row.can_download_source),
-      showWholeResponse: toNullableBoolean(row.show_whole_response),
-      isShowBrand: toNullableBoolean(row.is_show_brand),
-      allowAnonymous: toNullableBoolean(row.allow_anonymous),
+      showRunningStatus: parseOceanBaseTinyIntBoolean(row.show_running_status),
+      showSkillReferences: parseOceanBaseTinyIntBoolean(row.show_skill_references),
+      showCite: parseOceanBaseTinyIntBoolean(row.show_cite),
+      showFullText: parseOceanBaseTinyIntBoolean(row.show_full_text),
+      canDownloadSource: parseOceanBaseTinyIntBoolean(row.can_download_source),
+      showWholeResponse: parseOceanBaseTinyIntBoolean(row.show_whole_response),
+      isShowBrand: parseOceanBaseTinyIntBoolean(row.is_show_brand),
+      allowAnonymous: parseOceanBaseTinyIntBoolean(row.allow_anonymous),
       limit: parseLimitColumn(row.limit_config),
       app: parseAppColumn(row.app, row.app_last_reported_at),
       immediateResponse: row.immediate_response,
       defaultResponse: row.default_response,
-      responseDetail: toNullableBoolean(row.response_detail),
-      showNodeStatus: toNullableBoolean(row.show_node_status),
-      showRawSource: toNullableBoolean(row.show_raw_source)
+      responseDetail: parseOceanBaseTinyIntBoolean(row.response_detail),
+      showNodeStatus: parseOceanBaseTinyIntBoolean(row.show_node_status),
+      showRawSource: parseOceanBaseTinyIntBoolean(row.show_raw_source)
     };
   }
 
@@ -517,11 +509,11 @@ export class OceanBaseOutLinkRepository
       {
         _id: row._id,
         appId: row.app_id,
-        canDownloadSource: toNullableBoolean(row.can_download_source),
-        showCite: toNullableBoolean(row.show_cite),
-        showFullText: toNullableBoolean(row.show_full_text),
-        showRunningStatus: toNullableBoolean(row.show_running_status),
-        showSkillReferences: toNullableBoolean(row.show_skill_references)
+        canDownloadSource: parseOceanBaseTinyIntBoolean(row.can_download_source),
+        showCite: parseOceanBaseTinyIntBoolean(row.show_cite),
+        showFullText: parseOceanBaseTinyIntBoolean(row.show_full_text),
+        showRunningStatus: parseOceanBaseTinyIntBoolean(row.show_running_status),
+        showSkillReferences: parseOceanBaseTinyIntBoolean(row.show_skill_references)
       },
       OutLinkPublicShareMetaReadSchema
     );
@@ -589,12 +581,12 @@ export class OceanBaseOutLinkRepository
 
     return this.parseNullable(
       {
-        showRunningStatus: toNullableBoolean(row.show_running_status),
-        showSkillReferences: toNullableBoolean(row.show_skill_references),
-        showCite: toNullableBoolean(row.show_cite),
-        showFullText: toNullableBoolean(row.show_full_text),
-        canDownloadSource: toNullableBoolean(row.can_download_source),
-        showWholeResponse: toNullableBoolean(row.show_whole_response)
+        showRunningStatus: parseOceanBaseTinyIntBoolean(row.show_running_status),
+        showSkillReferences: parseOceanBaseTinyIntBoolean(row.show_skill_references),
+        showCite: parseOceanBaseTinyIntBoolean(row.show_cite),
+        showFullText: parseOceanBaseTinyIntBoolean(row.show_full_text),
+        canDownloadSource: parseOceanBaseTinyIntBoolean(row.can_download_source),
+        showWholeResponse: parseOceanBaseTinyIntBoolean(row.show_whole_response)
       },
       OutLinkPlaygroundConfigReadSchema
     );
@@ -819,12 +811,12 @@ export class OceanBaseOutLinkRepository
             .insertInto(OutLinkTableName)
             .values({
               _id: id,
-              share_id: parsed.shareId,
+              share_id: sqlOceanBaseUtf8Bin(parsed.shareId),
               team_id: parsed.teamId,
               tmb_id: parsed.tmbId,
               app_id: parsed.appId,
-              type: parsed.type,
-              name: parsed.name,
+              type: sqlOceanBaseUtf8Bin(parsed.type),
+              name: sqlOceanBaseUtf8Bin(parsed.name),
               usage_points: parsed.usagePoints,
               last_time: parsed.lastTime ?? null,
               show_running_status: parsed.showRunningStatus ? 1 : 0,
@@ -836,15 +828,15 @@ export class OceanBaseOutLinkRepository
               is_show_brand: parsed.isShowBrand !== undefined ? (parsed.isShowBrand ? 1 : 0) : null,
               allow_anonymous:
                 parsed.allowAnonymous !== undefined ? (parsed.allowAnonymous ? 1 : 0) : null,
-              limit_config: JSON.stringify(limitPayload),
-              app: normalizedApp !== undefined ? JSON.stringify(normalizedApp) : null,
+              limit_config: sqlOceanBaseJson(limitPayload),
+              app: sqlOceanBaseNullableJson(normalizedApp),
               app_last_reported_at: extractAppLastReportedAt(normalizedApp),
-              immediate_response: parsed.immediateResponse ?? null,
-              default_response: parsed.defaultResponse ?? null,
+              immediate_response: sqlOceanBaseNullableUtf8Bin(parsed.immediateResponse ?? null),
+              default_response: sqlOceanBaseNullableUtf8Bin(parsed.defaultResponse ?? null),
               response_detail: null,
               show_node_status: null,
               show_raw_source: null,
-              wecom_bot_id: wecomBotId,
+              wecom_bot_id: sqlOceanBaseUtf8Bin(wecomBotId),
               ...wechatCols
             })
             .execute(),
@@ -898,7 +890,7 @@ export class OceanBaseOutLinkRepository
     }
 
     const updateFields: Record<string, unknown> = {};
-    if (parsed.name !== undefined) updateFields.name = parsed.name;
+    if (parsed.name !== undefined) updateFields.name = sqlOceanBaseUtf8Bin(parsed.name);
     if (parsed.showRunningStatus !== undefined) {
       updateFields.show_running_status = parsed.showRunningStatus ? 1 : 0;
     }
@@ -923,7 +915,7 @@ export class OceanBaseOutLinkRepository
       if (parsed.app === null) {
         updateFields.app = null;
         updateFields.app_last_reported_at = null;
-        updateFields.wecom_bot_id = sql<string>`CASE WHEN ${sql.ref('type')} = ${PublishChannelEnum.wecomWebsocket} THEN ${WECOM_EMPTY_BOT_ID_KEY} ELSE CONCAT('other:', ${sql.ref('_id')}) END`;
+        updateFields.wecom_bot_id = sql<string>`CASE WHEN ${sql.ref('type')} = ${PublishChannelEnum.wecomWebsocket} THEN ${sqlOceanBaseUtf8Bin(WECOM_EMPTY_BOT_ID_KEY)} ELSE CONCAT('other:', ${sql.ref('_id')}) END`;
         updateFields.wechat_status = null;
         updateFields.wechat_token = null;
         updateFields.wechat_base_url = null;
@@ -932,11 +924,11 @@ export class OceanBaseOutLinkRepository
         updateFields.wechat_qr_attempt_id = null;
         updateFields.wechat_sync_buf = null;
       } else {
-        updateFields.app = sqlJsonLiteral(parsed.app);
+        updateFields.app = sqlOceanBaseJson(parsed.app);
         updateFields.app_last_reported_at = extractAppLastReportedAt(parsed.app);
         const botId = extractStringField(parsed.app, 'botId');
         const wecomKey = botId !== null ? `wecom:${botId}` : WECOM_EMPTY_BOT_ID_KEY;
-        updateFields.wecom_bot_id = sql<string>`CASE WHEN ${sql.ref('type')} = ${PublishChannelEnum.wecomWebsocket} THEN ${wecomKey} ELSE CONCAT('other:', ${sql.ref('_id')}) END`;
+        updateFields.wecom_bot_id = sql<string>`CASE WHEN ${sql.ref('type')} = ${PublishChannelEnum.wecomWebsocket} THEN ${sqlOceanBaseUtf8Bin(wecomKey)} ELSE CONCAT('other:', ${sql.ref('_id')}) END`;
         updateFields.wechat_status = buildWechatColumnCase(
           extractStringField(parsed.app, 'status')
         );
@@ -1021,7 +1013,7 @@ export class OceanBaseOutLinkRepository
 
     const updateFields: Record<string, unknown> = {};
     if (parsed.name !== undefined) {
-      updateFields.name = parsed.name;
+      updateFields.name = sqlOceanBaseUtf8Bin(parsed.name);
     }
 
     const appEntries: Array<[string, unknown]> = [];
@@ -1124,19 +1116,21 @@ export class OceanBaseOutLinkRepository
             .insertInto(OutLinkTableName)
             .values({
               _id: newId,
-              share_id: `playground-${parsed.appId}`,
+              share_id: sqlOceanBaseUtf8Bin(`playground-${parsed.appId}`),
               team_id: parsed.teamId,
               tmb_id: parsed.tmbId,
               app_id: parsed.appId,
-              type: PublishChannelEnum.playground,
-              name: 'Playground Chat',
+              type: sqlOceanBaseUtf8Bin(PublishChannelEnum.playground),
+              name: sqlOceanBaseUtf8Bin('Playground Chat'),
               usage_points: 0,
-              limit_config: JSON.stringify(buildLimitWritePayload({})),
-              wecom_bot_id: buildWecomBotIdKey({
-                id: newId,
-                type: PublishChannelEnum.playground,
-                app: null
-              }),
+              limit_config: sqlOceanBaseJson(buildLimitWritePayload({})),
+              wecom_bot_id: sqlOceanBaseUtf8Bin(
+                buildWecomBotIdKey({
+                  id: newId,
+                  type: PublishChannelEnum.playground,
+                  app: null
+                })
+              ),
               ...showFields
             })
             .execute(),
@@ -1334,7 +1328,7 @@ export class OceanBaseOutLinkRepository
     const result = await executor
       .updateTable(OutLinkTableName)
       .set({
-        wechat_qr_attempt_id: validAttemptId,
+        wechat_qr_attempt_id: sqlOceanBaseUtf8Bin(validAttemptId),
         app: buildJsonPatchExpression({
           column: 'app',
           entries: [['$.qrAttemptId', validAttemptId]]
@@ -1369,12 +1363,12 @@ export class OceanBaseOutLinkRepository
     const result = await executor
       .updateTable(OutLinkTableName)
       .set({
-        wechat_token: parsed.token,
-        wechat_base_url: parsed.baseUrl,
-        wechat_login_time: parsed.loginTime,
-        wechat_binding_id: parsed.attemptId,
-        wechat_status: 'online',
-        wechat_sync_buf: '',
+        wechat_token: sqlOceanBaseUtf8Bin(parsed.token),
+        wechat_base_url: sqlOceanBaseUtf8Bin(parsed.baseUrl),
+        wechat_login_time: sqlOceanBaseUtf8Bin(parsed.loginTime),
+        wechat_binding_id: sqlOceanBaseUtf8Bin(parsed.attemptId),
+        wechat_status: sqlOceanBaseUtf8Bin('online'),
+        wechat_sync_buf: sqlOceanBaseUtf8Bin(''),
         app: buildJsonPatchExpression({
           column: 'app',
           entries: [
@@ -1438,8 +1432,8 @@ export class OceanBaseOutLinkRepository
     const result = await executor
       .updateTable(OutLinkTableName)
       .set({
-        wechat_status: 'offline',
-        wechat_token: '',
+        wechat_status: sqlOceanBaseUtf8Bin('offline'),
+        wechat_token: sqlOceanBaseUtf8Bin(''),
         wechat_qr_attempt_id: null,
         app: buildJsonPatchExpression({
           column: 'app',
@@ -1651,7 +1645,7 @@ export class OceanBaseOutLinkRepository
     const result = await executor
       .updateTable(OutLinkTableName)
       .set({
-        wechat_sync_buf: validNextSyncBuf,
+        wechat_sync_buf: sqlOceanBaseUtf8Bin(validNextSyncBuf),
         app: buildJsonPatchExpression({
           column: 'app',
           entries: [['$.syncBuf', validNextSyncBuf]]
@@ -1711,7 +1705,7 @@ export class OceanBaseOutLinkRepository
     const result = await executor
       .updateTable(OutLinkTableName)
       .set({
-        wechat_status: 'error',
+        wechat_status: sqlOceanBaseUtf8Bin('error'),
         app: buildJsonPatchExpression({
           column: 'app',
           entries: [
