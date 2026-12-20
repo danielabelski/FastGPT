@@ -135,7 +135,13 @@ describe.each(
       return {
         _id: row._id,
         expiredTime: row.expired_time,
-        ...(row.lease_token !== null ? { leaseToken: row.lease_token } : {}),
+        ...(row.lease_token !== null
+          ? {
+              leaseToken: Buffer.isBuffer(row.lease_token)
+                ? row.lease_token.toString('utf8')
+                : row.lease_token
+            }
+          : {}),
         ...(row.vector_ids !== null
           ? {
               vectorIds:
@@ -358,7 +364,7 @@ describe.each(
     const firstBefore = await readRawById(pairBatch[0]!._id);
     await obDb()
       .updateTable(VectorTaskTableName)
-      .set({ lease_token: createEntityId() })
+      .set({ lease_token: Buffer.from(createEntityId(), 'utf8') })
       .where('_id', '=', pairBatch[1]!._id)
       .execute();
 
@@ -434,6 +440,80 @@ describe.each(
     expect(afterRejectedLeaseOps).not.toBeNull();
     expect(afterRejectedLeaseOps?.leaseToken).toBe(claimedTask.leaseToken);
     expect(afterRejectedLeaseOps?.expiredTime.getTime()).toBe(claimedExpiryMs);
+
+    // 租约末尾追加空格必须被逐字节拒绝（零写入），且原租约仍可完成删除。
+    const trailingSpaceToken = `${claimedTask.leaseToken!} `;
+    await expect(
+      repo.renew([{ ...claimedTask, leaseToken: trailingSpaceToken }], true)
+    ).rejects.toThrow('Vector task lease lost');
+    await expect(
+      repo.complete([{ ...claimedTask, leaseToken: trailingSpaceToken }])
+    ).rejects.toThrow('Vector task lease lost');
+    const afterTrailingSpaceLease = await readRawById(writingId);
+    expect(afterTrailingSpaceLease?.leaseToken).toBe(claimedTask.leaseToken);
+    expect(afterTrailingSpaceLease?.expiredTime.getTime()).toBe(claimedExpiryMs);
+    await repo.complete([claimedTask]);
+    expect(await readRawById(writingId)).toBeNull();
+
+    // publish 传入空字符串 writingId: '' 对齐 Mongo 视为未传，正常创建并可领取 1 条删除任务。
+    const publishedIds = await runInTransaction(
+      (tx) => repo.publish({ scope, writingId: '', vectorIds: ['vec-empty-wid'], tx }),
+      { repos: [VectorTaskRepoToken] }
+    );
+    expect(publishedIds).toHaveLength(1);
+    const claimedEmptyWid = await claimDue(repo);
+    expect(claimedEmptyWid).toHaveLength(1);
+    expect(claimedEmptyWid[0]!._id).toBe(publishedIds[0]);
+    expect(claimedEmptyWid[0]!.type).toBe('deleting');
+    await repo.complete(claimedEmptyWid);
+  });
+
+  it('supports NO_BACKSLASH_ESCAPES write-through JSON and backslash storeKey in SeekDB', async () => {
+    if (ctx.dialect !== 'oceanbase') {
+      return;
+    }
+    const db = obDb();
+    const bsScope = {
+      storeKey: 'pg:ns\\dir\\key',
+      teamId: createEntityId(),
+      datasetId: createEntityId(),
+      collectionId: createEntityId()
+    };
+    const bsVectorIds = ['vec\\quote"1', 'vec\\plain'];
+
+    await db.transaction().execute(async (trx) => {
+      const modeRes = await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(trx);
+      const originalMode = modeRes.rows[0]?.mode ?? '';
+      await sql`SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')`.execute(
+        trx
+      );
+      const managed = createManagedDbSession({
+        dialect: 'oceanbase',
+        datasource: 'main',
+        nativeTx: trx
+      });
+      try {
+        const publishedIds = await repo.publish({
+          scope: bsScope,
+          vectorIds: bsVectorIds,
+          tx: managed.session
+        });
+        expect(publishedIds).toHaveLength(1);
+        const claimed = await repo.claim({ storeKey: bsScope.storeKey, tx: managed.session });
+        expect(claimed).toHaveLength(1);
+        expect(claimed[0]!.storeKey).toBe(bsScope.storeKey);
+        expect(claimed[0]!.type).toBe('deleting');
+        if (claimed[0]!.type === 'deleting') {
+          expect(claimed[0]!.vectorIds).toEqual(bsVectorIds);
+        }
+        // 错误反斜杠 storeKey 不得命中
+        const wrongKey = await repo.claim({ storeKey: 'pg:ns\\\\dir\\key', tx: managed.session });
+        expect(wrongKey).toHaveLength(0);
+      } finally {
+        managed.dispose();
+        await sql`SET SESSION sql_mode = ${originalMode}`.execute(trx);
+      }
+    });
   });
 
   it('uses declared OceanBase indexes across vectorTask queries (EXPLAIN)', async () => {
@@ -474,7 +554,7 @@ describe.each(
           )
       );
       for (const entry of await explainCapture.explainQueries(filtered)) {
-        expect(entry.plan, entry.sql).not.toContain('TABLE FULL SCAN');
+        expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
       }
     };
 

@@ -1,11 +1,13 @@
-import { sql, type ExpressionBuilder, type Insertable, type Kysely, type SqlBool } from 'kysely';
+import { sql, type ExpressionBuilder, type InsertObject, type Kysely, type SqlBool } from 'kysely';
 import { createEntityId, toUniqueEntityIds } from '@fastgpt/global/common/string/entityId';
 import {
   compareOceanBaseUtf8,
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
   DEFAULT_OCEANBASE_MAX_BIND_PARAMS,
   OceanBaseRepositoryBase,
-  parseOceanBaseJsonColumn
+  parseOceanBaseJsonColumn,
+  sqlOceanBaseJson,
+  sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import { clampQueryLimit, resolveEntityIdScope } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
@@ -79,7 +81,7 @@ const buildScopeWhere = (scope: ResolvedScope) => (eb: QaTrainingEb) => {
   if (scope.status !== undefined) {
     conditions.push(
       eb('status', '=', scope.status),
-      sql<SqlBool>`LENGTH(${sql.ref('status')}) = ${Buffer.byteLength(scope.status, 'utf8')}`
+      sql<SqlBool>`OCTET_LENGTH(${sql.ref('status')}) = ${Buffer.byteLength(scope.status, 'utf8')}`
     );
   }
   return conditions.length > 0 ? eb.and(conditions) : sql<SqlBool>`1 = 1`;
@@ -87,7 +89,10 @@ const buildScopeWhere = (scope: ResolvedScope) => (eb: QaTrainingEb) => {
 
 const buildEditableStatusWhere = (includeActive: boolean) => (eb: QaTrainingEb) => {
   if (!includeActive) {
-    return eb.and([eb('status', '=', 'error'), sql<SqlBool>`LENGTH(${sql.ref('status')}) = 5`]);
+    return eb.and([
+      eb('status', '=', 'error'),
+      sql<SqlBool>`OCTET_LENGTH(${sql.ref('status')}) = 5`
+    ]);
   }
   const knownStatuses = DatasetQaTrainingStatusSchema.options;
   return eb.or([
@@ -95,7 +100,7 @@ const buildEditableStatusWhere = (includeActive: boolean) => (eb: QaTrainingEb) 
     ...knownStatuses.map((status) =>
       eb.and([
         eb('status', '=', status),
-        sql<SqlBool>`LENGTH(${sql.ref('status')}) = ${Buffer.byteLength(status, 'utf8')}`
+        sql<SqlBool>`OCTET_LENGTH(${sql.ref('status')}) = ${Buffer.byteLength(status, 'utf8')}`
       ])
     )
   ]);
@@ -444,12 +449,12 @@ export class OceanBaseDatasetQaTrainingRepository
           'collection_id',
           sql<
             string | number
-          >`SUM(CASE WHEN ${sql.ref('status')} = 'active' AND LENGTH(${sql.ref('status')}) = 6 THEN 1 ELSE 0 END)`.as(
+          >`SUM(CASE WHEN ${sql.ref('status')} = 'active' AND OCTET_LENGTH(${sql.ref('status')}) = 6 THEN 1 ELSE 0 END)`.as(
             'active_count'
           ),
           sql<
             string | number
-          >`SUM(CASE WHEN ${sql.ref('status')} = 'error' AND LENGTH(${sql.ref('status')}) = 5 THEN 1 ELSE 0 END)`.as(
+          >`SUM(CASE WHEN ${sql.ref('status')} = 'error' AND OCTET_LENGTH(${sql.ref('status')}) = 5 THEN 1 ELSE 0 END)`.as(
             'final_error_count'
           )
         ])
@@ -490,7 +495,7 @@ export class OceanBaseDatasetQaTrainingRepository
     }
 
     const now = new Date();
-    const rows: Insertable<DatasetQaTrainingDatabase['dataset_qa_trainings']>[] = [];
+    const rows: InsertObject<DatasetQaTrainingDatabase, typeof DatasetQaTrainingTableName>[] = [];
     const dtoInputs: Array<ReturnType<typeof mapRow>> = [];
 
     for (const item of items) {
@@ -505,7 +510,9 @@ export class OceanBaseDatasetQaTrainingRepository
       const status = parsed.status ?? 'active';
       const errorMsg = parsed.errorMsg ?? null;
       const serializedMetadata =
-        parsed.dataMetadata !== undefined ? JSON.stringify(parsed.dataMetadata) : null;
+        parsed.dataMetadata !== undefined
+          ? sqlOceanBaseJson(JSON.stringify(parsed.dataMetadata))
+          : null;
 
       rows.push({
         _id: id,
@@ -513,11 +520,11 @@ export class OceanBaseDatasetQaTrainingRepository
         tmb_id: tmbId,
         dataset_id: datasetId,
         collection_id: collectionId,
-        q,
+        q: sqlOceanBaseUtf8Bin(q),
         chunk_index: chunkIndex,
         data_metadata: serializedMetadata,
         status,
-        error_msg: errorMsg,
+        error_msg: errorMsg !== null ? sqlOceanBaseUtf8Bin(errorMsg) : null,
         create_time: now,
         update_time: now
       });
@@ -578,7 +585,7 @@ export class OceanBaseDatasetQaTrainingRepository
       .updateTable(DatasetQaTrainingTableName)
       .set({
         status: 'error',
-        error_msg: errorMsg,
+        error_msg: sqlOceanBaseUtf8Bin(errorMsg),
         update_time: new Date()
       })
       .where(buildScopeWhere(filter))
@@ -618,7 +625,7 @@ export class OceanBaseDatasetQaTrainingRepository
         status: 'active',
         error_msg: null,
         update_time: new Date(),
-        ...(edit?.q !== undefined ? { q: edit.q } : {}),
+        ...(edit?.q !== undefined ? { q: sqlOceanBaseUtf8Bin(edit.q) } : {}),
         ...(edit?.chunkIndex !== undefined ? { chunk_index: edit.chunkIndex } : {})
       })
       .where(buildScopeWhere(filter))

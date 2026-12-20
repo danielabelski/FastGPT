@@ -720,7 +720,7 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
       expect(captured.length).toBeGreaterThan(0);
       const plans = await explainCapture.explainQueries(captured);
       for (const entry of plans) {
-        expect(entry.plan, entry.sql).not.toContain('TABLE FULL SCAN');
+        expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
       }
       return plans;
     };
@@ -768,7 +768,102 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
     );
     expect(deleteManyCaptured.length).toBeGreaterThan(0);
     for (const entry of await explainCapture.explainQueries(deleteManyCaptured)) {
-      expect(entry.plan, entry.sql).not.toContain('TABLE FULL SCAN');
+      expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
     }
   }, 60_000);
+
+  it('supports NO_BACKSLASH_ESCAPES write-through JSON metadata and backslash strings in SeekDB', async () => {
+    if (ctx.dialect !== 'oceanbase') {
+      return;
+    }
+    const repo = injectRepo(DatasetQaTrainingRepoToken);
+    const obDb = getOceanBaseExecutor<DatasetQaTrainingDatabase>({ datasource: 'main' });
+    const teamId = createEntityId();
+    const tmbId = createEntityId();
+    const datasetId = createEntityId();
+    const collectionId = createEntityId();
+    const bsQ = 'qa\\path\\quote"here';
+    const bsError = 'err\\detail"line';
+    const bsMeta = { path: 'a\\b', quoted: 'hello "world"' };
+
+    await obDb.transaction().execute(async (trx) => {
+      const modeRes = await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(trx);
+      const originalMode = modeRes.rows[0]?.mode ?? '';
+      await sql`SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')`.execute(
+        trx
+      );
+      const managed = createManagedDbSession({
+        dialect: 'oceanbase',
+        datasource: 'main',
+        nativeTx: trx
+      });
+      try {
+        const [created] = await repo.createMany({
+          items: [
+            {
+              teamId,
+              tmbId,
+              datasetId,
+              collectionId,
+              q: bsQ,
+              dataMetadata: bsMeta,
+              chunkIndex: 0
+            }
+          ],
+          tx: managed.session
+        });
+        const reloaded = await repo.findById({
+          id: created!._id,
+          scope: { teamId, datasetId, collectionId },
+          tx: managed.session
+        });
+        expect(reloaded?.q).toBe(bsQ);
+        expect(reloaded?.dataMetadata).toEqual(bsMeta);
+        expect(
+          await repo.markFailed({
+            teamId,
+            datasetId,
+            collectionId,
+            id: created!._id,
+            errorMsg: bsError,
+            tx: managed.session
+          })
+        ).toBe(true);
+        const failed = await repo.findById({
+          id: created!._id,
+          scope: { teamId, datasetId, collectionId },
+          tx: managed.session
+        });
+        expect(failed?.errorMsg).toBe(bsError);
+        expect(
+          await repo.retryMany({
+            teamId,
+            datasetId,
+            collectionId,
+            taskId: created!._id,
+            edit: { q: `${bsQ}\\v2` },
+            tx: managed.session
+          })
+        ).toBe(1);
+        const retried = await repo.findById({
+          id: created!._id,
+          scope: { teamId, datasetId, collectionId },
+          tx: managed.session
+        });
+        expect(retried?.q).toBe(`${bsQ}\\v2`);
+        expect(
+          await repo.deleteOne({
+            id: created!._id,
+            teamId,
+            datasetId,
+            collectionId,
+            tx: managed.session
+          })
+        ).toBe(1);
+      } finally {
+        managed.dispose();
+        await sql`SET SESSION sql_mode = ${originalMode}`.execute(trx);
+      }
+    });
+  });
 });

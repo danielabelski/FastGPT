@@ -609,6 +609,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
       chunk_index: 0,
       index_status: null,
       index_status_is_null: 0,
+      indexes_state: 2,
       index_error: null,
       index_error_msg: null,
       training_index_size: null,

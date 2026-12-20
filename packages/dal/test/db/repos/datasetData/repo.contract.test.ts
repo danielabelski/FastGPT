@@ -35,6 +35,7 @@ import {
 import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import {
   DATASET_DATA_INDEX_OCEANBASE_DDL,
+  DATASET_DATA_INDEXES_STATE,
   DATASET_DATA_OCEANBASE_DDL,
   DatasetDataIndexTableName,
   DatasetDataTableName,
@@ -165,8 +166,12 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
             : 0,
         index_status: typeof rawIndexStatus === 'string' ? rawIndexStatus : null,
         index_status_is_null: hasIndexStatus && rawIndexStatus === null ? 1 : 0,
-        indexes_is_null:
-          Object.prototype.hasOwnProperty.call(doc, 'indexes') && doc.indexes === null ? 1 : 0,
+        indexes_state:
+          !Object.prototype.hasOwnProperty.call(doc, 'indexes') || doc.indexes === undefined
+            ? DATASET_DATA_INDEXES_STATE.missing
+            : doc.indexes === null
+              ? DATASET_DATA_INDEXES_STATE.null
+              : DATASET_DATA_INDEXES_STATE.array,
         index_error: typeof doc.indexError === 'boolean' ? (doc.indexError ? 1 : 0) : null,
         index_error_msg: typeof doc.indexErrorMsg === 'string' ? doc.indexErrorMsg : null,
         training_index_size:
@@ -1471,7 +1476,7 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
     expect(stillIntact?.indexes.map((idx) => idx.dataId)).toEqual(['vec-strict']);
   });
 
-  it('aligns removeCustomIndex return value, updateTime, and legacy null indexes guard', async () => {
+  it('aligns removeCustomIndex and prependCustomIndex across missing, null, and array indexes states', async () => {
     const teamId = createEntityId();
     const tmbId = createEntityId();
     const datasetId = createEntityId();
@@ -1517,7 +1522,66 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
     expect(afterSameTime?.updateTime?.getTime()).toBe(changedTime.getTime());
     expect(afterSameTime?.indexes.map((idx) => idx.dataId)).toEqual(['vec-space']);
 
-    // 3. 历史 indexes: null 脏行 => 返回 0 且不更新 updateTime。
+    // 3. 三态之一：真实空数组 [] 执行删除 => 返回 1 并更新 updateTime。
+    const emptyArrayId = await seedRawDoc({
+      teamId,
+      tmbId,
+      datasetId,
+      collectionId,
+      q: 'legacy-empty-array-indexes',
+      updateTime: initialTime,
+      indexes: []
+    });
+    expect(
+      await repo.removeCustomIndex({
+        id: emptyArrayId,
+        vectorId: 'absent-vec',
+        updateTime: changedTime
+      })
+    ).toBe(1);
+    expect((await repo.findById({ id: emptyArrayId }))?.updateTime?.getTime()).toBe(
+      changedTime.getTime()
+    );
+
+    // 4. 三态之二：历史缺失 indexes 字段 => 删除返回 0 且不改时间；追加允许晋升为数组，随后删除生效。
+    const missingIndexesId = await seedRawDoc({
+      teamId,
+      tmbId,
+      datasetId,
+      collectionId,
+      q: 'legacy-missing-indexes',
+      updateTime: initialTime
+    });
+    expect(
+      await repo.removeCustomIndex({
+        id: missingIndexesId,
+        vectorId: 'absent-vec',
+        updateTime: changedTime
+      })
+    ).toBe(0);
+    expect((await repo.findById({ id: missingIndexesId }))?.updateTime?.getTime()).toBe(
+      initialTime.getTime()
+    );
+    expect(
+      await repo.prependCustomIndex({
+        id: missingIndexesId,
+        newIndex: { type: DatasetDataIndexTypeEnum.custom, dataId: 'vec-promoted', text: 'p' },
+        updateTime: changedTime
+      })
+    ).toBe(1);
+    const promoted = await repo.findById({ id: missingIndexesId });
+    expect(promoted?.indexes.map((idx) => idx.dataId)).toEqual(['vec-promoted']);
+    expect(promoted?.updateTime?.getTime()).toBe(changedTime.getTime());
+    expect(
+      await repo.removeCustomIndex({
+        id: missingIndexesId,
+        vectorId: 'vec-promoted',
+        updateTime: changedTime
+      })
+    ).toBe(1);
+    expect((await repo.findById({ id: missingIndexesId }))?.indexes).toEqual([]);
+
+    // 5. 三态之三：历史 indexes: null 脏行 => 删除返回 0 且不改时间；追加拒绝报错且零写入。
     const nullIndexesId = await seedRawDoc({
       teamId,
       tmbId,
@@ -1534,8 +1598,366 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
         updateTime: changedTime
       })
     ).toBe(0);
+    await expect(
+      repo.prependCustomIndex({
+        id: nullIndexesId,
+        newIndex: { type: DatasetDataIndexTypeEnum.custom, dataId: 'vec-denied', text: 'd' },
+        updateTime: changedTime
+      })
+    ).rejects.toThrow(/must be an array/i);
     const nullIndexesRow = await repo.findById({ id: nullIndexesId });
     expect(nullIndexesRow?.updateTime?.getTime()).toBe(initialTime.getTime());
+    expect(nullIndexesRow?.indexes).toEqual([]);
+  });
+
+  it('covers advanceImageParseWithEdit, retryEditableDocumentTrainingItems, markCancelledInitialTrainingError, readbacks, and tx rollback', async () => {
+    const teamId = createEntityId();
+    const otherTeamId = createEntityId();
+    const tmbId = createEntityId();
+    const datasetId = createEntityId();
+    const collectionId = createEntityId();
+    const t0 = new Date('2025-04-01T00:00:00.000Z');
+
+    const [
+      imgErrDoc,
+      imgControlDoc,
+      docTrainErr,
+      docTrainActive,
+      cancelTargetDoc,
+      cancelNonTrainDoc,
+      crossTeamDoc
+    ] = await repo.createMany({
+      items: [
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: 'img-err-q',
+          a: 'img-err-a',
+          chunkIndex: 1,
+          updateTime: t0,
+          indexStatus: DatasetDataIndexStageEnum.imageParse,
+          indexError: true,
+          indexErrorMsg: 'img failed'
+        },
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: 'img-ctrl-q',
+          a: 'img-ctrl-a',
+          chunkIndex: 2,
+          updateTime: t0,
+          indexStatus: DatasetDataIndexStageEnum.imageParse
+        },
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: 'train-err-q',
+          a: 'train-err-a',
+          chunkIndex: 3,
+          updateTime: t0,
+          indexStatus: DatasetDataIndexStageEnum.index,
+          indexError: true,
+          indexErrorMsg: 'index failed'
+        },
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: 'train-active-q',
+          a: 'train-active-a',
+          chunkIndex: 4,
+          updateTime: t0,
+          indexStatus: DatasetDataIndexStageEnum.auto
+        },
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: 'cancel-target-q',
+          updateTime: t0,
+          indexStatus: DatasetDataIndexStageEnum.auto
+        },
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: 'cancel-indexed-q',
+          updateTime: t0,
+          indexStatus: DatasetDataIndexStatusEnum.indexed
+        },
+        {
+          teamId: otherTeamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: 'other-team-q',
+          updateTime: t0,
+          indexStatus: DatasetDataIndexStageEnum.imageParse,
+          indexError: true,
+          indexErrorMsg: 'other'
+        }
+      ]
+    });
+
+    // 读取快照与编辑/训练态校验
+    expect((await repo.findEditSnapshotById({ id: docTrainErr._id }))?.updateTime?.getTime()).toBe(
+      t0.getTime()
+    );
+    expect(
+      (
+        await repo.findEditableTrainingItem({
+          teamId,
+          datasetId,
+          collectionId,
+          taskId: imgErrDoc._id,
+          onlyWithError: true
+        })
+      )?.q
+    ).toBe('img-err-q');
+    expect(
+      await repo.findEditableTrainingItem({
+        teamId,
+        datasetId,
+        collectionId,
+        taskId: imgControlDoc._id,
+        onlyWithError: true
+      })
+    ).toBeNull();
+    expect(
+      await repo.findTrainingTaskById({
+        id: imgErrDoc._id,
+        scope: { teamId: otherTeamId, datasetId, collectionId }
+      })
+    ).toBeNull();
+    expect(
+      await repo.existsRunnableWorkItem({
+        teamId,
+        datasetId,
+        collectionId,
+        id: imgErrDoc._id,
+        synonymEnabled: false
+      })
+    ).toBe(false);
+    expect(
+      await repo.existsRunnableWorkItem({
+        teamId,
+        datasetId,
+        collectionId,
+        id: imgControlDoc._id,
+        synonymEnabled: false
+      })
+    ).toBe(true);
+    expect(
+      await repo.findRunnableIndexWorkById({
+        teamId,
+        datasetId,
+        collectionId,
+        id: docTrainErr._id,
+        synonymEnabled: false
+      })
+    ).toBeNull();
+
+    // 事务回滚：3 个写方法全部回滚零落库
+    await expect(
+      runInTransaction(
+        async (tx) => {
+          expect(
+            await repo.advanceImageParseWithEdit({
+              teamId,
+              datasetId,
+              collectionId,
+              taskId: imgErrDoc._id,
+              onlyWithError: true,
+              edit: { q: 'rolled-back-img' },
+              nextStatus: DatasetDataIndexStageEnum.auto,
+              tx
+            })
+          ).toBe(1);
+          expect(
+            await repo.retryEditableDocumentTrainingItems({
+              teamId,
+              datasetId,
+              collectionId,
+              taskId: docTrainErr._id,
+              onlyWithError: true,
+              edit: { q: 'rolled-back-retry' },
+              tx
+            })
+          ).toBe(1);
+          expect(
+            await repo.markCancelledInitialTrainingError({
+              teamId,
+              datasetId,
+              collectionId,
+              id: cancelTargetDoc._id,
+              errorMsg: 'rolled-back-cancel',
+              tx
+            })
+          ).toBe(1);
+          throw new Error('force rollback edit/retry/cancel');
+        },
+        { repos: [DatasetDataRepoToken] }
+      )
+    ).rejects.toThrow('force rollback edit/retry/cancel');
+
+    expect((await repo.findTrainingTaskById({ id: imgErrDoc._id }))?.indexError).toBe(true);
+    expect((await repo.findTrainingTaskById({ id: docTrainErr._id }))?.q).toBe('train-err-q');
+    expect((await repo.findTrainingTaskById({ id: cancelTargetDoc._id }))?.indexStatus).toBe(
+      DatasetDataIndexStageEnum.auto
+    );
+
+    // 1. advanceImageParseWithEdit: 作用域隔离 + onlyWithError + 编辑并推进为 auto
+    expect(
+      await repo.advanceImageParseWithEdit({
+        teamId,
+        datasetId,
+        collectionId,
+        taskId: imgControlDoc._id,
+        onlyWithError: true,
+        edit: { q: 'should-not-hit' },
+        nextStatus: DatasetDataIndexStageEnum.auto
+      })
+    ).toBe(0);
+    expect(
+      await repo.advanceImageParseWithEdit({
+        teamId,
+        datasetId,
+        collectionId,
+        taskId: crossTeamDoc._id,
+        onlyWithError: true,
+        edit: { q: 'should-not-hit' },
+        nextStatus: DatasetDataIndexStageEnum.auto
+      })
+    ).toBe(0);
+    expect(
+      await repo.advanceImageParseWithEdit({
+        teamId,
+        datasetId,
+        collectionId,
+        taskId: imgErrDoc._id,
+        onlyWithError: true,
+        edit: { q: 'img-fixed-q', a: 'img-fixed-a', chunkIndex: 11 },
+        nextStatus: DatasetDataIndexStageEnum.auto
+      })
+    ).toBe(1);
+    const advanced = await repo.findTrainingTaskById({
+      id: imgErrDoc._id,
+      scope: { teamId, datasetId, collectionId }
+    });
+    expect(advanced?.q).toBe('img-fixed-q');
+    expect(advanced?.a).toBe('img-fixed-a');
+    expect(advanced?.chunkIndex).toBe(11);
+    expect(advanced?.indexStatus).toBe(DatasetDataIndexStageEnum.auto);
+    expect(advanced?.indexError).toBeUndefined();
+    expect(advanced?.indexErrorMsg).toBeUndefined();
+    expect(
+      (
+        await repo.findRunnableIndexWorkById({
+          teamId,
+          datasetId,
+          collectionId,
+          id: imgErrDoc._id,
+          synonymEnabled: false
+        })
+      )?.q
+    ).toBe('img-fixed-q');
+    expect(
+      await repo.existsRunnableWorkItem({
+        teamId,
+        datasetId,
+        collectionId,
+        id: imgErrDoc._id,
+        synonymEnabled: false
+      })
+    ).toBe(true);
+    // 对照行未被改动
+    expect((await repo.findTrainingTaskById({ id: imgControlDoc._id }))?.q).toBe('img-ctrl-q');
+    expect((await repo.findTrainingTaskById({ id: crossTeamDoc._id }))?.q).toBe('other-team-q');
+
+    // 2. retryEditableDocumentTrainingItems: onlyWithError=true 仅修失败项，忽略活跃项
+    expect(
+      await repo.retryEditableDocumentTrainingItems({
+        teamId,
+        datasetId,
+        collectionId,
+        onlyWithError: true,
+        edit: { q: 'retried-q', a: 'retried-a', chunkIndex: 13 }
+      })
+    ).toBe(1);
+    const retriedErr = await repo.findTrainingTaskById({ id: docTrainErr._id });
+    expect(retriedErr?.q).toBe('retried-q');
+    expect(retriedErr?.a).toBe('retried-a');
+    expect(retriedErr?.chunkIndex).toBe(13);
+    expect(retriedErr?.indexError).toBeUndefined();
+    expect(retriedErr?.indexErrorMsg).toBeUndefined();
+    expect(
+      (
+        await repo.findRunnableIndexWorkById({
+          teamId,
+          datasetId,
+          collectionId,
+          id: docTrainErr._id,
+          synonymEnabled: false
+        })
+      )?.q
+    ).toBe('retried-q');
+    expect((await repo.findTrainingTaskById({ id: docTrainActive._id }))?.q).toBe('train-active-q');
+
+    // 3. markCancelledInitialTrainingError: 非训练态/跨团队返回 0；命中项切换为 error 并写 errorMsg
+    expect(
+      await repo.markCancelledInitialTrainingError({
+        teamId,
+        datasetId,
+        collectionId,
+        id: cancelNonTrainDoc._id,
+        errorMsg: 'nope'
+      })
+    ).toBe(0);
+    expect(
+      await repo.markCancelledInitialTrainingError({
+        teamId: otherTeamId,
+        datasetId,
+        collectionId,
+        id: cancelTargetDoc._id,
+        errorMsg: 'wrong-team'
+      })
+    ).toBe(0);
+    expect(
+      await repo.markCancelledInitialTrainingError({
+        teamId,
+        datasetId,
+        collectionId,
+        id: cancelTargetDoc._id,
+        errorMsg: 'cancelled by user'
+      })
+    ).toBe(1);
+    // 取消后移出 TRAINING_TASK_STATUSES，由 findTrainingTaskById 返回 null，findById 回读错误终态。
+    expect(await repo.findTrainingTaskById({ id: cancelTargetDoc._id })).toBeNull();
+    const cancelled = await repo.findById({ id: cancelTargetDoc._id });
+    expect(cancelled?.indexStatus).toBe(DatasetDataIndexStatusEnum.error);
+    expect(cancelled?.indexError).toBeUndefined();
+    expect(cancelled?.indexErrorMsg).toBe('cancelled by user');
+    expect(
+      await repo.existsRunnableWorkItem({
+        teamId,
+        datasetId,
+        collectionId,
+        id: cancelTargetDoc._id,
+        synonymEnabled: false
+      })
+    ).toBe(false);
+    expect((await repo.findById({ id: cancelNonTrainDoc._id }))?.indexStatus).toBe(
+      DatasetDataIndexStatusEnum.indexed
+    );
   });
 
   it('defaults history to [] on createMany while preserving undefined for legacy missing history', async () => {
@@ -2315,6 +2737,79 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
           expect(page.total).toBe(1);
           expect(page.list[0]?.q).toBe(expectedQ);
         }
+
+        // 同 NO_BACKSLASH_ESCAPES 会话内完整写入 JSON + 含反斜杠字符串 → 回读 → existsByText → 更新 → 删除闭环。
+        const bsQ = 'write\\dir\\quote"q';
+        const bsA = 'write\\ans"a';
+        const bsMeta = { key: 'val\\with"quote' };
+        const bsImageDesc = { img1: 'desc\\with"quote' };
+        const bsHistory = [
+          { q: 'old\\q"1', a: 'old\\a', updateTime: new Date('2025-01-01T00:00:00.000Z') }
+        ];
+        const bsDraft = [{ type: DatasetDataIndexTypeEnum.custom, text: 'draft\\idx"1' }];
+        const bsVecId = 'vec\\bs"1';
+        const [bsCreated] = await repo.createMany({
+          items: [
+            {
+              teamId,
+              tmbId,
+              datasetId,
+              collectionId: colA,
+              q: bsQ,
+              a: bsA,
+              imageDescMap: bsImageDesc,
+              metadata: bsMeta,
+              history: bsHistory,
+              draftIndexes: bsDraft,
+              indexErrorMsg: 'err\\msg"1',
+              indexes: [{ type: DatasetDataIndexTypeEnum.custom, dataId: bsVecId, text: bsQ }]
+            }
+          ],
+          tx: managed.session
+        });
+        const bsReloaded = await repo.findById({ id: bsCreated!._id, tx: managed.session });
+        expect(bsReloaded?.q).toBe(bsQ);
+        expect(bsReloaded?.a).toBe(bsA);
+        expect(bsReloaded?.imageDescMap).toEqual(bsImageDesc);
+        expect(bsReloaded?.metadata).toEqual(bsMeta);
+        expect(bsReloaded?.history).toEqual(bsHistory);
+        expect(bsReloaded?.draftIndexes).toEqual(bsDraft);
+        expect(bsReloaded?.indexErrorMsg).toBe('err\\msg"1');
+        expect(bsReloaded?.indexes[0]?.dataId).toBe(bsVecId);
+        expect(bsReloaded?.indexes[0]?.text).toBe(bsQ);
+        expect(
+          await repo.existsExactContent({
+            teamId,
+            datasetId,
+            collectionId: colA,
+            q: bsQ,
+            a: bsA,
+            tx: managed.session
+          })
+        ).toBe(true);
+        expect(
+          await repo.existsExactContent({
+            teamId,
+            datasetId,
+            collectionId: colA,
+            q: 'write\\\\dir\\quote"q',
+            a: bsA,
+            tx: managed.session
+          })
+        ).toBe(false);
+        expect(
+          await repo.updateContentAndIndexes({
+            id: bsCreated!._id,
+            q: `${bsQ}\\u`,
+            a: `${bsA}\\u`,
+            metadata: { updated: 'x\\y"z' },
+            indexes: [
+              { type: DatasetDataIndexTypeEnum.custom, dataId: `${bsVecId}\\u`, text: 't\\u"1' }
+            ],
+            tx: managed.session
+          })
+        ).toBe(1);
+        expect(await repo.deleteById({ id: bsCreated!._id, tx: managed.session })).toBe(1);
       } finally {
         managed.dispose();
         await sql`SET SESSION sql_mode = ${originalMode}`.execute(trx);
@@ -2570,7 +3065,7 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
       chunk_index: i,
       index_status: null,
       index_status_is_null: 0,
-      indexes_is_null: 0,
+      indexes_state: DATASET_DATA_INDEXES_STATE.array,
       index_error: null,
       index_error_msg: null,
       training_index_size: null,
@@ -2613,8 +3108,8 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
         }
       }
       for (const entry of await explainCapture.explainQueries(captured)) {
-        expect(entry.plan, `${name} plan: ${entry.plan}\nsql: ${entry.sql}`).not.toContain(
-          'TABLE FULL SCAN'
+        expect(entry.plan, `${name} plan: ${entry.plan}\nsql: ${entry.sql}`).not.toMatch(
+          /TABLE FULL SCAN/i
         );
       }
     };

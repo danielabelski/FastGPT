@@ -1,10 +1,10 @@
 import {
   sql,
   type ExpressionBuilder,
-  type Insertable,
+  type InsertObject,
   type Kysely,
   type SqlBool,
-  type Updateable
+  type UpdateObject
 } from 'kysely';
 import z from 'zod';
 import {
@@ -29,6 +29,7 @@ import {
 } from '@fastgpt/global/core/dataset/data/utils';
 import {
   DbConfigurationError,
+  DbError,
   DbRecordCorruptedError,
   DbTransactionTimeoutError
 } from '../../../errors';
@@ -40,7 +41,10 @@ import {
   escapeOceanBaseLikePattern,
   OceanBaseRepositoryBase,
   parseOceanBaseJsonColumn,
-  sqlLikeWithEscape
+  sqlLikeWithEscape,
+  sqlOceanBaseBinary,
+  sqlOceanBaseJson,
+  sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import {
   clampQueryLimit,
@@ -102,9 +106,9 @@ import {
 } from '../repo.type';
 import {
   DatasetDataIndexTableName,
+  DATASET_DATA_INDEXES_STATE,
   DatasetDataTableName,
   type DatasetDataDatabase,
-  type DatasetDataIndexOceanBaseRow,
   type DatasetDataIndexSelectableRow,
   type DatasetDataSelectableRow
 } from './table';
@@ -291,7 +295,7 @@ const LOCK_PARENT_COLUMNS = [
   'collection_id',
   'update_time',
   'update_time_is_null',
-  'indexes_is_null',
+  'indexes_state',
   'index_status',
   'index_error'
 ] as const;
@@ -360,10 +364,11 @@ const CollectionDetailCountsAggRowSchema = TrainingStatusCountFieldsSchema.exten
 
 /* ===== Pure Mapping & Predicate Helpers ===== */
 
-const byteLength = (value: string): number => Buffer.byteLength(value, 'utf8');
-
 const exactEqSql = (colRef: string, value: string) =>
-  sql<SqlBool>`(${sql.ref(colRef)} = ${value} AND LENGTH(${sql.ref(colRef)}) = ${byteLength(value)})`;
+  sql<SqlBool>`(${sql.ref(colRef)} = ${sqlOceanBaseUtf8Bin(value)} AND CAST(${sql.ref(colRef)} AS BINARY) = ${sqlOceanBaseBinary(value)})`;
+
+const utf8OrNull = (value: string | null | undefined) =>
+  value !== undefined && value !== null ? sqlOceanBaseUtf8Bin(value) : null;
 
 const exactStatusInSql = (colRef: string, statuses: readonly string[]) => {
   if (statuses.length === 0) {
@@ -656,7 +661,7 @@ export class OceanBaseDatasetDataRepository
     datasetId: string;
     collectionId: string;
     indexes: readonly { type?: string; dataId: string; text: string }[];
-  }): DatasetDataIndexOceanBaseRow[] {
+  }): InsertObject<DatasetDataDatabase, typeof DatasetDataIndexTableName>[] {
     return indexes.map((item, seq) => ({
       dataset_data_id: parentId,
       seq,
@@ -664,8 +669,8 @@ export class OceanBaseDatasetDataRepository
       dataset_id: datasetId,
       collection_id: collectionId,
       index_type: item.type ?? 'custom',
-      vector_id: item.dataId,
-      index_text: item.text
+      vector_id: sqlOceanBaseUtf8Bin(item.dataId),
+      index_text: sqlOceanBaseUtf8Bin(item.text)
     }));
   }
 
@@ -953,7 +958,9 @@ export class OceanBaseDatasetDataRepository
                 .where('team_id', '=', normalizedTeamId)
                 .where('dataset_id', 'in', dsChunk)
                 .where('collection_id', 'in', colChunk)
-                .where('vector_id', 'in', vecChunk)
+                .where(
+                  sql<SqlBool>`${sql.ref('vector_id')} IN (${sql.join(vecChunk.map(sqlOceanBaseUtf8Bin))})`
+                )
                 .as('m')
             )
             .innerJoin(`${DatasetDataTableName} as d`, 'd._id', 'm.dataset_data_id')
@@ -1511,7 +1518,7 @@ export class OceanBaseDatasetDataRepository
           .where('dataset_id', '=', normalizedDatasetId)
           .where('collection_id', 'in', colChunk)
           .where('image_id', 'is not', null)
-          .where(sql<SqlBool>`LENGTH(${sql.ref('image_id')}) > 0`);
+          .where(sql<SqlBool>`OCTET_LENGTH(${sql.ref('image_id')}) > 0`);
 
         if (cursor !== undefined) {
           const cur = cursor;
@@ -2035,7 +2042,9 @@ export class OceanBaseDatasetDataRepository
             .where('team_id', '=', normalizedTeamId)
             .where('dataset_id', '=', normalizedDatasetId)
             .where('collection_id', '=', normalizedCollectionId)
-            .where('vector_id', 'in', vecChunk)
+            .where(
+              sql<SqlBool>`${sql.ref('vector_id')} IN (${sql.join(vecChunk.map(sqlOceanBaseUtf8Bin))})`
+            )
             .as('m')
         )
         .innerJoin(
@@ -3282,18 +3291,20 @@ export class OceanBaseDatasetDataRepository
       }
 
       if (latest.index_status === expectedStatus && latest.index_error !== 1) {
-        const updatePayload: Updateable<DatasetDataDatabase['dataset_datas']> = {
+        const updatePayload: UpdateObject<DatasetDataDatabase, typeof DatasetDataTableName> = {
           index_status: nextStatus,
           index_status_is_null: 0,
-          ...(patch?.q !== undefined ? { q: patch.q } : {}),
+          ...(patch?.q !== undefined ? { q: sqlOceanBaseUtf8Bin(patch.q) } : {}),
           ...(patch?.imageDescMap !== undefined
-            ? { image_desc_map: JSON.stringify(patch.imageDescMap) }
+            ? { image_desc_map: sqlOceanBaseJson(JSON.stringify(patch.imageDescMap)) }
             : {})
         };
         if (parsedDraftIndexes && parsedDraftIndexes.length > 0) {
           const decoded = decodeOptionalJson(latest.draft_indexes);
           const existingDrafts = Array.isArray(decoded) ? decoded : [];
-          updatePayload.draft_indexes = JSON.stringify([...existingDrafts, ...parsedDraftIndexes]);
+          updatePayload.draft_indexes = sqlOceanBaseJson(
+            JSON.stringify([...existingDrafts, ...parsedDraftIndexes])
+          );
         }
 
         await exec
@@ -3352,7 +3363,7 @@ export class OceanBaseDatasetDataRepository
 
     const res = await executor
       .updateTable(DatasetDataTableName)
-      .set({ index_error: 1, index_error_msg: errorMsg })
+      .set({ index_error: 1, index_error_msg: sqlOceanBaseUtf8Bin(errorMsg) })
       .where('team_id', '=', normalizedTeamId)
       .where('dataset_id', '=', normalizedDatasetId)
       .where('collection_id', '=', normalizedCollectionId)
@@ -3514,8 +3525,8 @@ export class OceanBaseDatasetDataRepository
       .updateTable(DatasetDataTableName)
       .set({
         ...omitUndefinedFields({
-          q: edit.q,
-          a: edit.a,
+          q: edit.q !== undefined ? sqlOceanBaseUtf8Bin(edit.q) : undefined,
+          a: edit.a !== undefined ? sqlOceanBaseUtf8Bin(edit.a) : undefined,
           chunk_index: edit.chunkIndex
         }),
         index_status: nextStatus,
@@ -3577,8 +3588,8 @@ export class OceanBaseDatasetDataRepository
       .updateTable(DatasetDataTableName)
       .set({
         ...omitUndefinedFields({
-          q: edit.q,
-          a: edit.a,
+          q: edit.q !== undefined ? sqlOceanBaseUtf8Bin(edit.q) : undefined,
+          a: edit.a !== undefined ? sqlOceanBaseUtf8Bin(edit.a) : undefined,
           chunk_index: edit.chunkIndex
         }),
         index_error: null,
@@ -3695,7 +3706,7 @@ export class OceanBaseDatasetDataRepository
       .set({
         index_status: DatasetDataIndexStatusEnum.error,
         index_status_is_null: 0,
-        index_error_msg: errorMsg,
+        index_error_msg: sqlOceanBaseUtf8Bin(errorMsg),
         index_error: null
       })
       .where('team_id', '=', normalizedTeamId)
@@ -3719,8 +3730,8 @@ export class OceanBaseDatasetDataRepository
     }
 
     const now = new Date();
-    const parentRows: Insertable<DatasetDataDatabase['dataset_datas']>[] = [];
-    const childRows: DatasetDataIndexOceanBaseRow[] = [];
+    const parentRows: InsertObject<DatasetDataDatabase, typeof DatasetDataTableName>[] = [];
+    const childRows: InsertObject<DatasetDataDatabase, typeof DatasetDataIndexTableName>[] = [];
     const dtoInputs: Array<Record<string, unknown>> = [];
 
     for (const item of items) {
@@ -3748,25 +3759,30 @@ export class OceanBaseDatasetDataRepository
         tmb_id: tmbId,
         dataset_id: datasetId,
         collection_id: collectionId,
-        q,
-        a: parsed.a ?? null,
-        image_id: parsed.imageId ?? null,
+        q: sqlOceanBaseUtf8Bin(q),
+        a: utf8OrNull(parsed.a),
+        image_id: utf8OrNull(parsed.imageId),
         image_desc_map:
-          parsed.imageDescMap !== undefined ? JSON.stringify(parsed.imageDescMap) : null,
-        metadata: parsed.metadata !== undefined ? JSON.stringify(parsed.metadata) : null,
-        history: JSON.stringify(history),
+          parsed.imageDescMap !== undefined
+            ? sqlOceanBaseJson(JSON.stringify(parsed.imageDescMap))
+            : null,
+        metadata:
+          parsed.metadata !== undefined ? sqlOceanBaseJson(JSON.stringify(parsed.metadata)) : null,
+        history: sqlOceanBaseJson(JSON.stringify(history)),
         oldest_history_time: computeOldestHistoryTime(history),
         draft_indexes:
-          parsed.draftIndexes !== undefined ? JSON.stringify(parsed.draftIndexes) : null,
+          parsed.draftIndexes !== undefined
+            ? sqlOceanBaseJson(JSON.stringify(parsed.draftIndexes))
+            : null,
         create_time: createTime,
         update_time: updateTime,
         update_time_is_null: 0,
         chunk_index: chunkIndex,
         index_status: parsed.indexStatus ?? null,
         index_status_is_null: 0,
-        indexes_is_null: 0,
+        indexes_state: DATASET_DATA_INDEXES_STATE.array,
         index_error: parsed.indexError !== undefined ? (parsed.indexError ? 1 : 0) : null,
-        index_error_msg: parsed.indexErrorMsg ?? null,
+        index_error_msg: utf8OrNull(parsed.indexErrorMsg),
         training_index_size: parsed.trainingIndexSize ?? null,
         synonym_version: parsed.synonymVersion ?? null,
         synonym_rebuilding_version: parsed.synonymRebuildingVersion ?? null
@@ -3894,26 +3910,28 @@ export class OceanBaseDatasetDataRepository
       }
 
       const nextUpdateTime = updateTime ?? new Date();
-      const updatePayload: Updateable<DatasetDataDatabase['dataset_datas']> = {
-        q,
-        a,
+      const updatePayload: UpdateObject<DatasetDataDatabase, typeof DatasetDataTableName> = {
+        q: sqlOceanBaseUtf8Bin(q),
+        a: sqlOceanBaseUtf8Bin(a),
         update_time: nextUpdateTime,
         update_time_is_null: 0,
         draft_indexes: null,
         index_status: null,
         index_status_is_null: 0,
-        indexes_is_null: 0,
+        indexes_state: DATASET_DATA_INDEXES_STATE.array,
         index_error: null,
         training_index_size: null,
         index_error_msg: null,
         ...(parsedHistory !== undefined
           ? {
-              history: JSON.stringify(parsedHistory),
+              history: sqlOceanBaseJson(JSON.stringify(parsedHistory)),
               oldest_history_time: computeOldestHistoryTime(parsedHistory)
             }
           : {}),
-        ...(metadata !== undefined ? { metadata: JSON.stringify(metadata) } : {}),
-        ...(imageDescMap !== undefined ? { image_desc_map: JSON.stringify(imageDescMap) } : {}),
+        ...(metadata !== undefined ? { metadata: sqlOceanBaseJson(JSON.stringify(metadata)) } : {}),
+        ...(imageDescMap !== undefined
+          ? { image_desc_map: sqlOceanBaseJson(JSON.stringify(imageDescMap)) }
+          : {}),
         ...(synonymVersion !== undefined ? { synonym_version: synonymVersion } : {}),
         ...(clearSynonymRebuildingVersion ? { synonym_rebuilding_version: null } : {})
       };
@@ -3982,10 +4000,10 @@ export class OceanBaseDatasetDataRepository
         return 0;
       }
 
-      const updatePayload: Updateable<DatasetDataDatabase['dataset_datas']> = {
+      const updatePayload: UpdateObject<DatasetDataDatabase, typeof DatasetDataTableName> = {
         index_status: null,
         index_status_is_null: 0,
-        indexes_is_null: 0,
+        indexes_state: DATASET_DATA_INDEXES_STATE.array,
         index_error: null,
         training_index_size: null,
         index_error_msg: null,
@@ -4100,20 +4118,20 @@ export class OceanBaseDatasetDataRepository
       const updateRes = await exec
         .updateTable(DatasetDataTableName)
         .set({
-          q,
-          a,
+          q: sqlOceanBaseUtf8Bin(q),
+          a: sqlOceanBaseUtf8Bin(a),
           update_time: updateTime ?? new Date(),
           update_time_is_null: 0,
           draft_indexes: null,
           index_status: null,
           index_status_is_null: 0,
-          indexes_is_null: 0,
+          indexes_state: DATASET_DATA_INDEXES_STATE.array,
           index_error: null,
           training_index_size: null,
           index_error_msg: null,
           ...(parsedHistory !== undefined
             ? {
-                history: JSON.stringify(parsedHistory),
+                history: sqlOceanBaseJson(JSON.stringify(parsedHistory)),
                 oldest_history_time: computeOldestHistoryTime(parsedHistory)
               }
             : {}),
@@ -4190,8 +4208,8 @@ export class OceanBaseDatasetDataRepository
         .updateTable(DatasetDataIndexTableName)
         .set({
           index_type: nextEntry.type,
-          vector_id: nextEntry.dataId,
-          index_text: nextEntry.text
+          vector_id: sqlOceanBaseUtf8Bin(nextEntry.dataId),
+          index_text: sqlOceanBaseUtf8Bin(nextEntry.text)
         })
         .where('dataset_data_id', '=', normalizedId)
         .where('seq', '=', match.seq)
@@ -4248,6 +4266,13 @@ export class OceanBaseDatasetDataRepository
       ) {
         return 0;
       }
+      // 对齐 Mongo $push：允许历史缺失字段晋升为数组，显式 null 拒绝且零写入。
+      if (parent.indexes_state === DATASET_DATA_INDEXES_STATE.null) {
+        throw new DbError({
+          code: 'DB_OPERATION_FAILED',
+          message: "The field 'indexes' must be an array but is of type null"
+        });
+      }
 
       const nextIndexes = [
         nextEntry,
@@ -4269,7 +4294,11 @@ export class OceanBaseDatasetDataRepository
       });
       await exec
         .updateTable(DatasetDataTableName)
-        .set({ update_time: updateTime ?? new Date(), update_time_is_null: 0, indexes_is_null: 0 })
+        .set({
+          update_time: updateTime ?? new Date(),
+          update_time_is_null: 0,
+          indexes_state: DATASET_DATA_INDEXES_STATE.array
+        })
         .where('_id', '=', normalizedId)
         .executeTakeFirst();
       return 1;
@@ -4294,8 +4323,8 @@ export class OceanBaseDatasetDataRepository
       const locked = await this.lockParentAndIndexes(exec, normalizedId);
       if (locked === null) return 0;
       const { parent, indexes: existingIndexes } = locked;
-      // 对齐 Mongo indexes: { $type: 'array' } 守卫：历史 null 脏行不改时间并返回 0。
-      if (parent.indexes_is_null === 1) {
+      // 对齐 Mongo indexes: { $type: 'array' } 守卫：历史缺失或 null 脏行不改时间并返回 0。
+      if (parent.indexes_state !== DATASET_DATA_INDEXES_STATE.array) {
         return 0;
       }
 

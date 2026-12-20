@@ -3,6 +3,13 @@ import type { ColumnType, Selectable } from 'kysely';
 export const DatasetDataTableName = 'dataset_datas';
 export const DatasetDataIndexTableName = 'dataset_data_indexes';
 
+/** `dataset_datas.indexes_state` 三态编码：无损区分历史缺失、显式 `null` 与数组（含空数组）。 */
+export const DATASET_DATA_INDEXES_STATE = {
+  missing: 0,
+  null: 1,
+  array: 2
+} as const;
+
 export type DatasetDataOceanBaseRow = {
   _id: string;
   team_id: string;
@@ -23,7 +30,7 @@ export type DatasetDataOceanBaseRow = {
   chunk_index: number | null;
   index_status: string | null;
   index_status_is_null: number;
-  indexes_is_null: number;
+  indexes_state: number;
   index_error: number | null;
   index_error_msg: string | null;
   training_index_size: number | null;
@@ -56,7 +63,7 @@ export type DatasetDataDatabase = {
  *
  * - 将 `indexes[]` 热路径数组按 4-Signal 拆出至 ER 子表 `dataset_data_indexes`；
  * - 保留 `oldest_history_time` 标量索引列以加速带时间窗的历史引用与导出查询；
- * - 使用 `update_time_is_null` / `index_status_is_null` / `indexes_is_null` 区分历史显式 `null` 与字段缺失或空数组；
+ * - 使用 `update_time_is_null` / `index_status_is_null` 区分历史显式 `null` 与缺失，`indexes_state`（0=缺失、1=null、2=数组）区分三态；
  * - `q`、`a`、`index_error_msg` 使用 `MEDIUMTEXT` 避免 64KB 截断；显式声明 `utf8mb4_bin` 与 `DATETIME(3)`。
  */
 export const DATASET_DATA_OCEANBASE_DDL = `CREATE TABLE IF NOT EXISTS \`dataset_datas\` (
@@ -79,7 +86,7 @@ export const DATASET_DATA_OCEANBASE_DDL = `CREATE TABLE IF NOT EXISTS \`dataset_
   \`chunk_index\` DOUBLE NULL DEFAULT 0,
   \`index_status\` VARCHAR(64) NULL,
   \`index_status_is_null\` TINYINT(1) NOT NULL DEFAULT 0,
-  \`indexes_is_null\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`indexes_state\` TINYINT NOT NULL DEFAULT 2,
   \`index_error\` TINYINT(1) NULL,
   \`index_error_msg\` MEDIUMTEXT NULL,
   \`training_index_size\` DOUBLE NULL,

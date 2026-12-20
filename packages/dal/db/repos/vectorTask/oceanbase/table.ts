@@ -10,7 +10,7 @@ export type VectorTaskOceanBaseRow = {
   dataset_id: string;
   collection_id: string;
   expired_time: Date;
-  lease_token: string | null;
+  lease_token: Buffer | null;
   write_completed: number | null;
   vector_ids: ColumnType<unknown, string | null, string | null>;
 };
@@ -25,6 +25,7 @@ export type VectorTaskDatabase = {
  * `vector_tasks` 表的 OceanBase（MySQL 兼容模式）原生建表 DDL。
  *
  * - `expired_time` 为发布截止时间或后台下一次领取时间（含 `new Date(0)` 立即删除任务），绝不使用 TTL 自动清理；
+ * - `lease_token` 使用 `VARBINARY(24)` 逐字节精确比对，消除 `PAD SPACE` 尾空格误匹配；
  * - 显式声明 `utf8mb4_bin` 与 `DATETIME(3)`，托管索引统一以 `fg_` 命名（<= 63 ASCII 字节）。
  */
 export const VECTOR_TASK_OCEANBASE_DDL = `CREATE TABLE IF NOT EXISTS \`vector_tasks\` (
@@ -35,7 +36,7 @@ export const VECTOR_TASK_OCEANBASE_DDL = `CREATE TABLE IF NOT EXISTS \`vector_ta
   \`dataset_id\` VARCHAR(24) NOT NULL,
   \`collection_id\` VARCHAR(24) NOT NULL,
   \`expired_time\` DATETIME(3) NOT NULL,
-  \`lease_token\` VARCHAR(24) NULL,
+  \`lease_token\` VARBINARY(24) NULL,
   \`write_completed\` TINYINT(1) NULL,
   \`vector_ids\` JSON NULL,
   PRIMARY KEY (\`_id\`),

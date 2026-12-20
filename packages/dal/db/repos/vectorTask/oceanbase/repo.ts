@@ -1,10 +1,13 @@
-import { sql, type ExpressionBuilder, type Insertable, type SqlBool } from 'kysely';
+import { sql, type ExpressionBuilder, type InsertObject, type SqlBool } from 'kysely';
 import { createEntityId, EntityIdStringSchema } from '@fastgpt/global/common/string/entityId';
 import { DbConfigurationError } from '../../../errors';
 import {
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
   OceanBaseRepositoryBase,
-  parseOceanBaseJsonColumn
+  parseOceanBaseJsonColumn,
+  sqlOceanBaseBinary,
+  sqlOceanBaseJson,
+  sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import type { DbRuntime } from '../../../runtime';
 import type { DbSession } from '../../../types';
@@ -44,11 +47,15 @@ type ClaimCursor = {
   id: string;
 };
 
-/** 结合 `utf8mb4_bin` 等值索引与字节长度精确校验，消除 `PAD SPACE` 尾空格误匹配。 */
-const exactStoreKeyByteLength = (storeKey: string) =>
-  sql<SqlBool>`LENGTH(${sql.ref('store_key')}) = ${Buffer.byteLength(storeKey, 'utf8')}`;
+/** 字节绑定等值匹配（兼容前缀索引并免疫 `NO_BACKSLASH_ESCAPES`）叠加逐字节比较消除 `PAD SPACE` 尾空格误命中。 */
+const exactStoreKeySql = (storeKey: string) =>
+  sql<SqlBool>`(${sql.ref('store_key')} = ${sqlOceanBaseUtf8Bin(storeKey)} AND CAST(${sql.ref('store_key')} AS BINARY) = ${sqlOceanBaseBinary(storeKey)})`;
+
+const decodeLeaseToken = (raw: Buffer | string | null): string | undefined =>
+  raw === null ? undefined : typeof raw === 'string' ? raw : raw.toString('utf8');
 
 const mapRow = (row: VectorTaskSelectableRow): Record<string, unknown> => {
+  const leaseToken = decodeLeaseToken(row.lease_token);
   const base: Record<string, unknown> = {
     _id: row._id,
     storeKey: row.store_key,
@@ -56,7 +63,7 @@ const mapRow = (row: VectorTaskSelectableRow): Record<string, unknown> => {
     datasetId: row.dataset_id,
     collectionId: row.collection_id,
     expiredTime: row.expired_time,
-    ...(row.lease_token !== null ? { leaseToken: row.lease_token } : {})
+    ...(leaseToken !== undefined ? { leaseToken } : {})
   };
   if (row.type === 'deleting') {
     return {
@@ -72,17 +79,19 @@ const mapRow = (row: VectorTaskSelectableRow): Record<string, unknown> => {
   };
 };
 
-const toInsertRow = (task: VectorTask): Insertable<VectorTaskDatabase['vector_tasks']> => ({
+const toInsertRow = (
+  task: VectorTask
+): InsertObject<VectorTaskDatabase, typeof VectorTaskTableName> => ({
   _id: task._id,
   type: task.type,
-  store_key: task.storeKey,
+  store_key: sqlOceanBaseUtf8Bin(task.storeKey),
   team_id: task.teamId,
   dataset_id: task.datasetId,
   collection_id: task.collectionId,
   expired_time: task.expiredTime,
-  lease_token: task.leaseToken ?? null,
+  lease_token: task.leaseToken !== undefined ? Buffer.from(task.leaseToken, 'utf8') : null,
   write_completed: task.type === 'writing' && task.writeCompleted === true ? 1 : null,
-  vector_ids: task.type === 'deleting' ? JSON.stringify(task.vectorIds) : null
+  vector_ids: task.type === 'deleting' ? sqlOceanBaseJson(JSON.stringify(task.vectorIds)) : null
 });
 
 /** VectorTask 仓储的 OceanBase（4.3+ / SeekDB MySQL 兼容模式）Kysely 实现。 */
@@ -182,7 +191,9 @@ export class OceanBaseVectorTaskRepository
     const writeTx = this.prepareWriteTx(tx);
     const filterScope = VectorScopeSchema.parse(scope);
     const normalizedWritingId =
-      writingId !== undefined ? EntityIdStringSchema.parse(writingId) : undefined;
+      writingId !== undefined && writingId !== ''
+        ? EntityIdStringSchema.parse(writingId)
+        : undefined;
     const tasks = this.deletionTasks(filterScope, vectorIds, normalizedWritingId);
     const executor = writeTx.executor;
 
@@ -191,8 +202,7 @@ export class OceanBaseVectorTaskRepository
       const whereScope = (eb: ExpressionBuilder<VectorTaskDatabase, typeof VectorTaskTableName>) =>
         eb.and([
           eb('_id', '=', normalizedWritingId),
-          eb('store_key', '=', filterScope.storeKey),
-          exactStoreKeyByteLength(filterScope.storeKey),
+          exactStoreKeySql(filterScope.storeKey),
           eb('team_id', '=', filterScope.teamId),
           eb('dataset_id', '=', filterScope.datasetId),
           eb('collection_id', '=', filterScope.collectionId),
@@ -210,7 +220,7 @@ export class OceanBaseVectorTaskRepository
                   .updateTable(VectorTaskTableName)
                   .set({
                     type: 'deleting',
-                    vector_ids: JSON.stringify(first.vectorIds),
+                    vector_ids: sqlOceanBaseJson(JSON.stringify(first.vectorIds)),
                     write_completed: null,
                     lease_token: null,
                     expired_time: new Date(0)
@@ -229,7 +239,7 @@ export class OceanBaseVectorTaskRepository
       }
     }
 
-    const extra = writingId !== undefined ? tasks.slice(1) : tasks;
+    const extra = normalizedWritingId !== undefined ? tasks.slice(1) : tasks;
     if (extra.length > 0) {
       await this.insertChunked({ rows: extra.map(toInsertRow), tx });
     }
@@ -254,13 +264,13 @@ export class OceanBaseVectorTaskRepository
       return writeTx.run(async (exec, activeTx) => {
         const now = await this.getServerTime(activeTx);
         const leaseToken = createEntityId();
+        const leaseTokenBytes = Buffer.from(leaseToken, 'utf8');
         const nextExpiredTime = new Date(now.getTime() + LEASE);
         const res = await exec
           .updateTable(VectorTaskTableName)
-          .set({ lease_token: leaseToken, expired_time: nextExpiredTime })
+          .set({ lease_token: leaseTokenBytes, expired_time: nextExpiredTime })
           .where('_id', '=', normalizedId)
-          .where('store_key', '=', storeKey)
-          .where(exactStoreKeyByteLength(storeKey))
+          .where(exactStoreKeySql(storeKey))
           .where('expired_time', '<=', now)
           .executeTakeFirst();
         if (Number(res?.numUpdatedRows ?? 0n) !== 1) {
@@ -278,6 +288,7 @@ export class OceanBaseVectorTaskRepository
     const activeOuterTx = tx!;
     const now = await this.getServerTime(activeOuterTx);
     const leaseToken = createEntityId();
+    const leaseTokenBytes = Buffer.from(leaseToken, 'utf8');
     const nextExpiredTime = new Date(now.getTime() + LEASE);
 
     const claimed = await this.claimOneWithSkipLocked<
@@ -290,8 +301,7 @@ export class OceanBaseVectorTaskRepository
         let query = db
           .selectFrom(VectorTaskTableName)
           .select(['_id', 'expired_time'])
-          .where('store_key', '=', storeKey)
-          .where(exactStoreKeyByteLength(storeKey))
+          .where(exactStoreKeySql(storeKey))
           .where('expired_time', '<=', now);
         if (cursor !== undefined) {
           query = query.where((eb) =>
@@ -313,14 +323,13 @@ export class OceanBaseVectorTaskRepository
           .selectFrom(VectorTaskTableName)
           .select(VECTOR_TASK_SELECT_COLUMNS)
           .where('_id', '=', candidateKey.id)
-          .where('store_key', '=', storeKey)
-          .where(exactStoreKeyByteLength(storeKey))
+          .where(exactStoreKeySql(storeKey))
           .where('expired_time', '<=', now),
       onClaimed: async (lockedFirst, activeTx) => {
         const exec = this.db(activeTx);
         const firstUpdate = await exec
           .updateTable(VectorTaskTableName)
-          .set({ lease_token: leaseToken, expired_time: nextExpiredTime })
+          .set({ lease_token: leaseTokenBytes, expired_time: nextExpiredTime })
           .where('_id', '=', lockedFirst._id)
           .where('expired_time', '<=', now)
           .executeTakeFirst();
@@ -331,7 +340,7 @@ export class OceanBaseVectorTaskRepository
         const first = this.parseRow(
           mapRow({
             ...lockedFirst,
-            lease_token: leaseToken,
+            lease_token: leaseTokenBytes,
             expired_time: nextExpiredTime
           })
         );
@@ -343,8 +352,7 @@ export class OceanBaseVectorTaskRepository
         const peerCandidates = await exec
           .selectFrom(VectorTaskTableName)
           .select('_id')
-          .where('store_key', '=', storeKey)
-          .where(exactStoreKeyByteLength(storeKey))
+          .where(exactStoreKeySql(storeKey))
           .where('team_id', '=', first.teamId)
           .where('dataset_id', '=', first.datasetId)
           .where('collection_id', '=', first.collectionId)
@@ -371,8 +379,7 @@ export class OceanBaseVectorTaskRepository
                 'in',
                 peerCandidates.map((p) => p._id)
               )
-              .where('store_key', '=', storeKey)
-              .where(exactStoreKeyByteLength(storeKey))
+              .where(exactStoreKeySql(storeKey))
               .where('team_id', '=', first.teamId)
               .where('dataset_id', '=', first.datasetId)
               .where('collection_id', '=', first.collectionId)
@@ -387,7 +394,7 @@ export class OceanBaseVectorTaskRepository
         const peerIds = lockedPeers.map((peer) => peer._id);
         const peerUpdate = await exec
           .updateTable(VectorTaskTableName)
-          .set({ lease_token: leaseToken, expired_time: nextExpiredTime })
+          .set({ lease_token: leaseTokenBytes, expired_time: nextExpiredTime })
           .where('_id', 'in', peerIds)
           .where('expired_time', '<=', now)
           .executeTakeFirst();
@@ -401,7 +408,7 @@ export class OceanBaseVectorTaskRepository
             this.parseRow(
               mapRow({
                 ...peer,
-                lease_token: leaseToken,
+                lease_token: leaseTokenBytes,
                 expired_time: nextExpiredTime
               })
             )
@@ -419,8 +426,7 @@ export class OceanBaseVectorTaskRepository
     const row = await executor
       .selectFrom(VectorTaskTableName)
       .select('_id')
-      .where('store_key', '=', parsedScope.storeKey)
-      .where(exactStoreKeyByteLength(parsedScope.storeKey))
+      .where(exactStoreKeySql(parsedScope.storeKey))
       .where('team_id', '=', parsedScope.teamId)
       .where('dataset_id', '=', parsedScope.datasetId)
       .where('collection_id', '=', parsedScope.collectionId)
@@ -439,7 +445,7 @@ export class OceanBaseVectorTaskRepository
     return {
       ids: tasks.map((task) => EntityIdStringSchema.parse(task._id)),
       type: first.type,
-      leaseToken: first.leaseToken,
+      leaseTokenBytes: Buffer.from(first.leaseToken, 'utf8'),
       storeKey: first.storeKey
     };
   }
@@ -460,9 +466,8 @@ export class OceanBaseVectorTaskRepository
           .set({ expired_time: nextExpiredTime })
           .where('_id', 'in', idChunk)
           .where('type', '=', owned.type)
-          .where('lease_token', '=', owned.leaseToken)
-          .where('store_key', '=', owned.storeKey)
-          .where(exactStoreKeyByteLength(owned.storeKey))
+          .where('lease_token', '=', owned.leaseTokenBytes)
+          .where(exactStoreKeySql(owned.storeKey))
           .where(sql<SqlBool>`${sql.ref('expired_time')} > UTC_TIMESTAMP(3)`)
           .executeTakeFirst();
         matchedTotal += Number(res?.numUpdatedRows ?? 0n);
@@ -490,9 +495,8 @@ export class OceanBaseVectorTaskRepository
           .deleteFrom(VectorTaskTableName)
           .where('_id', 'in', idChunk)
           .where('type', '=', owned.type)
-          .where('lease_token', '=', owned.leaseToken)
-          .where('store_key', '=', owned.storeKey)
-          .where(exactStoreKeyByteLength(owned.storeKey))
+          .where('lease_token', '=', owned.leaseTokenBytes)
+          .where(exactStoreKeySql(owned.storeKey))
           .where(sql<SqlBool>`${sql.ref('expired_time')} > UTC_TIMESTAMP(3)`)
           .executeTakeFirst();
         deletedTotal += Number(res?.numDeletedRows ?? 0n);
