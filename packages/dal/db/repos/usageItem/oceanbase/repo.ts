@@ -11,6 +11,7 @@ import {
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
   OceanBaseRepositoryBase,
   sqlBinaryEq,
+  sqlOceanBaseBinary,
   sqlOceanBaseNullableUtf8Bin,
   sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
@@ -214,7 +215,7 @@ export class OceanBaseUsageItemRepository
       // 24-hex ID 保留大小写不敏感匹配，同时用原始字节比较阻止 utf8mb4_bin 的 PAD SPACE 忽略尾空格。
       updateQuery = hasEntityModelId
         ? updateQuery.where(
-            sql<SqlBool>`CAST(LOWER(${sql.ref('model_id')}) AS BINARY) = ${Buffer.from(targetModelId, 'utf8')}`
+            sql<SqlBool>`CAST(LOWER(${sql.ref('model_id')}) AS BINARY) = ${sqlOceanBaseBinary(targetModelId)}`
           )
         : updateQuery.where(sqlBinaryEq('model_id', targetModelId));
     }

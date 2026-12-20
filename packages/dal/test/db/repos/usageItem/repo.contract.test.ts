@@ -14,10 +14,10 @@ import {
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
-  explainCapturedOceanBaseQueries,
   withOceanBaseNoBackslashEscapesInTx,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import { coreMongoCollections } from '@fastgpt/dal/db/repos/registry';
 import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
 import {
@@ -1543,42 +1543,109 @@ describe('UsageItemRepository contract suite', () => {
           expect(keysExplain.usesIndex('usageId_hashed')).toBe(true);
         } else {
           const obDb = getOceanBaseDb();
+          const usageId2 = createEntityId();
           await repo.createMany({
-            items: Array.from({ length: 30 }, (_, idx) => ({
-              teamId: createEntityId(),
-              usageId: createEntityId(),
-              name: `Noise ${idx}`,
-              itemType: UsageItemTypeEnum.training_vector,
-              amount: 1
-            }))
+            items: [
+              ...Array.from({ length: 3 }, (_, idx) => ({
+                teamId,
+                usageId: usageId2,
+                name: `Explain B ${idx}`,
+                itemType: UsageItemTypeEnum.training_vector,
+                amount: idx + 1
+              })),
+              ...Array.from({ length: 40 }, (_, idx) => ({
+                teamId: createEntityId(),
+                usageId: createEntityId(),
+                name: `Noise ${idx}`,
+                itemType: UsageItemTypeEnum.training_vector,
+                amount: 1
+              }))
+            ]
           });
           await sql.raw(`ANALYZE TABLE \`${UsageItemTableName}\``).execute(obDb);
 
-          const explain = (run: () => Promise<unknown>) =>
-            explainCapturedOceanBaseQueries({ db: obDb, run }).then((res) =>
-              res.map((r) => r.plan)
-            );
+          const { captureNonTx, captureRolledBackTx, explainQueries } =
+            createOceanBaseExplainCapture<UsageItemDatabase>({
+              executor: obDb,
+              repoToken: UsageItemRepoToken
+            });
 
-          const [listPlan] = await explain(() =>
-            repo.listByUsageIds({ teamId, usageIds: [usageId] })
+          const assertUsageItemIndex = (entries: Array<{ sql: string; plan: string }>) => {
+            expect(entries.length).toBeGreaterThanOrEqual(1);
+            for (const entry of entries) {
+              expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
+              expect(entry.plan, entry.sql).toContain('fg_usage_items_usage_id');
+            }
+          };
+
+          const listPlans = await explainQueries(
+            await captureNonTx(() => repo.listByUsageIds({ teamId, usageIds: [usageId] }))
           );
-          expect(listPlan).toContain('fg_usage_items_usage_id');
-          const [keysPlan] = await explain(() =>
-            repo.listTrainingKeysByUsageId({ teamId, usageId })
+          expect(listPlans).toHaveLength(1);
+          assertUsageItemIndex(listPlans);
+
+          // 批量预取（多 usageId IN 分支）
+          const batchPrefetchPlans = await explainQueries(
+            await captureNonTx(() => repo.listByUsageIds({ teamId, usageIds: [usageId, usageId2] }))
           );
-          expect(keysPlan).toContain('fg_usage_items_usage_id');
-          const incPlans = await explain(() =>
-            repo.incrementOne({
-              data: {
-                teamId,
-                usageId,
-                itemType: UsageItemTypeEnum.training_vector,
-                amountDelta: 0.5
-              }
+          expect(batchPrefetchPlans).toHaveLength(1);
+          assertUsageItemIndex(batchPrefetchPlans);
+
+          const keysPlans = await explainQueries(
+            await captureNonTx(() => repo.listTrainingKeysByUsageId({ teamId, usageId }))
+          );
+          expect(keysPlans).toHaveLength(1);
+          assertUsageItemIndex(keysPlans);
+
+          const incPlans = await explainQueries(
+            await captureRolledBackTx((tx) =>
+              repo.incrementOne({
+                data: {
+                  teamId,
+                  usageId,
+                  itemType: UsageItemTypeEnum.training_vector,
+                  amountDelta: 0.5
+                },
+                tx
+              })
+            )
+          );
+          assertUsageItemIndex(incPlans);
+
+          const hexModelId = '507f1f77bcf86cd799439088';
+          const bulkIncCaptured = await captureRolledBackTx((tx) =>
+            repo.bulkIncrement({
+              items: [
+                {
+                  teamId,
+                  usageId,
+                  itemType: UsageItemTypeEnum.training_vector,
+                  modelId: 'model\\a',
+                  amountDelta: 0.5
+                },
+                {
+                  teamId,
+                  usageId: usageId2,
+                  itemType: UsageItemTypeEnum.training_vector,
+                  modelId: hexModelId,
+                  amountDelta: 0.5
+                }
+              ],
+              tx
             })
           );
-          expect(incPlans.length).toBeGreaterThanOrEqual(1);
-          expect(incPlans.every((p) => p.includes('fg_usage_items_usage_id'))).toBe(true);
+          expect(bulkIncCaptured).toHaveLength(2);
+          // 两个分支右值均统一复用 sqlOceanBaseBinary（CAST(? AS BINARY) + Buffer）
+          expect(bulkIncCaptured[0]?.sql).toContain(
+            'CAST(`model_id` AS BINARY) = CAST(? AS BINARY)'
+          );
+          expect(bulkIncCaptured[0]?.parameters).toContainEqual(Buffer.from('model\\a', 'utf8'));
+          expect(bulkIncCaptured[1]?.sql).toContain(
+            'CAST(LOWER(`model_id`) AS BINARY) = CAST(? AS BINARY)'
+          );
+          expect(bulkIncCaptured[1]?.parameters).toContainEqual(Buffer.from(hexModelId, 'utf8'));
+          const bulkIncPlans = await explainQueries(bulkIncCaptured);
+          assertUsageItemIndex(bulkIncPlans);
         }
       });
 

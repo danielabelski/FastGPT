@@ -28,12 +28,12 @@ import {
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
-  explainCapturedOceanBaseQueries,
   getCurrentMongoServerTime,
   withOceanBaseNoBackslashEscapesInTx,
   type ContractBackendContext,
   type MongoTestHarness
 } from '@fastgpt/dal/testing';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { StandardSubLevelEnum, SubTypeEnum } from '@fastgpt/global/support/wallet/sub/constants';
 import { CouponTypeEnum } from '@fastgpt/global/support/wallet/sub/coupon/constants';
@@ -869,24 +869,48 @@ describe.each(
       });
       await sql.raw(`ANALYZE TABLE \`${TeamSubCouponTableName}\``).execute(obDb);
 
-      const explain = (run: () => Promise<unknown>) =>
-        explainCapturedOceanBaseQueries({ db: obDb, run }).then((res) => res.map((r) => r.plan));
+      const { captureNonTx, captureRolledBackTx, explainQueries } =
+        createOceanBaseExplainCapture<TeamSubCouponDatabase>({
+          executor: obDb,
+          repoToken: TeamSubCouponRepoToken
+        });
 
-      const [byKeyPlan] = await explain(() => repo.findByKey({ key: 'explain-ob-coupon-1' }));
-      expect(byKeyPlan).toContain('fg_tsc_key');
-      expect(byKeyPlan).not.toContain('TABLE FULL SCAN');
-      const [activePlan] = await explain(() => repo.listActive());
-      expect(activePlan).toContain('fg_tsc_redeemed_expired_id');
-      const [redeemPlan] = await explain(() =>
-        repo.markRedeemedByKey({ key: 'explain-ob-coupon-1', teamId: createEntityId() })
+      const assertPlan = (entries: Array<{ sql: string; plan: string }>, expectedToken: string) => {
+        expect(entries).toHaveLength(1);
+        expect(entries[0]?.plan, entries[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
+        expect(entries[0]?.plan, entries[0]?.sql).toContain(expectedToken);
+      };
+
+      assertPlan(
+        await explainQueries(
+          await captureNonTx(() => repo.findByKey({ key: 'explain-ob-coupon-1' }))
+        ),
+        'fg_tsc_key'
       );
-      expect(redeemPlan).toContain('fg_tsc_key');
-      expect(redeemPlan).not.toContain('TABLE FULL SCAN');
-      const [disablePlan] = await explain(() =>
-        repo.disableByKeys({ keys: ['explain-ob-coupon-2'] })
+      assertPlan(
+        await explainQueries(await captureNonTx(() => repo.listActive())),
+        'fg_tsc_redeemed_expired_id'
       );
-      expect(disablePlan).toContain('fg_tsc_key');
-      expect(disablePlan).not.toContain('TABLE FULL SCAN');
+      assertPlan(
+        await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.markRedeemedByKey({
+              key: 'explain-ob-coupon-1',
+              teamId: createEntityId(),
+              tx
+            })
+          )
+        ),
+        'fg_tsc_key'
+      );
+      assertPlan(
+        await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.disableByKeys({ keys: ['explain-ob-coupon-2'], tx })
+          )
+        ),
+        'fg_tsc_key'
+      );
 
       // 81,921 字节 description 及 129 字符 transactionId 写后回读无截断
       const longCouponKey = `long-desc-${createEntityId()}`;

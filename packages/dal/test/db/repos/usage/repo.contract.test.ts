@@ -21,11 +21,11 @@ import {
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
-  explainCapturedOceanBaseQueries,
   inspectMongoExplainResult,
   withOceanBaseNoBackslashEscapesInTx,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import { coreMongoCollections } from '@fastgpt/dal/db/repos/registry';
 import { UsageRepoToken } from '@fastgpt/dal/db/repos/usage/repo';
 import {
@@ -1891,87 +1891,166 @@ describe.each(backends)('UsageRepository contract ($name)', (backend) => {
     } else {
       const obDb = getOceanBaseDb();
       const otherTeamId = createEntityId();
+      const olderNoiseTime = buildRecentDate(20);
       await repo.createMany({
-        items: Array.from({ length: 20 }, () => ({
-          teamId: otherTeamId,
-          tmbId: createEntityId(),
-          source: UsageSourceEnum.fastgpt,
-          appName: 'Other Team',
-          totalPoints: 1,
-          time: insideTime
-        }))
+        items: [
+          ...Array.from({ length: 20 }, () => ({
+            teamId: otherTeamId,
+            tmbId: createEntityId(),
+            source: UsageSourceEnum.fastgpt,
+            appName: 'Other Team',
+            totalPoints: 1,
+            time: insideTime
+          })),
+          // 注入更早窗口的多租户背景噪声，确保选择性窗口管理聚合走 `fg_usages_time_id` 范围扫描。
+          ...Array.from({ length: 60 }, () => ({
+            teamId: createEntityId(),
+            tmbId: createEntityId(),
+            source: UsageSourceEnum.fastgpt,
+            appName: 'Older Noise',
+            totalPoints: 1,
+            time: olderNoiseTime
+          }))
+        ]
       });
       await sql.raw(`ANALYZE TABLE \`${UsageTableName}\``).execute(obDb);
 
-      const explain = (run: () => Promise<unknown>) =>
-        explainCapturedOceanBaseQueries({ db: obDb, run }).then((res) => res.map((r) => r.plan));
+      const { captureNonTx, captureRolledBackTx, explainQueries } =
+        createOceanBaseExplainCapture<UsageDatabase>({
+          executor: obDb,
+          repoToken: UsageRepoToken
+        });
 
-      const pagePlans = await explain(() =>
-        repo.findTeamPage({
-          teamId,
-          scope: { kind: 'self', tmbId: tmbA },
-          sources: [UsageSourceEnum.api],
-          dateStart: dayStart,
-          dateEnd: dayEnd
-        })
+      const assertNoFullScan = (
+        entries: Array<{ sql: string; plan: string }>,
+        expectedToken?: string
+      ) => {
+        expect(entries.length).toBeGreaterThanOrEqual(1);
+        for (const entry of entries) {
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
+          if (expectedToken !== undefined) {
+            expect(entry.plan, entry.sql).toContain(expectedToken);
+          }
+        }
+      };
+
+      const pagePlans = await explainQueries(
+        await captureNonTx(() =>
+          repo.findTeamPage({
+            teamId,
+            scope: { kind: 'self', tmbId: tmbA },
+            sources: [UsageSourceEnum.api],
+            dateStart: dayStart,
+            dateEnd: dayEnd
+          })
+        )
       );
-      expect(pagePlans.length).toBe(2);
-      expect(pagePlans.every((p) => p.includes('fg_usages_team_'))).toBe(true);
-      const [exportPlan] = await explain(() =>
-        repo.findTeamExportPage({
-          teamId,
-          scope: { kind: 'self', tmbId: tmbA },
-          sources: [UsageSourceEnum.api],
-          dateStart: dayStart,
-          dateEnd: dayEnd,
-          limit: 10
-        })
+      expect(pagePlans).toHaveLength(2);
+      assertNoFullScan(pagePlans, 'fg_usages_team_');
+
+      const exportPage1Plans = await explainQueries(
+        await captureNonTx(() =>
+          repo.findTeamExportPage({
+            teamId,
+            scope: { kind: 'self', tmbId: tmbA },
+            sources: [UsageSourceEnum.api],
+            dateStart: dayStart,
+            dateEnd: dayEnd,
+            limit: 10
+          })
+        )
       );
-      expect(exportPlan).toContain('fg_usages_team_');
-      const [ownerPlan] = await explain(() =>
-        repo.listOwnersByIds({ usageIds: [id1.toHexString()] })
+      expect(exportPage1Plans).toHaveLength(1);
+      assertNoFullScan(exportPage1Plans, 'fg_usages_team_');
+
+      // 真实游标次页查询 EXPLAIN
+      const exportPage2Plans = await explainQueries(
+        await captureNonTx(() =>
+          repo.findTeamExportPage({
+            ...filter,
+            cursor: exportPage1.nextCursor,
+            limit: 2
+          })
+        )
       );
-      expect(ownerPlan).toContain('TABLE');
-      expect(ownerPlan).not.toContain('TABLE FULL SCAN');
-      const [teamDashPlan] = await explain(() =>
-        repo.aggregateTeamDashboardPoints({
-          teamId,
-          scope: { kind: 'self', tmbId: tmbA },
-          sources: [UsageSourceEnum.api],
-          dateStart: dayStart,
-          dateEnd: dayEnd,
-          timezone: 'UTC',
-          granularity: 'day'
-        })
+      expect(exportPage2Plans).toHaveLength(1);
+      assertNoFullScan(exportPage2Plans, 'fg_usages_team_');
+
+      const ownerPlans = await explainQueries(
+        await captureNonTx(() => repo.listOwnersByIds({ usageIds: [id1.toHexString()] }))
       );
-      expect(teamDashPlan).toContain('fg_usages_team_');
-      const [aggPlan] = await explain(() =>
-        repo.aggregateAdminCostPoints({
-          startTime: dayStart,
-          timezone: 'UTC',
-          granularity: 'day'
-        })
+      expect(ownerPlans).toHaveLength(1);
+      assertNoFullScan(ownerPlans, 'TABLE');
+
+      const teamDashPlans = await explainQueries(
+        await captureNonTx(() =>
+          repo.aggregateTeamDashboardPoints({
+            teamId,
+            scope: { kind: 'self', tmbId: tmbA },
+            sources: [UsageSourceEnum.api],
+            dateStart: dayStart,
+            dateEnd: dayEnd,
+            timezone: 'UTC',
+            granularity: 'day'
+          })
+        )
       );
-      expect(aggPlan).toContain('fg_usages_time_id');
-      const [claimPlan] = await explain(() =>
-        repo.claimTrainingBill({
-          teamId,
-          usageId: id1.toHexString(),
-          datasetId: createEntityId(),
-          trainingCollectionId: createEntityId()
-        })
+      expect(teamDashPlans).toHaveLength(1);
+      assertNoFullScan(teamDashPlans, 'fg_usages_team_');
+
+      // 选择性窗口命中 fg_usages_time_id 范围扫描
+      const aggSelectivePlans = await explainQueries(
+        await captureNonTx(() =>
+          repo.aggregateAdminCostPoints({
+            startTime: dayStart,
+            timezone: 'UTC',
+            granularity: 'day'
+          })
+        )
       );
-      expect(claimPlan).toContain('TABLE');
-      expect(claimPlan).not.toContain('TABLE FULL SCAN');
-      const incPlans = await explain(() =>
-        repo.incrementPoints({
-          teamId,
-          usageId: id1.toHexString(),
-          totalPointsDelta: 0
-        })
+      expect(aggSelectivePlans).toHaveLength(1);
+      assertNoFullScan(aggSelectivePlans, 'fg_usages_time_id');
+
+      const claimPlans = await explainQueries(
+        await captureRolledBackTx((tx) =>
+          repo.claimTrainingBill({
+            teamId,
+            usageId: id1.toHexString(),
+            datasetId: createEntityId(),
+            trainingCollectionId: createEntityId(),
+            tx
+          })
+        )
+      );
+      expect(claimPlans.length).toBeGreaterThanOrEqual(1);
+      assertNoFullScan(claimPlans, 'TABLE');
+
+      const incPlans = await explainQueries(
+        await captureRolledBackTx((tx) =>
+          repo.incrementPoints({
+            teamId,
+            usageId: id1.toHexString(),
+            totalPointsDelta: 0,
+            tx
+          })
+        )
       );
       expect(incPlans.length).toBeGreaterThanOrEqual(1);
-      expect(incPlans.every((p) => !p.includes('TABLE FULL SCAN'))).toBe(true);
+      assertNoFullScan(incPlans, 'TABLE');
+
+      const bulkIncPlans = await explainQueries(
+        await captureRolledBackTx((tx) =>
+          repo.bulkIncrementPoints({
+            items: [
+              { teamId, usageId: id1.toHexString(), totalPointsDelta: 1 },
+              { teamId, usageId: id2.toHexString(), totalPointsDelta: 1 }
+            ],
+            tx
+          })
+        )
+      );
+      expect(bulkIncPlans.length).toBeGreaterThanOrEqual(1);
+      assertNoFullScan(bulkIncPlans, 'TABLE');
     }
   });
 
@@ -2885,6 +2964,126 @@ describe.each(backends)('UsageRepository contract ($name)', (backend) => {
     }
   });
 
+  it('matches appName with Unicode case folding (Greek sigma, Turkish dotted I) and special characters identically across list, export, and dashboard', async () => {
+    const repo = injectRepo(UsageRepoToken);
+    const teamId = createEntityId();
+    const tmbId = createEntityId();
+    const sampleTime = buildRecentDate(1, 'T12:00:00.000Z');
+    const dateStart = new Date(sampleTime.getTime() - 60_000);
+    const dateEnd = new Date(sampleTime.getTime() + 60_000);
+
+    const greekUpperId = createEntityId();
+    const greekFinalId = createEntityId();
+    const greekLowerId = createEntityId();
+    const turkishDottedId = createEntityId();
+    const turkishCombiningId = createEntityId();
+    const specialCharsId = createEntityId();
+
+    await repo.createMany({
+      items: [
+        {
+          _id: greekUpperId,
+          teamId,
+          tmbId,
+          source: UsageSourceEnum.fastgpt,
+          appName: 'greek-Σ',
+          totalPoints: 11,
+          time: sampleTime
+        },
+        {
+          _id: greekFinalId,
+          teamId,
+          tmbId,
+          source: UsageSourceEnum.fastgpt,
+          appName: 'greek-ς',
+          totalPoints: 13,
+          time: sampleTime
+        },
+        {
+          _id: greekLowerId,
+          teamId,
+          tmbId,
+          source: UsageSourceEnum.fastgpt,
+          appName: 'greek-σ',
+          totalPoints: 17,
+          time: sampleTime
+        },
+        {
+          _id: turkishDottedId,
+          teamId,
+          tmbId,
+          source: UsageSourceEnum.fastgpt,
+          appName: 'turkish-İ',
+          totalPoints: 41,
+          time: sampleTime
+        },
+        {
+          _id: turkishCombiningId,
+          teamId,
+          tmbId,
+          source: UsageSourceEnum.fastgpt,
+          appName: 'turkish-i\u0307',
+          totalPoints: 53,
+          time: sampleTime
+        },
+        {
+          _id: specialCharsId,
+          teamId,
+          tmbId,
+          source: UsageSourceEnum.fastgpt,
+          appName: 'App.%_!\\End',
+          totalPoints: 7,
+          time: sampleTime
+        }
+      ]
+    });
+
+    const assertAcrossReadPaths = async (
+      projectName: string,
+      expectedIds: string[],
+      expectedPoints: number
+    ) => {
+      const sortedExpectedIds = [...expectedIds].sort().reverse();
+      const page = await repo.findTeamPage({
+        teamId,
+        scope: { kind: 'all' },
+        dateStart,
+        dateEnd,
+        projectName
+      });
+      expect(page.total).toBe(sortedExpectedIds.length);
+      expect(page.list.map((row) => row._id)).toEqual(sortedExpectedIds);
+
+      const exported = await repo.findTeamExportPage({
+        teamId,
+        scope: { kind: 'all' },
+        dateStart,
+        dateEnd,
+        projectName,
+        limit: 10
+      });
+      expect(exported.items.map((row) => row._id)).toEqual(sortedExpectedIds);
+      expect(exported.nextCursor).toBeUndefined();
+
+      const dashboard = await repo.aggregateTeamDashboardPoints({
+        teamId,
+        scope: { kind: 'all' },
+        dateStart,
+        dateEnd,
+        projectName,
+        timezone: 'UTC',
+        granularity: 'day'
+      });
+      const totalDashboardPoints = dashboard.reduce((sum, bucket) => sum + bucket.totalPoints, 0);
+      expect(totalDashboardPoints).toBe(expectedPoints);
+    };
+
+    await assertAcrossReadPaths('greek-Σ', [greekUpperId, greekFinalId, greekLowerId], 41);
+    await assertAcrossReadPaths('turkish-İ', [turkishDottedId], 41);
+    await assertAcrossReadPaths('App.%_!\\End', [specialCharsId], 7);
+    await assertAcrossReadPaths('app.%_!\\end', [specialCharsId], 7);
+  });
+
   it('stores and matches backslash appName losslessly under OceanBase NO_BACKSLASH_ESCAPES', async () => {
     if (ctx.dialect !== 'oceanbase') {
       return;
@@ -2955,6 +3154,29 @@ describe.each(backends)('UsageRepository contract ($name)', (backend) => {
               tx
             });
             expect(exactSingle.list.map((r) => r.appName)).toEqual(['App\\\\1']);
+
+            const exportedSingle = await repo.findTeamExportPage({
+              teamId,
+              scope: { kind: 'all' },
+              dateStart,
+              dateEnd,
+              projectName: 'App\\1',
+              limit: 10,
+              tx
+            });
+            expect(exportedSingle.items.map((r) => r.appName)).toEqual(['App\\1']);
+
+            const dashSingle = await repo.aggregateTeamDashboardPoints({
+              teamId,
+              scope: { kind: 'all' },
+              dateStart,
+              dateEnd,
+              projectName: 'App\\1',
+              timezone: 'UTC',
+              granularity: 'day',
+              tx
+            });
+            expect(dashSingle.reduce((sum, b) => sum + b.totalPoints, 0)).toBe(2);
           }
         });
       },

@@ -30,6 +30,7 @@ import {
 } from '@fastgpt/dal/db/transaction';
 import { EvalItemRepoToken } from '@fastgpt/dal/db/repos/evalItem/repo';
 import { EvaluationRepoToken } from '@fastgpt/dal/db/repos/evaluation/repo';
+import { TeamRepoToken } from '@fastgpt/dal/db/repos/team/repo';
 import { UsageTaskRepoToken } from '@fastgpt/dal/db/repos/usageTask/repo';
 import {
   CreateEvalItemWriteSchema,
@@ -146,7 +147,7 @@ describe('EvalItemRepository OceanBase DDL, L0 SQL & dialect registration', () =
     expect(await repo.getCompletedAverageScore({ evalId })).toBe(0.85);
   });
 
-  it('rejects mixing EvalItem (dual-engine) with UsageTask (mongo-only) in hybrid mode', () => {
+  it('allows mixing EvalItem, Evaluation, and UsageTask (all dual-engine) and rejects Team (mongo-only) in hybrid mode', () => {
     const mockOb = createMockOceanBaseKysely(() => ({ rows: [] }));
     configureDbRuntime({
       dialect: 'oceanbase',
@@ -158,7 +159,11 @@ describe('EvalItemRepository OceanBase DDL, L0 SQL & dialect registration', () =
     });
 
     expect(resolveTransactionDialect([EvalItemRepoToken, EvaluationRepoToken])).toBe('oceanbase');
-    expect(() => resolveTransactionDialect([EvalItemRepoToken, UsageTaskRepoToken])).toThrow(
+    expect(resolveTransactionDialect([EvalItemRepoToken, UsageTaskRepoToken])).toBe('oceanbase');
+    expect(
+      resolveTransactionDialect([EvalItemRepoToken, EvaluationRepoToken, UsageTaskRepoToken])
+    ).toBe('oceanbase');
+    expect(() => resolveTransactionDialect([EvalItemRepoToken, TeamRepoToken])).toThrow(
       DbConfigurationError
     );
   });

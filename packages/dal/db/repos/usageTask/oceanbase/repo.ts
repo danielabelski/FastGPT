@@ -189,7 +189,7 @@ export class OceanBaseUsageTaskRepository
     const row = await executor
       .selectFrom(UsageTaskTableName)
       .select('_id')
-      .where('team_id', '=', teamId)
+      .where('team_id', '=', sqlOceanBaseUtf8Bin(teamId))
       .where(sqlBinaryEq('team_id', teamId))
       .where('status', '=', 'pending')
       .where(notExpiredPredicate())
@@ -246,7 +246,7 @@ export class OceanBaseUsageTaskRepository
     const rows = await executor
       .selectFrom(UsageTaskTableName)
       .select(['_id', 'team_id', 'payload_hash', 'payload_json'])
-      .where('team_id', '=', teamId)
+      .where('team_id', '=', sqlOceanBaseUtf8Bin(teamId))
       .where(sqlBinaryEq('team_id', teamId))
       .where('status', '=', 'pending')
       .where(notExpiredPredicate())
@@ -312,7 +312,7 @@ export class OceanBaseUsageTaskRepository
           blocked_at: sql<Date>`UTC_TIMESTAMP(3)`,
           reason: sqlOceanBaseUtf8Bin(reason)
         })
-        .where('team_id', '=', teamId)
+        .where('team_id', '=', sqlOceanBaseUtf8Bin(teamId))
         .where(sqlBinaryEq('team_id', teamId))
         .where('status', '=', 'pending')
         .where('_id', 'in', chunk)
@@ -358,7 +358,7 @@ export class OceanBaseUsageTaskRepository
           usage_id: usageIdExpr,
           payload_json: null
         })
-        .where('team_id', '=', teamId)
+        .where('team_id', '=', sqlOceanBaseUtf8Bin(teamId))
         .where(sqlBinaryEq('team_id', teamId))
         .where('status', '=', 'pending')
         .where(

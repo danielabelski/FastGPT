@@ -22,11 +22,11 @@ import {
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
-  explainCapturedOceanBaseQueries,
   getCurrentMongoServerTime,
   type ContractBackendContext,
   type MongoTestHarness
 } from '@fastgpt/dal/testing';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import { DiscountCouponTypeEnum } from '@fastgpt/global/support/wallet/sub/discountCoupon/constants';
@@ -481,25 +481,50 @@ describe.each(
       );
       await sql.raw(`ANALYZE TABLE \`${TeamDiscountCouponTableName}\``).execute(obDb);
 
-      const explain = (run: () => Promise<unknown>) =>
-        explainCapturedOceanBaseQueries({ db: obDb, run }).then((res) => res.map((r) => r.plan));
+      const { captureNonTx, captureRolledBackTx, explainQueries } =
+        createOceanBaseExplainCapture<TeamDiscountCouponDatabase>({
+          executor: obDb,
+          repoToken: TeamDiscountCouponRepoToken
+        });
 
-      const [findPlan] = await explain(() => repo.findById({ id: targetId, teamId: targetTeam }));
-      expect(findPlan).toContain('TABLE GET');
-      const [listPlan] = await explain(() => repo.listByTeam({ teamId: targetTeam }));
-      expect(listPlan).toContain('fg_tdc_team_create_id');
-      const [redeemPlan] = await explain(() =>
-        repo.redeemIfActive({ id: targetId, teamId: targetTeam })
+      const assertPlan = (entries: Array<{ sql: string; plan: string }>, expectedToken: string) => {
+        expect(entries).toHaveLength(1);
+        expect(entries[0]?.plan, entries[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
+        expect(entries[0]?.plan, entries[0]?.sql).toContain(expectedToken);
+      };
+
+      assertPlan(
+        await explainQueries(
+          await captureNonTx(() => repo.findById({ id: targetId, teamId: targetTeam }))
+        ),
+        'TABLE GET'
       );
-      expect(redeemPlan).toContain('TABLE');
-      expect(redeemPlan).not.toContain('TABLE FULL SCAN');
-      const [releasePlan] = await explain(() =>
-        repo.releaseUsedById({ id: targetId, teamId: targetTeam })
+      assertPlan(
+        await explainQueries(await captureNonTx(() => repo.listByTeam({ teamId: targetTeam }))),
+        'fg_tdc_team_create_id'
       );
-      expect(releasePlan).toContain('TABLE');
-      expect(releasePlan).not.toContain('TABLE FULL SCAN');
-      const [deletePlan] = await explain(() => repo.deleteByTeam({ teamId: targetTeam }));
-      expect(deletePlan).toContain('fg_tdc_team_create_id');
+      assertPlan(
+        await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.redeemIfActive({ id: targetId, teamId: targetTeam, tx })
+          )
+        ),
+        'TABLE GET'
+      );
+      assertPlan(
+        await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.releaseUsedById({ id: targetId, teamId: targetTeam, tx })
+          )
+        ),
+        'TABLE GET'
+      );
+      assertPlan(
+        await explainQueries(
+          await captureRolledBackTx((tx) => repo.deleteByTeam({ teamId: targetTeam, tx }))
+        ),
+        'fg_tdc_team_create_id'
+      );
     }
   });
 });

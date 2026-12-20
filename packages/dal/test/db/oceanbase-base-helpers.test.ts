@@ -1002,7 +1002,7 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
       .select('_id')
       .where(sqlBinaryEq('code', 'demo \\'))
       .compile();
-    expect(binaryEqSql.sql).toContain('CAST(`code` AS BINARY) = ?');
+    expect(binaryEqSql.sql).toContain('CAST(`code` AS BINARY) = CAST(? AS BINARY)');
     expect(binaryEqSql.parameters).toEqual([Buffer.from('demo \\', 'utf8')]);
 
     const binaryInSql = mockDb
@@ -1010,7 +1010,9 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
       .select('_id')
       .where(sqlBinaryIn('t.code', ['demo', 'demo ']))
       .compile();
-    expect(binaryInSql.sql).toContain('CAST(`t`.`code` AS BINARY) IN (?, ?)');
+    expect(binaryInSql.sql).toContain(
+      'CAST(`t`.`code` AS BINARY) IN (CAST(? AS BINARY), CAST(? AS BINARY))'
+    );
     expect(binaryInSql.parameters).toEqual([
       Buffer.from('demo', 'utf8'),
       Buffer.from('demo ', 'utf8')

@@ -19,12 +19,11 @@ import {
   compareOceanBaseUtf8,
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
   DEFAULT_OCEANBASE_MAX_BIND_PARAMS,
-  escapeOceanBaseLikePattern,
   OceanBaseRepositoryBase,
   parseOceanBaseJsonColumn,
   sqlBitmaskHasAny,
   sqlBitmaskHasNone,
-  sqlLikeWithEscape,
+  sqlCaseInsensitiveContains,
   sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import { clampQueryLimit, clampQueryOffset, PersistedDateSchema } from '../../../parse';
@@ -79,7 +78,7 @@ type ResolvedTeamSqlFilter = {
   sources?: UsageSource[];
   dateStart: Date;
   dateEnd: Date;
-  appNamePattern?: string;
+  appNameKeyword?: string;
 };
 
 type ParsedTimezoneMode =
@@ -114,7 +113,7 @@ const splitTeamFilterByTmbBudget = (
   const overheadParams =
     4 + // team_id, time>=, time<=, 可选 cursor
     (filter.sources?.length ?? 0) +
-    (filter.appNamePattern !== undefined ? 1 : 0) +
+    (filter.appNameKeyword !== undefined ? 1 : 0) +
     extraBoundParams +
     4;
   const maxTmbIdsPerQuery = Math.min(
@@ -303,10 +302,8 @@ export class OceanBaseUsageRepository
       }
     }
 
-    const appNamePattern =
-      projectName !== undefined && projectName.length > 0
-        ? `%${escapeOceanBaseLikePattern(projectName.toLowerCase())}%`
-        : undefined;
+    const appNameKeyword =
+      projectName !== undefined && projectName.length > 0 ? projectName : undefined;
 
     return {
       teamId: normalizedTeamId,
@@ -314,7 +311,7 @@ export class OceanBaseUsageRepository
       ...(uniqueSources !== undefined ? { sources: uniqueSources } : {}),
       dateStart: validDateStart,
       dateEnd: validDateEnd,
-      ...(appNamePattern !== undefined ? { appNamePattern } : {})
+      ...(appNameKeyword !== undefined ? { appNameKeyword } : {})
     };
   }
 
@@ -355,8 +352,8 @@ export class OceanBaseUsageRepository
       );
     }
 
-    if (filter.appNamePattern !== undefined) {
-      q = q.where(sqlLikeWithEscape(sql`LOWER(${sql.ref('app_name')})`, filter.appNamePattern));
+    if (filter.appNameKeyword !== undefined) {
+      q = q.where(sqlCaseInsensitiveContains('app_name', filter.appNameKeyword));
     } else {
       // 对齐 Mongo `appName: { $exists: true }`：允许显式 null，排除历史缺键行。
       q = q.where((eb) =>

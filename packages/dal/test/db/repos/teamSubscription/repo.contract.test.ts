@@ -29,11 +29,11 @@ import {
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
-  explainCapturedOceanBaseQueries,
   inspectMongoExplainResult,
   type ContractBackendContext,
   type MongoTestHarness
 } from '@fastgpt/dal/testing';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import {
   StandardSubLevelEnum,
@@ -1335,6 +1335,180 @@ describe.each(
           .values(batchRows.slice(i, i + 200))
           .execute();
       }
+      // 真实 SeekDB EXPLAIN 验证：在删除 505 条过期样本前完成 ANALYZE TABLE，
+      // 并补充过期标准版与即将到期免费版样本，确保清理与免费到期分支真实命中数据。
+      const explainTeam = createEntityId();
+      const explainId = createEntityId();
+      const freeExplainTeam = createEntityId();
+      const futureExp = new Date(now + 10 * 24 * 3600 * 1000);
+      const expiredCutoff = new Date(now - 60_000);
+      await repo.create({
+        data: {
+          _id: explainId,
+          teamId: explainTeam,
+          type: SubTypeEnum.standard,
+          currentSubLevel: StandardSubLevelEnum.basic,
+          startTime,
+          expiredTime: futureExp,
+          totalPoints: 100,
+          surplusPoints: 100
+        }
+      });
+      await repo.create({
+        data: {
+          teamId: freeExplainTeam,
+          type: SubTypeEnum.standard,
+          currentSubLevel: StandardSubLevelEnum.free,
+          startTime,
+          expiredTime: new Date(now + 2 * 24 * 3600 * 1000),
+          totalPoints: 50,
+          surplusPoints: 50
+        }
+      });
+      await obDb
+        .insertInto(TeamSubscriptionTableName)
+        .values(
+          Array.from({ length: 15 }, () => ({
+            _id: createEntityId(),
+            team_id: createEntityId(),
+            type: SubTypeEnum.standard,
+            current_sub_level: StandardSubLevelEnum.basic,
+            start_time: startTime,
+            expired_time: pastExpire,
+            explicit_null_mask: 0
+          }))
+        )
+        .execute();
+      await sql.raw(`ANALYZE TABLE \`${TeamSubscriptionTableName}\``).execute(obDb);
+
+      const { captureNonTx, captureRolledBackTx, explainQueries } =
+        createOceanBaseExplainCapture<TeamSubscriptionDatabase>({
+          executor: obDb,
+          repoToken: TeamSubscriptionRepoToken
+        });
+
+      const assertNoFullScan = (
+        entries: Array<{ sql: string; plan: string }>,
+        expectedToken?: string
+      ) => {
+        expect(entries.length).toBeGreaterThanOrEqual(1);
+        for (const entry of entries) {
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
+          if (expectedToken !== undefined) {
+            expect(entry.plan, entry.sql).toContain(expectedToken);
+          }
+        }
+      };
+
+      assertNoFullScan(
+        await explainQueries(await captureNonTx(() => repo.findById({ id: explainId }))),
+        'TABLE GET'
+      );
+      assertNoFullScan(
+        await explainQueries(
+          await captureNonTx(() =>
+            repo.findByTeamAndStandardLevel({
+              teamId: explainTeam,
+              level: StandardSubLevelEnum.basic
+            })
+          )
+        ),
+        'fg_tsub_team_'
+      );
+      assertNoFullScan(
+        await explainQueries(await captureNonTx(() => repo.listByTeam({ teamId: explainTeam }))),
+        'fg_tsub_team_'
+      );
+      assertNoFullScan(
+        await explainQueries(
+          await captureNonTx(() =>
+            repo.findAdminPage({ teamId: explainTeam, offset: 0, limit: 10 })
+          )
+        ),
+        'fg_tsub_team_'
+      );
+
+      // 无 teamId 过滤的管理分页（首页与次页）：
+      // - 无过滤 COUNT(*) 允许 SeekDB 走任意 fg_tsub_* 二级索引的覆盖聚合扫描（is_index_back=false）；
+      // - 列表分页必须命中 fg_tsub_start_id 有序扫描（无基础表全扫）。
+      const adminPage1Plans = await explainQueries(
+        await captureNonTx(() => repo.findAdminPage({ offset: 0, limit: 10 }))
+      );
+      const adminPage2Plans = await explainQueries(
+        await captureNonTx(() => repo.findAdminPage({ offset: 10, limit: 10 }))
+      );
+      expect(adminPage1Plans).toHaveLength(2);
+      expect(adminPage2Plans).toHaveLength(2);
+      for (const entry of [...adminPage1Plans, ...adminPage2Plans]) {
+        if (/^\s*select\s+count\(\*\)/i.test(entry.sql)) {
+          expect(entry.plan, entry.sql).toMatch(/team_subscriptions\(fg_tsub_/);
+          expect(entry.plan, entry.sql).toContain('is_index_back=false');
+          expect(entry.plan, entry.sql).toContain('pushdown_aggregation([T_FUN_COUNT(*)])');
+        } else {
+          expect(entry.plan, entry.sql).toContain('fg_tsub_start_id');
+          expect(entry.plan, entry.sql).not.toMatch(/\|TABLE FULL SCAN\|team_subscriptions\|/);
+        }
+      }
+
+      const freeExpPlans = await explainQueries(
+        await captureNonTx(() =>
+          repo.listFreePlansExpiringBetween({
+            minExpiredTime: new Date(now),
+            maxExpiredTime: futureExp
+          })
+        )
+      );
+      expect(freeExpPlans).toHaveLength(1);
+      assertNoFullScan(freeExpPlans, 'fg_tsub_type_exp_lvl');
+
+      const deductPlans = await explainQueries(
+        await captureRolledBackTx((tx) =>
+          repo.incrementEarliestAvailablePoints({
+            teamId: explainTeam,
+            standardPlanIds: [explainId],
+            delta: -1,
+            tx
+          })
+        )
+      );
+      assertNoFullScan(deductPlans, 'fg_tsub_team_');
+
+      // 覆盖两条 LIMIT 清理写路径 EXPLAIN（回滚事务中真实命中已存在过期行）
+      const delTypesPlans = await explainQueries(
+        await captureRolledBackTx((tx) =>
+          repo.deleteExpiredByTypes({ types: [SubTypeEnum.extraPoints], before: expiredCutoff, tx })
+        )
+      );
+      assertNoFullScan(delTypesPlans, 'fg_tsub_type_exp_lvl');
+
+      const delStdLevelsPlans = await explainQueries(
+        await captureRolledBackTx((tx) =>
+          repo.deleteExpiredStandardByLevels({
+            levels: [StandardSubLevelEnum.basic],
+            before: expiredCutoff,
+            tx
+          })
+        )
+      );
+      assertNoFullScan(delStdLevelsPlans, 'fg_tsub_type_exp_lvl');
+
+      const delByTeamPlans = await explainQueries(
+        await captureRolledBackTx((tx) => repo.deleteByTeam({ teamId: explainTeam, tx }))
+      );
+      assertNoFullScan(delByTeamPlans, 'fg_tsub_team_');
+
+      const delByLevelPlans = await explainQueries(
+        await captureRolledBackTx((tx) =>
+          repo.deleteByTeamAndStandardLevel({
+            teamId: explainTeam,
+            level: StandardSubLevelEnum.basic,
+            tx
+          })
+        )
+      );
+      assertNoFullScan(delByLevelPlans, 'fg_tsub_team_');
+
+      // 最后实际执行多批 DELETE ... LIMIT 500 清理验证
       const deleteSpy = vi.spyOn(obDb.getExecutor(), 'executeQuery');
       let deletedTotal = 0;
       try {
@@ -1351,76 +1525,6 @@ describe.each(
         expect(deleteSqls.every((s) => /limit\s+\?/i.test(s))).toBe(true);
       }
       expect(deletedTotal).toBeGreaterThanOrEqual(505);
-
-      // 真实 SeekDB EXPLAIN 验证
-      const explainTeam = createEntityId();
-      const explainId = createEntityId();
-      const futureExp = new Date(now + 10 * 24 * 3600 * 1000);
-      await repo.create({
-        data: {
-          _id: explainId,
-          teamId: explainTeam,
-          type: SubTypeEnum.standard,
-          currentSubLevel: StandardSubLevelEnum.basic,
-          startTime,
-          expiredTime: futureExp,
-          totalPoints: 100,
-          surplusPoints: 100
-        }
-      });
-      await sql.raw(`ANALYZE TABLE \`${TeamSubscriptionTableName}\``).execute(obDb);
-      const explain = (run: () => Promise<unknown>) =>
-        explainCapturedOceanBaseQueries({ db: obDb, run }).then((res) => res.map((r) => r.plan));
-
-      const [byLevelPlan] = await explain(() =>
-        repo.findByTeamAndStandardLevel({
-          teamId: explainTeam,
-          level: StandardSubLevelEnum.basic
-        })
-      );
-      expect(byLevelPlan).toContain('fg_tsub_team_');
-      expect(byLevelPlan).not.toContain('TABLE FULL SCAN');
-      const [teamListPlan] = await explain(() => repo.listByTeam({ teamId: explainTeam }));
-      expect(teamListPlan).toContain('fg_tsub_team_');
-      expect(teamListPlan).not.toContain('TABLE FULL SCAN');
-      const pagePlans = await explain(() =>
-        repo.findAdminPage({ teamId: explainTeam, offset: 0, limit: 10 })
-      );
-      expect(pagePlans.some((p) => p.includes('fg_tsub_team_'))).toBe(true);
-      expect(pagePlans.every((p) => !p.includes('TABLE FULL SCAN'))).toBe(true);
-      const [freeExpPlan] = await explain(() =>
-        repo.listFreePlansExpiringBetween({
-          minExpiredTime: new Date(now),
-          maxExpiredTime: futureExp
-        })
-      );
-      expect(freeExpPlan).toContain('fg_tsub_type_exp_lvl');
-      expect(freeExpPlan).not.toContain('TABLE FULL SCAN');
-      const [deductPlan] = await explain(() =>
-        repo.incrementEarliestAvailablePoints({
-          teamId: explainTeam,
-          standardPlanIds: [explainId],
-          delta: -1
-        })
-      );
-      expect(deductPlan).toContain('fg_tsub_team_');
-      expect(deductPlan).not.toContain('TABLE FULL SCAN');
-
-      // 覆盖两条 LIMIT 清理写路径 EXPLAIN
-      const expiredCutoff = new Date(now - 60_000);
-      const [delTypesPlan] = await explain(() =>
-        repo.deleteExpiredByTypes({ types: [SubTypeEnum.extraPoints], before: expiredCutoff })
-      );
-      expect(delTypesPlan).toContain('fg_tsub_type_exp_lvl');
-      expect(delTypesPlan).not.toContain('TABLE FULL SCAN');
-      const [delStdLevelsPlan] = await explain(() =>
-        repo.deleteExpiredStandardByLevels({
-          levels: [StandardSubLevelEnum.basic],
-          before: expiredCutoff
-        })
-      );
-      expect(delStdLevelsPlan).toContain('fg_tsub_type_exp_lvl');
-      expect(delStdLevelsPlan).not.toContain('TABLE FULL SCAN');
 
       // 5,001 个 standardPlanIds 按预算分片选择全局最早单行扣减（单语句绑定参数 <= 1,500，绝不每片扣一次）
       const largeTeam = createEntityId();

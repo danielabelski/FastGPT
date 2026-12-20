@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import type { CompiledQuery } from 'kysely';
 import { sql, type Kysely } from 'kysely';
 import { Types, type Model } from 'mongoose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -16,16 +15,17 @@ import { UsageRepoToken } from '@fastgpt/dal/db/repos/usage/repo';
 import { UsageItemRepoToken } from '@fastgpt/dal/db/repos/usageItem/repo';
 import { UsageTaskRepoToken } from '@fastgpt/dal/db/repos/usageTask/repo';
 import type { StoredUsage } from '@fastgpt/dal/db/repos/usageTask/repo.type';
+import { getOceanBaseExecutor } from '@fastgpt/dal/db/oceanbase/base';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
 import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
 import {
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
-  explainCapturedOceanBaseQueries,
   withOceanBaseNoBackslashEscapesInTx,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import {
   usageTaskMongoCollection,
   type UsageTaskDoc
@@ -671,10 +671,8 @@ describe('UsageTaskRepository dual-engine contract suite', () => {
         const obDb = getOceanBaseDb();
         await runInTransaction(
           async (tx) => {
-            const executorProto = Object.getPrototypeOf(obDb.getExecutor()) as {
-              executeQuery: (compiled: CompiledQuery) => Promise<unknown>;
-            };
-            const preWriteSpy = vi.spyOn(executorProto, 'executeQuery');
+            const txDb = getOceanBaseExecutor<UsageTaskDatabase>({ datasource: 'main', tx });
+            const preWriteSpy = vi.spyOn(txDb.getExecutor(), 'executeQuery');
             try {
               await expect(repo.block(upperTeamId, ['invalid-id'], 'bad', tx)).rejects.toThrow(
                 ZodError
@@ -703,20 +701,41 @@ describe('UsageTaskRepository dual-engine contract suite', () => {
           { repos: [UsageTaskRepoToken] }
         );
 
-        // 真实 SeekDB EXPLAIN 验证（含读写与过期复用）
+        // 真实 SeekDB EXPLAIN 验证（统一复用 createOceanBaseExplainCapture，覆盖 >100 团队次页、未过期重复登记回查与读写路径）
         await sql.raw(`ANALYZE TABLE \`${UsageTaskTableName}\``).execute(obDb);
-        const explain = (run: () => Promise<unknown>) =>
-          explainCapturedOceanBaseQueries({ db: obDb, includeTransactions: true, run }).then(
-            (res) => res.map((r) => r.plan)
-          );
+        const { captureNonTx, captureRolledBackTx, explainQueries } =
+          createOceanBaseExplainCapture<UsageTaskDatabase>({
+            executor: obDb,
+            repoToken: UsageTaskRepoToken
+          });
 
-        const [pendingTeamsPlan] = await explain(async () => {
-          for await (const _ of repo.pendingTeams()) {
-            break;
+        const assertNoFullScan = (
+          entries: Array<{ sql: string; plan: string }>,
+          expectedToken?: string
+        ) => {
+          expect(entries.length).toBeGreaterThanOrEqual(1);
+          for (const entry of entries) {
+            expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
+            if (expectedToken !== undefined) {
+              expect(entry.plan, entry.sql).toContain(expectedToken);
+            }
           }
-        });
-        expect(pendingTeamsPlan).toContain('fg_usage_task_status_team');
-        // 过期键复用 register（普通 insert 命中 PRIMARY 1062 -> update reset）先在事务外提交，避免池连接更新不可见
+        };
+
+        // 完整消费超过 100 个团队，确保第 2 页 cursor > ? 分支同样完成 EXPLAIN 核验
+        const drainedTeams: string[] = [];
+        const pendingTeamsEntries = await explainQueries(
+          await captureNonTx(async () => {
+            for await (const tid of repo.pendingTeams()) {
+              drainedTeams.push(tid);
+            }
+          })
+        );
+        expect(drainedTeams.length).toBeGreaterThanOrEqual(105);
+        expect(pendingTeamsEntries.length).toBeGreaterThanOrEqual(2);
+        assertNoFullScan(pendingTeamsEntries, 'fg_usage_task_status_team');
+
+        // 准备已过期凭据（验证 INSERT 1062 -> UPDATE 复位）、未过期重复凭据（验证 UPDATE 0 行 -> SELECT 回查）与 pending 阻塞样本
         const reusableEvent = makeAppendEvent({ teamId: expiredTeam });
         expect(await repo.register(reusableEvent)).toBe(true);
         await runInTransaction((tx) => repo.settle(expiredTeam, [reusableEvent], tx), {
@@ -730,30 +749,63 @@ describe('UsageTaskRepository dual-engine contract suite', () => {
         const blockEvent = makeAppendEvent({ teamId: expiredTeam });
         expect(await repo.register(blockEvent)).toBe(true);
 
-        await runInTransaction(
-          async (tx) => {
-            const [hasPendingPlan] = await explain(() => repo.hasPending(expiredTeam, tx));
-            expect(hasPendingPlan).toContain('fg_usage_task_team_status_ctime');
-            const [readBatchPlan] = await explain(() => repo.readBatch(expiredTeam, 10, tx));
-            expect(readBatchPlan).toContain('fg_usage_task_team_status_ctime');
-
-            const registerReusePlans = await explain(() => repo.register(reusableEvent, tx));
-            expect(registerReusePlans.length).toBeGreaterThanOrEqual(2);
-            expect(registerReusePlans.every((p) => !p.includes('TABLE FULL SCAN'))).toBe(true);
-
-            // block / settle 写路径 EXPLAIN（均走主键/范围定位）
-            const settlePlans = await explain(() => repo.settle(expiredTeam, [reusableEvent], tx));
-            expect(settlePlans.length).toBeGreaterThanOrEqual(1);
-            expect(settlePlans.every((p) => !p.includes('TABLE FULL SCAN'))).toBe(true);
-
-            const blockPlans = await explain(() =>
-              repo.block(expiredTeam, [blockEvent.eventId], 'explain-reason', tx)
-            );
-            expect(blockPlans.length).toBeGreaterThanOrEqual(1);
-            expect(blockPlans.every((p) => !p.includes('TABLE FULL SCAN'))).toBe(true);
-          },
-          { repos: [UsageTaskRepoToken] }
+        const hasPendingCaptured = await captureRolledBackTx((tx) =>
+          repo.hasPending(expiredTeam, tx)
         );
+        const hasPendingPlans = await explainQueries(hasPendingCaptured);
+        expect(hasPendingPlans).toHaveLength(1);
+        assertNoFullScan(hasPendingPlans, 'fg_usage_task_team_status_ctime');
+        // 断言 indexed team_id 与精确二进制比较统一走 Buffer 绑定（禁止明文 '=' 与 Buffer 混绑）
+        expect(hasPendingCaptured[0]?.sql).toContain(
+          'CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin'
+        );
+        expect(hasPendingCaptured[0]?.sql).toContain(
+          'CAST(`team_id` AS BINARY) = CAST(? AS BINARY)'
+        );
+        expect(hasPendingCaptured[0]?.parameters[0]).toEqual(Buffer.from(expiredTeam, 'utf8'));
+        expect(hasPendingCaptured[0]?.parameters[1]).toEqual(Buffer.from(expiredTeam, 'utf8'));
+
+        const readBatchCaptured = await captureRolledBackTx((tx) =>
+          repo.readBatch(expiredTeam, 10, tx)
+        );
+        const readBatchPlans = await explainQueries(readBatchCaptured);
+        expect(readBatchPlans).toHaveLength(1);
+        assertNoFullScan(readBatchPlans, 'fg_usage_task_team_status_ctime');
+        expect(readBatchCaptured[0]?.sql).toContain('CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin');
+        expect(readBatchCaptured[0]?.sql).toContain(
+          'CAST(`team_id` AS BINARY) = CAST(? AS BINARY)'
+        );
+
+        const registerReusePlans = await explainQueries(
+          await captureRolledBackTx((tx) => repo.register(reusableEvent, tx))
+        );
+        expect(registerReusePlans).toHaveLength(1);
+        assertNoFullScan(registerReusePlans, 'TABLE');
+
+        // 未过期重复登记触发 INSERT 1062 -> UPDATE 0 行 -> SELECT PRIMARY 回查
+        const registerDuplicatePlans = await explainQueries(
+          await captureRolledBackTx((tx) => repo.register(blockEvent, tx))
+        );
+        expect(registerDuplicatePlans).toHaveLength(2);
+        assertNoFullScan(registerDuplicatePlans, 'TABLE');
+
+        const settleCaptured = await captureRolledBackTx((tx) =>
+          repo.settle(expiredTeam, [blockEvent], tx)
+        );
+        const settlePlans = await explainQueries(settleCaptured);
+        expect(settlePlans).toHaveLength(1);
+        assertNoFullScan(settlePlans, 'TABLE');
+        expect(settleCaptured[0]?.sql).toContain('CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin');
+        expect(settleCaptured[0]?.sql).toContain('CAST(`team_id` AS BINARY) = CAST(? AS BINARY)');
+
+        const blockCaptured = await captureRolledBackTx((tx) =>
+          repo.block(expiredTeam, [blockEvent.eventId], 'explain-reason', tx)
+        );
+        const blockPlans = await explainQueries(blockCaptured);
+        expect(blockPlans).toHaveLength(1);
+        assertNoFullScan(blockPlans, 'TABLE');
+        expect(blockCaptured[0]?.sql).toContain('CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin');
+        expect(blockCaptured[0]?.sql).toContain('CAST(`team_id` AS BINARY) = CAST(? AS BINARY)');
 
         // 81,921 字节 reason 写后回读无截断
         const longReasonTeam = createEntityId();
