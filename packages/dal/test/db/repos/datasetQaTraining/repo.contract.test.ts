@@ -1,17 +1,17 @@
+import { CompiledQuery, sql } from 'kysely';
 import { Types, type Model } from 'mongoose';
 import { ZodError } from 'zod';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import { injectRepo } from '@fastgpt/dal/db/container';
 import { DbConfigurationError, DbUniqueConflictError } from '@fastgpt/dal/db/errors';
-import { closeDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
 import {
-  assertPhase1APureOceanBaseFailClosed,
-  createContractBackends,
-  runPhase1AHybridVerification,
-  type ContractBackendContext
-} from '@fastgpt/dal/testing';
+  DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
+  getOceanBaseExecutor
+} from '@fastgpt/dal/db/oceanbase/base';
+import { getDbRuntime } from '@fastgpt/dal/db/runtime';
+import { createContractBackends, type ContractBackendContext } from '@fastgpt/dal/testing';
 import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
 import { DatasetQaTrainingRepoToken } from '@fastgpt/dal/db/repos/datasetQaTraining/repo';
 import { DatasetQaTrainingDomainReadSchema } from '@fastgpt/dal/db/repos/datasetQaTraining/repo.type';
@@ -20,25 +20,13 @@ import {
   datasetQaTrainingMongoCollection,
   type DatasetQaTrainingMongoDoc
 } from '../../../../db/repos/datasetQaTraining/mongo/schema';
+import {
+  DATASET_QA_TRAINING_OCEANBASE_DDL,
+  DatasetQaTrainingTableName,
+  type DatasetQaTrainingDatabase
+} from '../../../../db/repos/datasetQaTraining/oceanbase/table';
 
-describe('DatasetQaTrainingRepository Phase 1A OceanBase fail-closed guardrail', () => {
-  afterEach(async () => {
-    await closeDbRuntime();
-  });
-
-  it('throws DbConfigurationError when pure OceanBase runtime has no fallbackMongo', async () => {
-    const repo = injectRepo(DatasetQaTrainingRepoToken);
-    await assertPhase1APureOceanBaseFailClosed({
-      invocations: [
-        () => repo.exists({ id: createEntityId() }),
-        () => repo.findById({ id: createEntityId() }),
-        () => repo.list({ teamId: createEntityId() }),
-        () => repo.count({ teamId: createEntityId() })
-      ],
-      expectedMessagePattern: /DatasetQaTrainingRepository/
-    });
-  });
-
+describe('DatasetQaTrainingRepository schema & index invariants', () => {
   it('rejects non-Date persisted timestamps in read schema while normalizing legacy null to undefined (no z.coerce.date)', () => {
     const id = createEntityId();
     const nullDateParsed = DatasetQaTrainingDomainReadSchema.parse({
@@ -96,73 +84,89 @@ describe('DatasetQaTrainingRepository Phase 1A OceanBase fail-closed guardrail',
       }
     ]);
   });
-
-  it('routes to fallbackMongo in hybrid OceanBase mode and rejects OceanBase tx even on empty/invalid inputs', async () => {
-    await runPhase1AHybridVerification({
-      collections: [datasetQaTrainingMongoCollection],
-      verify: async ({ getOceanBaseTxCalls, assertRejectsOceanBaseTx }) => {
-        const repo = injectRepo(DatasetQaTrainingRepoToken);
-        const teamId = createEntityId();
-        const tmbId = createEntityId();
-        const datasetId = createEntityId();
-        const collectionId = createEntityId();
-
-        const created = await runInTransaction(
-          async (mongoTx) =>
-            repo.createMany({
-              items: [{ teamId, tmbId, datasetId, collectionId, q: 'hybrid-qa' }],
-              tx: mongoTx
-            }),
-          { repos: [DatasetQaTrainingRepoToken] }
-        );
-        expect(created).toHaveLength(1);
-        expect(getOceanBaseTxCalls()).toBe(0);
-
-        await assertRejectsOceanBaseTx((obTx) => repo.createMany({ items: [], tx: obTx }));
-        await assertRejectsOceanBaseTx((obTx) => repo.findById({ id: 'invalid-id', tx: obTx }));
-        await assertRejectsOceanBaseTx((obTx) =>
-          repo.findOneEditable({
-            teamId,
-            datasetId,
-            collectionId,
-            taskId: 'invalid-id',
-            includeActive: true,
-            tx: obTx
-          })
-        );
-        await assertRejectsOceanBaseTx((obTx) =>
-          repo.retryMany({
-            teamId,
-            datasetId,
-            collectionId,
-            taskId: 'invalid-id',
-            includeActive: true,
-            edit: { q: 'ignored' },
-            tx: obTx
-          })
-        );
-        await assertRejectsOceanBaseTx((obTx) =>
-          repo.countByCollections({ teamId, datasetId, collectionIds: [], tx: obTx })
-        );
-      }
-    });
-  });
 });
 
 const backends = createContractBackends({
-  mongoCollections: [datasetQaTrainingMongoCollection]
+  mongoCollections: [datasetQaTrainingMongoCollection],
+  oceanBaseTables: [DatasetQaTrainingTableName],
+  oceanBaseDdls: [DATASET_QA_TRAINING_OCEANBASE_DDL]
 });
 
 describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend) => {
   let ctx!: ContractBackendContext;
 
+  const insertLegacyRow = async ({
+    id,
+    teamId,
+    tmbId,
+    datasetId,
+    collectionId,
+    q,
+    chunkIndex,
+    status,
+    errorMsg,
+    createTime,
+    updateTime,
+    includeStatus = true
+  }: {
+    id: string;
+    teamId: string;
+    tmbId: string;
+    datasetId: string;
+    collectionId: string;
+    q: string;
+    chunkIndex: number | null;
+    status?: string | null;
+    errorMsg?: string | null;
+    createTime: Date;
+    updateTime: Date;
+    includeStatus?: boolean;
+  }) => {
+    if (ctx.dialect === 'oceanbase') {
+      await ctx.insertRawRow({
+        table: DatasetQaTrainingTableName,
+        row: {
+          _id: id,
+          team_id: teamId,
+          tmb_id: tmbId,
+          dataset_id: datasetId,
+          collection_id: collectionId,
+          q,
+          chunk_index: chunkIndex,
+          ...(includeStatus ? { status: status ?? null } : { status: null }),
+          ...(errorMsg !== undefined ? { error_msg: errorMsg } : {}),
+          create_time: createTime,
+          update_time: updateTime
+        }
+      });
+      return;
+    }
+
+    await ctx.insertRawRow({
+      table: DatasetQaTrainingCollectionName,
+      row: {
+        _id: new Types.ObjectId(id),
+        teamId: new Types.ObjectId(teamId),
+        tmbId: new Types.ObjectId(tmbId),
+        datasetId: new Types.ObjectId(datasetId),
+        collectionId: new Types.ObjectId(collectionId),
+        q,
+        chunkIndex,
+        ...(includeStatus ? { status: status ?? null } : {}),
+        ...(errorMsg !== undefined ? { errorMsg } : {}),
+        createTime,
+        updateTime
+      }
+    });
+  };
+
   beforeAll(async () => {
     ctx = await backend.setup();
-  }, 60_000);
+  }, 120_000);
 
   afterAll(async () => {
     await backend.teardown();
-  });
+  }, 120_000);
 
   beforeEach(async () => {
     await ctx.clearAll();
@@ -178,8 +182,8 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
 
     const created = await repo.createMany({
       items: [
-        { teamId, tmbId, datasetId, collectionId: colA, q: 'second', chunkIndex: 2 },
-        { teamId, tmbId, datasetId, collectionId: colA, q: 'first', chunkIndex: 1 },
+        { teamId, tmbId, datasetId, collectionId: colA, q: 'second', chunkIndex: 2.5 },
+        { teamId, tmbId, datasetId, collectionId: colA, q: 'first', chunkIndex: 1.25 },
         {
           teamId,
           tmbId,
@@ -202,6 +206,7 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
       sort: 'chunkOrder'
     });
     expect(ordered.map((item) => item.q)).toEqual(['first', 'second']);
+    expect(ordered.map((item) => item.chunkIndex)).toEqual([1.25, 2.5]);
 
     const marked = await repo.markFailed({
       teamId,
@@ -311,7 +316,6 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
       })
     ).rejects.toThrow(DbUniqueConflictError);
 
-    // 单复数 datasetId + datasetIds 与 collectionId + collectionIds 必须取交集，绝不互相静默覆盖
     expect(
       await repo.exists({
         teamId,
@@ -337,25 +341,20 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
     ).toBe(0);
     expect(await repo.count({ teamId, datasetId: datasetA })).toBe(1);
 
-    // 历史 null 字段经 nullishToDefault 安全归一
     const legacyId = createEntityId();
     const now = new Date();
-    await ctx.insertRawRow({
-      table: DatasetQaTrainingCollectionName,
-      row: {
-        _id: new Types.ObjectId(legacyId),
-        teamId: new Types.ObjectId(teamId),
-        tmbId: new Types.ObjectId(tmbId),
-        datasetId: new Types.ObjectId(datasetA),
-        collectionId: new Types.ObjectId(collectionId),
-        q: 'legacy-q',
-        chunkIndex: null,
-        status: null,
-        retryCount: null,
-        errorMsg: null,
-        createTime: now,
-        updateTime: now
-      }
+    await insertLegacyRow({
+      id: legacyId,
+      teamId,
+      tmbId,
+      datasetId: datasetA,
+      collectionId,
+      q: 'legacy-q',
+      chunkIndex: null,
+      status: null,
+      errorMsg: null,
+      createTime: now,
+      updateTime: now
     });
     const loaded = await repo.findById({ id: legacyId });
     expect(loaded).toMatchObject({
@@ -367,28 +366,88 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
     });
   });
 
-  it('validates tx dialect and datasource even when createMany receives an empty batch', async () => {
+  it('validates tx dialect and datasource before empty/invalid early exits on both backends', async () => {
     const repo = injectRepo(DatasetQaTrainingRepoToken);
+    const teamId = createEntityId();
+    const datasetId = createEntityId();
+    const collectionId = createEntityId();
+    const foreignDialect = ctx.dialect === 'mongo' ? 'oceanbase' : 'mongo';
 
     expect(await repo.createMany({ items: [] })).toEqual([]);
 
-    const { session: obSession } = createManagedDbSession({
-      dialect: 'oceanbase',
+    const foreignManaged = createManagedDbSession({
+      dialect: foreignDialect,
       datasource: 'main',
       nativeTx: {}
     });
-    await expect(repo.createMany({ items: [], tx: obSession })).rejects.toThrow(
-      DbConfigurationError
-    );
-
-    const { session: logSession } = createManagedDbSession({
-      dialect: 'mongo',
+    const logManaged = createManagedDbSession({
+      dialect: ctx.dialect,
       datasource: 'log',
       nativeTx: {}
     });
-    await expect(repo.createMany({ items: [], tx: logSession })).rejects.toThrow(
-      /datasource mismatch/i
-    );
+
+    try {
+      for (const badTx of [foreignManaged.session, logManaged.session]) {
+        await expect(repo.createMany({ items: [], tx: badTx })).rejects.toThrow(
+          DbConfigurationError
+        );
+        await expect(repo.findById({ id: 'invalid-id', tx: badTx })).rejects.toThrow(
+          DbConfigurationError
+        );
+        await expect(
+          repo.findOneEditable({
+            teamId,
+            datasetId,
+            collectionId,
+            taskId: 'invalid-id',
+            includeActive: true,
+            tx: badTx
+          })
+        ).rejects.toThrow(DbConfigurationError);
+        await expect(repo.list({ teamId, limit: 0, tx: badTx })).rejects.toThrow(
+          DbConfigurationError
+        );
+        await expect(repo.exists({ teamId: 'invalid', tx: badTx })).rejects.toThrow(
+          DbConfigurationError
+        );
+        await expect(repo.count({ teamId: 'invalid', tx: badTx })).rejects.toThrow(
+          DbConfigurationError
+        );
+        await expect(
+          repo.countByCollections({ teamId, datasetId, collectionIds: [], tx: badTx })
+        ).rejects.toThrow(DbConfigurationError);
+        await expect(
+          repo.markFailed({
+            teamId,
+            datasetId,
+            collectionId,
+            id: 'invalid',
+            errorMsg: 'x',
+            tx: badTx
+          })
+        ).rejects.toThrow(DbConfigurationError);
+        await expect(
+          repo.retryMany({
+            teamId,
+            datasetId,
+            collectionId,
+            taskId: 'invalid-id',
+            includeActive: true,
+            edit: { q: 'ignored' },
+            tx: badTx
+          })
+        ).rejects.toThrow(DbConfigurationError);
+        await expect(repo.deleteOne({ id: 'invalid', tx: badTx })).rejects.toThrow(
+          DbConfigurationError
+        );
+        await expect(repo.deleteMany({ datasetIds: [], tx: badTx })).rejects.toThrow(
+          DbConfigurationError
+        );
+      }
+    } finally {
+      foreignManaged.dispose();
+      logManaged.dispose();
+    }
   });
 
   it('normalizes missing/null status to active, degrades unknown persisted status to unknown, and rejects unknown status on write', async () => {
@@ -403,49 +462,41 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
     const now = new Date();
 
     await Promise.all([
-      ctx.insertRawRow({
-        table: DatasetQaTrainingCollectionName,
-        row: {
-          _id: new Types.ObjectId(missingStatusId),
-          teamId: new Types.ObjectId(teamId),
-          tmbId: new Types.ObjectId(tmbId),
-          datasetId: new Types.ObjectId(datasetId),
-          collectionId: new Types.ObjectId(collectionId),
-          q: 'missing-status',
-          chunkIndex: 0,
-          createTime: now,
-          updateTime: now
-        }
+      insertLegacyRow({
+        id: missingStatusId,
+        teamId,
+        tmbId,
+        datasetId,
+        collectionId,
+        q: 'missing-status',
+        chunkIndex: 0,
+        includeStatus: false,
+        createTime: now,
+        updateTime: now
       }),
-      ctx.insertRawRow({
-        table: DatasetQaTrainingCollectionName,
-        row: {
-          _id: new Types.ObjectId(nullStatusId),
-          teamId: new Types.ObjectId(teamId),
-          tmbId: new Types.ObjectId(tmbId),
-          datasetId: new Types.ObjectId(datasetId),
-          collectionId: new Types.ObjectId(collectionId),
-          q: 'null-status',
-          chunkIndex: 1,
-          status: null,
-          createTime: now,
-          updateTime: now
-        }
+      insertLegacyRow({
+        id: nullStatusId,
+        teamId,
+        tmbId,
+        datasetId,
+        collectionId,
+        q: 'null-status',
+        chunkIndex: 1,
+        status: null,
+        createTime: now,
+        updateTime: now
       }),
-      ctx.insertRawRow({
-        table: DatasetQaTrainingCollectionName,
-        row: {
-          _id: new Types.ObjectId(unknownStatusId),
-          teamId: new Types.ObjectId(teamId),
-          tmbId: new Types.ObjectId(tmbId),
-          datasetId: new Types.ObjectId(datasetId),
-          collectionId: new Types.ObjectId(collectionId),
-          q: 'future-status',
-          chunkIndex: 2,
-          status: 'paused_v2',
-          createTime: now,
-          updateTime: now
-        }
+      insertLegacyRow({
+        id: unknownStatusId,
+        teamId,
+        tmbId,
+        datasetId,
+        collectionId,
+        q: 'future-status',
+        chunkIndex: 2,
+        status: 'paused_v2',
+        createTime: now,
+        updateTime: now
       })
     ]);
 
@@ -459,13 +510,11 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
       [nullStatusId, 'active'],
       [unknownStatusId, UNKNOWN_ENUM_VALUE]
     ]);
-    // 未知状态不可被调度为 active，也不会被统计为 active/error
     expect(await repo.list({ teamId, datasetId, collectionId, status: 'active' })).toEqual([]);
     expect(
       await repo.countByCollections({ teamId, datasetId, collectionIds: [collectionId] })
     ).toEqual([{ _id: collectionId, activeCount: 0, finalErrorCount: 0 }]);
 
-    // 暂停编辑（includeActive=true）放行已知可编辑状态及历史缺省/null，严禁命中或改写未知状态
     const [activeItem, errorItem] = await repo.createMany({
       items: [
         { teamId, tmbId, datasetId, collectionId, q: 'active-q', chunkIndex: 3, status: 'active' },
@@ -537,7 +586,6 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
       });
     }
 
-    // 历史缺省/null、active 与 error 在暂停编辑下均保持可编辑语义
     for (const [taskId, expectedStatus, nextQ] of [
       [missingStatusId, 'active', 'edited-missing'],
       [nullStatusId, 'active', 'edited-null'],
@@ -591,4 +639,149 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
       }
     }
   });
+
+  it('handles CHUNK_SIZE+1 batching, 80KB UTF-8 text, fractional chunkIndex, and excludedCollectionIds scan', async () => {
+    const repo = injectRepo(DatasetQaTrainingRepoToken);
+    const teamId = createEntityId();
+    const tmbId = createEntityId();
+    const datasetId = createEntityId();
+    const total = DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE + 1;
+    const collectionIds = Array.from({ length: total }, () => createEntityId());
+
+    const created = await repo.createMany({
+      items: collectionIds.map((collectionId, idx) => ({
+        teamId,
+        tmbId,
+        datasetId,
+        collectionId,
+        q: idx === 0 ? '中'.repeat(30_000) : `qa-${idx}`,
+        chunkIndex: idx + 0.5,
+        status: idx % 2 === 0 ? 'active' : 'error',
+        ...(idx === 1 ? { errorMsg: 'e'.repeat(80_000) } : {})
+      }))
+    });
+    expect(created).toHaveLength(total);
+    expect((await repo.findById({ id: created[0]!._id }))?.q).toBe('中'.repeat(30_000));
+    expect((await repo.findById({ id: created[1]!._id }))?.errorMsg).toBe('e'.repeat(80_000));
+
+    const counts = await repo.countByCollections({ teamId, datasetId, collectionIds });
+    expect(counts).toHaveLength(total);
+
+    expect(
+      await repo.exists({
+        teamId,
+        datasetId,
+        excludedCollectionIds: collectionIds
+      })
+    ).toBe(false);
+    expect(
+      await repo.exists({
+        teamId,
+        datasetId,
+        excludedCollectionIds: collectionIds.slice(0, total - 1)
+      })
+    ).toBe(true);
+
+    expect(await repo.deleteMany({ teamId, datasetId, collectionIds })).toBe(total);
+    expect(await repo.count({ teamId, datasetId })).toBe(0);
+  }, 60_000);
+
+  it('uses declared OceanBase indexes across all datasetQaTraining queries (EXPLAIN)', async () => {
+    if (ctx.dialect !== 'oceanbase') {
+      return;
+    }
+    const repo = injectRepo(DatasetQaTrainingRepoToken);
+    const obDb = getOceanBaseExecutor<DatasetQaTrainingDatabase>({ datasource: 'main' });
+    const teamId = createEntityId();
+    const tmbId = createEntityId();
+    const datasetId = createEntityId();
+    const collectionId = createEntityId();
+
+    const noiseItems = Array.from({ length: 400 }, (_, i) => ({
+      teamId: i < 380 ? createEntityId() : teamId,
+      tmbId,
+      datasetId: i < 380 ? createEntityId() : datasetId,
+      collectionId: i < 380 ? createEntityId() : collectionId,
+      q: `noise-${i}`,
+      chunkIndex: i,
+      status: i % 2 === 0 ? ('active' as const) : ('error' as const)
+    }));
+    const created = await repo.createMany({ items: noiseItems });
+    const target = created[created.length - 1]!;
+    await sql.raw(`ANALYZE TABLE \`${DatasetQaTrainingTableName}\``).execute(obDb);
+
+    const explainQueries = async (
+      run: () => Promise<unknown>,
+      targetExecutor = obDb.getExecutor()
+    ) => {
+      const spy = vi.spyOn(targetExecutor, 'executeQuery');
+      const captured: CompiledQuery[] = [];
+      try {
+        await run();
+        for (const call of spy.mock.calls) {
+          if (call[0] !== undefined) {
+            captured.push(call[0]);
+          }
+        }
+      } finally {
+        spy.mockRestore();
+      }
+      expect(captured.length).toBeGreaterThan(0);
+      const plans: string[] = [];
+      for (const query of captured) {
+        const res = await obDb.executeQuery<Record<string, unknown>>(
+          CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
+        );
+        const text = JSON.stringify(res.rows);
+        expect(text).not.toContain('TABLE FULL SCAN');
+        plans.push(text);
+      }
+      return plans;
+    };
+
+    await explainQueries(() =>
+      repo.findById({ id: target._id, scope: { teamId, datasetId, collectionId } })
+    );
+    await explainQueries(() =>
+      repo.findOneEditable({
+        teamId,
+        datasetId,
+        collectionId,
+        taskId: target._id,
+        includeActive: true
+      })
+    );
+    await explainQueries(() =>
+      repo.list({
+        teamId,
+        datasetId,
+        collectionId,
+        status: 'active',
+        sort: 'chunkOrder',
+        limit: 20
+      })
+    );
+    await explainQueries(() => repo.exists({ teamId, datasetId, collectionId, status: 'active' }));
+    await explainQueries(() => repo.count({ teamId, datasetId, collectionId, status: 'active' }));
+    await explainQueries(() =>
+      repo.countByCollections({ teamId, datasetId, collectionIds: [collectionId] })
+    );
+    await explainQueries(() =>
+      repo.markFailed({ teamId, datasetId, collectionId, id: target._id, errorMsg: 'x' })
+    );
+    await explainQueries(() =>
+      repo.retryMany({ teamId, datasetId, collectionId, taskId: target._id, includeActive: true })
+    );
+    await explainQueries(() => repo.deleteOne({ id: target._id, teamId, datasetId, collectionId }));
+    await runInTransaction(
+      async (tx) => {
+        const txExecutor = getOceanBaseExecutor<DatasetQaTrainingDatabase>({ tx }).getExecutor();
+        await explainQueries(
+          () => repo.deleteMany({ teamId, datasetId, collectionId, tx }),
+          txExecutor
+        );
+      },
+      { repos: [DatasetQaTrainingRepoToken] }
+    );
+  }, 60_000);
 });

@@ -156,7 +156,7 @@ export class DatasetDataOperation {
     if (tx && commit) throw new Error('tx and commit are mutually exclusive');
     if (commit) return commit(fn, repos);
     if (tx) return fn(tx);
-    return runInTransaction(fn, { repos, timeoutScope: 'commit' });
+    return runInTransaction(fn, { repos });
   }
 
   /**

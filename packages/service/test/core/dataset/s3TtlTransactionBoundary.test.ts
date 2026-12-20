@@ -58,7 +58,12 @@ import { countChatItemDocs } from '@test/utils/chatItemFixture';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
 import { countDatasetDataDocs, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
 
-const s3TtlDdls = coreOceanBaseDdls.filter((ddl) => ddl.includes('s3_ttls'));
+const s3TtlAndDatasetDataDdls = coreOceanBaseDdls.filter(
+  (ddl) =>
+    ddl.includes('`s3_ttls`') ||
+    ddl.includes('`dataset_datas`') ||
+    ddl.includes('`dataset_data_indexes`')
+);
 let sharedObHarness: OceanBaseTestHarness | undefined;
 let sharedObUrl: string | undefined;
 
@@ -117,8 +122,8 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     if (!obUri) return;
     sharedObHarness = await createOceanBaseTestHarness({
       uri: obUri,
-      tables: ['s3_ttls'],
-      ddls: s3TtlDdls
+      tables: ['s3_ttls', 'dataset_datas', 'dataset_data_indexes'],
+      ddls: s3TtlAndDatasetDataDdls
     });
     const row = await sharedObHarness.db
       .selectNoFrom((eb) => eb.fn<string>('DATABASE', []).as('db'))
@@ -264,17 +269,22 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       expect(linkResult.collectionId).toBeTruthy();
       expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
 
-      // 2. 纯文本 virtual 集合：不声明 S3TtlRepoToken，混合模式成功。
-      const textResult = await createCollectionAndInsertData({
-        dataset,
-        rawText: 'plain text content without s3 images',
-        createCollectionParams: {
-          ...baseCollectionParams,
-          type: DatasetCollectionTypeEnum.virtual,
-          name: 'hybrid-plain-text'
-        }
-      });
-      expect(textResult.results.insertLen).toBe(1);
+      // 2. 纯文本 virtual 集合：不声明 S3TtlRepoToken，但 PR OB-20 后 DatasetDataRepoToken 已支持 OceanBase，与 Mongo-only 集合仓储混用须在进回调前 fail-closed。
+      const plainTextFailStart = txCalls.length;
+      await expect(
+        createCollectionAndInsertData({
+          dataset,
+          rawText: 'plain text content without s3 images',
+          createCollectionParams: {
+            ...baseCollectionParams,
+            type: DatasetCollectionTypeEnum.virtual,
+            name: 'hybrid-plain-text'
+          }
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(txCalls.slice(plainTextFailStart)).toHaveLength(1);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.repos).toContain(DatasetDataRepoToken);
       expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
 
       // 3. 携带 S3 fileId 的集合：声明 S3TtlRepoToken，混合模式进回调前失败，零写入。
@@ -319,7 +329,18 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       ).toBe(0);
     });
 
-    // 5. 纯 Mongo 模式下上述 S3 fileId 与分块内嵌图集合均成功落库。
+    // 5. 纯 Mongo 模式下纯文本、S3 fileId 与分块内嵌图集合均成功落库。
+    const plainTextOk = await createCollectionAndInsertData({
+      dataset,
+      rawText: 'plain text content without s3 images',
+      createCollectionParams: {
+        ...baseCollectionParams,
+        type: DatasetCollectionTypeEnum.virtual,
+        name: 'mongo-plain-text-ok'
+      }
+    });
+    expect(plainTextOk.results.insertLen).toBe(1);
+
     const fileOk = await createCollectionAndInsertData({
       dataset,
       createCollectionParams: {
@@ -375,6 +396,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
     const { calls: txCalls } = spyOnRunInTransaction();
 
     await withHybridOceanBaseMongoRuntime(async () => {
+      // PR OB-20 后 DatasetDataRepoToken 与 S3TtlRepoToken 均已支持 OceanBase，混合模式下纯文本与带图均在同一 OceanBase 事务内提交。
       const textIds = await createPendingDatasetData({
         scope,
         data: [{ q: 'text-only chunk' }],
@@ -382,17 +404,30 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       });
       expect(textIds).toHaveLength(1);
       expect(txCalls[0]?.repos).toEqual([DatasetDataRepoToken]);
+      expect(await injectRepo(DatasetDataRepoToken).findById({ id: textIds[0]! })).toMatchObject({
+        q: 'text-only chunk'
+      });
 
-      await expect(
-        createPendingDatasetData({
-          scope,
-          data: [{ q: '', imageId: imageKey }],
-          indexStatus: DatasetDataIndexStageEnum.imageParse
-        })
-      ).rejects.toThrow(DbConfigurationError);
-      expect(txCalls[1]?.callbackRan).toBe(false);
+      const obImageKey = `dataset/${datasetId}/ob-pending-img.png`;
+      await injectRepo(S3TtlRepoToken).create({
+        minioKey: obImageKey,
+        bucketName: S3Buckets.private,
+        expiredTime: new Date(Date.now() + 60_000)
+      });
+      const obImageIds = await createPendingDatasetData({
+        scope,
+        data: [{ q: '', imageId: obImageKey }],
+        indexStatus: DatasetDataIndexStageEnum.imageParse
+      });
+      expect(obImageIds).toHaveLength(1);
       expect(txCalls[1]?.repos).toEqual([DatasetDataRepoToken, S3TtlRepoToken]);
-      expect(await countDatasetDataDocs({ collectionId })).toBe(1);
+      await expect(
+        injectRepo(S3TtlRepoToken).findPendingKeys({
+          bucketName: S3Buckets.private,
+          keys: [obImageKey]
+        })
+      ).resolves.toEqual([]);
+      expect(await countDatasetDataDocs({ collectionId })).toBe(0);
     });
 
     const imageIds = await createPendingDatasetData({

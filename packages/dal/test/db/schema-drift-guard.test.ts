@@ -56,9 +56,7 @@ const PENDING_OCEANBASE_REPOS = new Set([
   'countLimit',
   'dataset',
   'datasetCollection',
-  'datasetData',
   'datasetParseChunk',
-  'datasetQaTraining',
   'datasetTrainingError',
   'evaluationRecovery',
   'image',
@@ -91,8 +89,7 @@ const PENDING_OCEANBASE_REPOS = new Set([
   'usageItem',
   'usageTask',
   'user',
-  'userAccount',
-  'vectorTask'
+  'userAccount'
 ]);
 
 describe('CI schema & registry guardrails (Main OSS)', () => {

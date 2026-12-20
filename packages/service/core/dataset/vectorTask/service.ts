@@ -176,7 +176,7 @@ async function reconcileCollection(tasks: VectorTask[], scope: VectorScope) {
         async (tx) => {
           await repo.publish({ scope, vectorIds, tx });
         },
-        { repos: [VectorTaskRepoToken], timeoutScope: 'commit' }
+        { repos: [VectorTaskRepoToken] }
       );
     }
     const last = ids[ids.length - 1];
@@ -208,8 +208,7 @@ async function processVectorTask(id?: string): Promise<boolean> {
       id !== undefined
         ? await repo.claim({ storeKey, id })
         : await runInTransaction((tx) => repo.claim({ storeKey, tx }), {
-            repos: [VectorTaskRepoToken],
-            timeoutScope: 'commit'
+            repos: [VectorTaskRepoToken]
           });
     const [task] = tasks;
     if (!task) return false;

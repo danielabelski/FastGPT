@@ -55,7 +55,13 @@ vi.mock('@fastgpt/service/common/string/tiktoken', () => ({
   countPromptTokens: vi.fn().mockResolvedValue(10)
 }));
 
-const s3TtlHybridTables = ['s3_ttls', ...HYBRID_AUTH_OCEANBASE_TABLES] as const;
+const s3TtlHybridTables = [
+  's3_ttls',
+  'dataset_datas',
+  'dataset_data_indexes',
+  'vector_tasks',
+  ...HYBRID_AUTH_OCEANBASE_TABLES
+] as const;
 const s3TtlHybridDdls = selectCoreOceanBaseDdls(s3TtlHybridTables);
 let sharedObHarness: OceanBaseTestHarness | undefined;
 let sharedObUrl: string | undefined;
@@ -543,27 +549,51 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
     };
 
     await withHybridOceanBaseMongoRuntime(async () => {
-      // 1. 纯文本自定义索引必须省略 S3TtlRepoToken 并在混合模式下成功写入。
-      const plainIndexRes = await createDatasetDataIndex({
-        data: baseDataItem,
-        type: DatasetDataIndexTypeEnum.custom,
-        text: 'plain custom index',
-        model: embeddingModel
+      // PR OB-20 后 DatasetDataRepoToken 已支持 OceanBase，但 DatasetCollectionRepoToken 仍为 Mongo-only，
+      // 混合模式下在进入事务回调前即 fail-closed 拒绝；仍须验证 S3TtlRepoToken 条件声明。
+      await injectRepo(DatasetDataRepoToken).createMany({
+        items: [
+          {
+            _id: dataId,
+            teamId,
+            tmbId,
+            datasetId,
+            collectionId,
+            q: 'plain initial q',
+            a: '',
+            chunkIndex: 0,
+            indexes: [
+              {
+                type: DatasetDataIndexTypeEnum.default,
+                dataId: 'sys-vec-1',
+                text: 'plain initial q'
+              }
+            ],
+            updateTime: chunkDoc.updateTime
+          }
+        ]
       });
-      expect(plainIndexRes.index.text).toBe('plain custom index');
+
+      // 1. 纯文本自定义索引必须省略 S3TtlRepoToken 并在混合模式回调前因跨引擎事务 fail-closed 拒绝。
+      const plainStart = txCalls.length;
+      await expect(
+        createDatasetDataIndex({
+          data: baseDataItem,
+          type: DatasetDataIndexTypeEnum.custom,
+          text: 'plain custom index',
+          model: embeddingModel
+        })
+      ).rejects.toThrow(DbConfigurationError);
+      expect(txCalls.slice(plainStart)).toHaveLength(1);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
+      expect(txCalls.at(-1)?.repos).toContain(DatasetDataRepoToken);
       expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
-      const afterPlainDoc = await findDatasetDataDocById(dataId);
-      expect(afterPlainDoc?.indexes.some((item) => item.text === 'plain custom index')).toBe(true);
 
       // 2. 含 chunk image 的自定义索引必须声明 S3TtlRepoToken 并在混合模式回调前 fail-closed 拒绝。
       const customImgStart = txCalls.length;
       await expect(
         createDatasetDataIndex({
-          data: {
-            ...baseDataItem,
-            updateTime: afterPlainDoc?.updateTime ?? baseDataItem.updateTime,
-            indexes: afterPlainDoc?.indexes ?? baseDataItem.indexes
-          },
+          data: baseDataItem,
           type: DatasetDataIndexTypeEnum.custom,
           text: `custom img ![img](${chunkImageKey})`,
           model: embeddingModel
@@ -623,17 +653,83 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           a: '',
           model: embeddingModel
         })
-      ).rejects.toThrow('数据已变化，请重试索引更新');
+      ).rejects.toThrow(DbConfigurationError);
+      expect(txCalls.at(-1)?.callbackRan).toBe(false);
       expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
       expect(updateSysSpy).not.toHaveBeenCalled();
       expect(persistSpy).not.toHaveBeenCalled();
-      expect((await findDatasetDataDocById(dataId))?.q).toBe('plain initial q');
 
       persistSpy.mockRestore();
       injectDataRepoSpy.mockRestore();
     });
 
-    // 4. 纯 Mongo 模式下，含 chunk image 的自定义索引可正常写入（ensure registerVectorWrite covered cleanly）。
+    // 4. 纯 Mongo 模式下：纯文本自定义索引成功写入、并发图片索引变更抛出可重试冲突、含 chunk image 自定义索引正常写入。
+    const plainIndexRes = await createDatasetDataIndex({
+      data: baseDataItem,
+      type: DatasetDataIndexTypeEnum.custom,
+      text: 'plain custom index',
+      model: embeddingModel
+    });
+    expect(plainIndexRes.index.text).toBe('plain custom index');
+    expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+    const afterPlainDoc = await findDatasetDataDocById(dataId);
+    expect(afterPlainDoc?.indexes.some((item) => item.text === 'plain custom index')).toBe(true);
+
+    const origInjectRepoMongo = dalContainer.injectRepo;
+    const persistSpyMongo = vi.spyOn(inlineImageEntity, 'persistChunkImageReferences');
+    const updateSysSpyMongo = vi.fn();
+    let injectedConcurrentAdditionMongo = false;
+    const injectDataRepoSpyMongo = vi.spyOn(dalContainer, 'injectRepo').mockImplementation(((
+      token: typeof DatasetDataRepoToken
+    ) => {
+      const repo = origInjectRepoMongo(token);
+      if (token !== DatasetDataRepoToken) return repo;
+      return new Proxy(repo, {
+        get(target, prop, receiver) {
+          if (prop === 'updateSystemIndexesAndContent') {
+            return (...args: Parameters<typeof target.updateSystemIndexesAndContent>) => {
+              updateSysSpyMongo(...args);
+              return target.updateSystemIndexesAndContent(...args);
+            };
+          }
+          if (prop === 'findEditSnapshotById') {
+            return async (args: Parameters<typeof target.findEditSnapshotById>[0]) => {
+              const snapshot = await target.findEditSnapshotById(args);
+              if (!args.tx && !injectedConcurrentAdditionMongo) {
+                injectedConcurrentAdditionMongo = true;
+                await target.prependCustomIndex({
+                  id: dataId,
+                  newIndex: {
+                    type: DatasetDataIndexTypeEnum.custom,
+                    dataId: 'concurrent-chunk-img-vec-mongo',
+                    text: `concurrent ![img](${chunkImageKey})`
+                  },
+                  expectedUpdateTime: snapshot?.updateTime ?? null,
+                  updateTime: new Date('2026-01-01T00:01:00.000Z')
+                });
+              }
+              return snapshot;
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        }
+      });
+    }) as typeof dalContainer.injectRepo);
+    await expect(
+      updateDatasetDataSystemIndexes({
+        dataId,
+        q: 'updated plain q',
+        a: '',
+        model: embeddingModel
+      })
+    ).rejects.toThrow('数据已变化，请重试索引更新');
+    expect(txCalls.at(-1)?.repos).not.toContain(S3TtlRepoToken);
+    expect(updateSysSpyMongo).not.toHaveBeenCalled();
+    expect(persistSpyMongo).not.toHaveBeenCalled();
+    expect((await findDatasetDataDocById(dataId))?.q).toBe('plain initial q');
+    persistSpyMongo.mockRestore();
+    injectDataRepoSpyMongo.mockRestore();
+
     const latestDoc = await findDatasetDataDocById(dataId);
     const mongoIndexRes = await createDatasetDataIndex({
       data: {
