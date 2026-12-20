@@ -2299,7 +2299,9 @@ describe('AppVersionRepository MongoDB legacy upgrade, bidirectional compat, exp
           const result = await obDb.executeQuery<Record<string, unknown>>(
             CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
           );
-          plans.push(JSON.stringify(result.rows));
+          const plan = JSON.stringify(result.rows);
+          expect(plan).not.toMatch(/TABLE FULL SCAN/i);
+          plans.push(plan);
         }
         return plans;
       };
@@ -2370,6 +2372,7 @@ describe('AppVersionRepository MongoDB legacy upgrade, bidirectional compat, exp
         ).rows
       );
       expect(autoSavePlan).toContain('fg_av_autosave_uniq');
+      expect(autoSavePlan).not.toMatch(/TABLE FULL SCAN/i);
 
       const matcherPlans = await explainCaptured(() =>
         repo.findResourcesByIdsAndResourceMatchers({
@@ -2418,7 +2421,9 @@ describe('AppVersionRepository MongoDB legacy upgrade, bidirectional compat, exp
         const result = await obDb.executeQuery<Record<string, unknown>>(
           CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
         );
-        deletePlans.push(JSON.stringify(result.rows));
+        const plan = JSON.stringify(result.rows);
+        expect(plan).not.toMatch(/TABLE FULL SCAN/i);
+        deletePlans.push(plan);
       }
       expect(deletePlans.some((plan) => plan.includes('fg_avr_app_ver'))).toBe(true);
       expect(
