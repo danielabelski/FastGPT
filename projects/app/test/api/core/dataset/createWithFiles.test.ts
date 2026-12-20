@@ -425,7 +425,7 @@ describe('createWithFiles S3-TTL hybrid mode boundary', () => {
     configureDalRuntime({ dialect: 'mongo' });
   }, 60_000);
 
-  it('omits S3TtlRepoToken and succeeds in hybrid mode when files is empty and avatar is static', async () => {
+  it('rejects hybrid mixed-repo createWithFiles before callback when files is empty and avatar is static (500, zero writes)', async () => {
     const {
       members: [owner]
     } = await getFakeUsers(1);

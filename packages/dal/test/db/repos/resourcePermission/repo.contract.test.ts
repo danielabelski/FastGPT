@@ -10,7 +10,11 @@ import {
   DbUniqueConflictError,
   isDbUniqueConflictError
 } from '@fastgpt/dal/db/errors';
-import { getOceanBaseExecutor } from '@fastgpt/dal/db/oceanbase/base';
+import {
+  extractOceanBaseDuplicateKeyName,
+  getOceanBaseExecutor
+} from '@fastgpt/dal/db/oceanbase/base';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
 import {
   ResourcePermissionCollectionName,
@@ -1801,6 +1805,262 @@ describe.each(
       ])
     );
   });
+
+  it('preserves trailing spaces, pure spaces, exact duplicate-key conflicts, and backslashes for legacy model keys', async () => {
+    const teamId = createEntityId();
+    const tmbId = createEntityId();
+    const spaceTmbId = createEntityId();
+    const backslashTmbId = createEntityId();
+
+    const insertLegacyRow = async ({
+      targetTmbId,
+      resourceId,
+      resourceName,
+      permission
+    }: {
+      targetTmbId: string;
+      resourceId?: string;
+      resourceName?: string;
+      permission: number;
+    }) => {
+      if (ctx.dialect === 'oceanbase') {
+        await ctx.insertRawRow({
+          table: ResourcePermissionTableName,
+          row: {
+            _id: createEntityId(),
+            team_id: teamId,
+            resource_type: PerResourceTypeEnum.model,
+            resource_id: Buffer.from(resourceId ?? '', 'utf8'),
+            resource_id_is_null: 0,
+            resource_name: Buffer.from(resourceName ?? '', 'utf8'),
+            collaborator_type: 'tmb',
+            collaborator_id: targetTmbId,
+            permission
+          }
+        });
+        return;
+      }
+
+      await ctx.insertRawRow({
+        table: ResourcePermissionCollectionName,
+        row: {
+          _id: new Types.ObjectId(createEntityId()),
+          teamId: new Types.ObjectId(teamId),
+          tmbId: new Types.ObjectId(targetTmbId),
+          resourceType: PerResourceTypeEnum.model,
+          ...(resourceId !== undefined ? { resourceId } : {}),
+          ...(resourceName !== undefined ? { resourceName } : {}),
+          permission
+        }
+      });
+    };
+
+    // 1. 尾空格区分：legacy resourceName ('key' vs 'key ') 与 legacy resourceId ('model-key' vs 'model-key ') 均可共存
+    await insertLegacyRow({ targetTmbId: tmbId, resourceName: 'key', permission: ReadRoleVal });
+    await insertLegacyRow({ targetTmbId: tmbId, resourceName: 'key ', permission: WriteRoleVal });
+    await insertLegacyRow({
+      targetTmbId: tmbId,
+      resourceId: 'model-key',
+      permission: ReadRoleVal
+    });
+    await insertLegacyRow({
+      targetTmbId: tmbId,
+      resourceId: 'model-key ',
+      permission: ManagePermissionVal
+    });
+
+    const teamModelRows = await repo.findByTeam({
+      teamId,
+      resourceType: PerResourceTypeEnum.model
+    });
+    expect(teamModelRows.filter((row) => row.resourceName !== undefined)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ resourceName: 'key', permission: ReadRoleVal }),
+        expect.objectContaining({ resourceName: 'key ', permission: WriteRoleVal })
+      ])
+    );
+    expect(teamModelRows.find((row) => row.resourceName === 'key')?.resourceId).toBeUndefined();
+    expect(teamModelRows.find((row) => row.resourceName === 'key ')?.resourceId).toBeUndefined();
+
+    const distinctModelIds = await repo.findDistinctResourceIdsByCollaborators({
+      teamId,
+      resourceType: PerResourceTypeEnum.model,
+      tmbId
+    });
+    expect(distinctModelIds.sort()).toEqual(['model-key', 'model-key ']);
+
+    // 2. 纯空格 resourceName = ' ' 不得被 findByTeam 过滤丢失（OCTET_LENGTH > 0）
+    await insertLegacyRow({
+      targetTmbId: spaceTmbId,
+      resourceName: ' ',
+      permission: ReadRoleVal
+    });
+    const spaceRows = await repo.findByTeam({
+      teamId,
+      resourceType: PerResourceTypeEnum.model
+    });
+    const pureSpaceRow = spaceRows.find((row) => row.tmbId === spaceTmbId);
+    expect(pureSpaceRow).toMatchObject({
+      resourceName: ' ',
+      permission: ReadRoleVal
+    });
+    expect(pureSpaceRow?.resourceId).toBeUndefined();
+
+    // 3. 完全相同的历史键触发唯一约束冲突（OB 1062 fg_rp_uniq_res_clb -> DbUniqueConflictError）
+    if (ctx.dialect === 'oceanbase') {
+      const executor = getOceanBaseExecutor<ResourcePermissionDatabase>();
+      let duplicateError: unknown;
+      try {
+        await insertLegacyRow({
+          targetTmbId: tmbId,
+          resourceName: 'key',
+          permission: ManageRoleVal
+        });
+      } catch (error) {
+        duplicateError = error;
+      }
+      expect(duplicateError).toBeDefined();
+      expect(extractOceanBaseDuplicateKeyName(duplicateError)).toBe('fg_rp_uniq_res_clb');
+      expect((duplicateError as { errno?: number }).errno).toBe(1062);
+
+      // 也确认仓储 withUniqueConflict/applyRowMutations 路径将 1062 映射为 DbUniqueConflictError
+      await insertLegacyRow({
+        targetTmbId: spaceTmbId,
+        resourceName: 'key',
+        permission: ReadRoleVal
+      });
+      const seededRows = await executor
+        .selectFrom(ResourcePermissionTableName)
+        .select(['_id'])
+        .where('team_id', '=', teamId)
+        .where('resource_type', '=', PerResourceTypeEnum.model)
+        .where('resource_name', '=', Buffer.from('key', 'utf8'))
+        .where('collaborator_type', '=', 'tmb')
+        .where('collaborator_id', '=', spaceTmbId)
+        .executeTakeFirstOrThrow();
+
+      let mappedConflict: unknown;
+      try {
+        await runInTransaction(
+          async (tx) => {
+            await repo.applyRowMutations({
+              teamId,
+              operations: [{ action: 'reassignTmb', id: seededRows._id, tmbId }],
+              tx
+            });
+          },
+          { repos: [ResourcePermissionRepoToken] }
+        );
+      } catch (error) {
+        mappedConflict = error;
+      }
+      expect(mappedConflict).toBeInstanceOf(DbUniqueConflictError);
+      expect(mappedConflict).toMatchObject({
+        table: ResourcePermissionTableName,
+        constraint: 'fg_rp_uniq_res_clb'
+      });
+
+      // 4. NO_BACKSLASH_ESCAPES 会话内同一连接写/读单反斜杠历史键（finally 还原 sql_mode）
+      await runInTransaction(
+        async (tx) => {
+          const txDb = getOceanBaseExecutor<ResourcePermissionDatabase>({ tx });
+          const modeRow = await sql<{
+            sql_mode: string;
+          }>`SELECT @@SESSION.sql_mode AS sql_mode`.execute(txDb);
+          const originalMode = String(modeRow.rows[0]?.sql_mode ?? '');
+          const nextMode = originalMode.includes('NO_BACKSLASH_ESCAPES')
+            ? originalMode
+            : originalMode.length > 0
+              ? `${originalMode},NO_BACKSLASH_ESCAPES`
+              : 'NO_BACKSLASH_ESCAPES';
+          await sql`SET SESSION sql_mode = ${nextMode}`.execute(txDb);
+          try {
+            await txDb
+              .insertInto(ResourcePermissionTableName)
+              .values([
+                {
+                  _id: createEntityId(),
+                  team_id: teamId,
+                  resource_type: PerResourceTypeEnum.model,
+                  resource_id: Buffer.alloc(0),
+                  resource_id_is_null: 0,
+                  resource_name: Buffer.from('legacy\\model', 'utf8'),
+                  collaborator_type: 'tmb',
+                  collaborator_id: backslashTmbId,
+                  permission: ReadRoleVal
+                },
+                {
+                  _id: createEntityId(),
+                  team_id: teamId,
+                  resource_type: PerResourceTypeEnum.model,
+                  resource_id: Buffer.from('model\\key', 'utf8'),
+                  resource_id_is_null: 0,
+                  resource_name: Buffer.alloc(0),
+                  collaborator_type: 'tmb',
+                  collaborator_id: backslashTmbId,
+                  permission: WriteRoleVal
+                }
+              ])
+              .execute();
+
+            const afterTeamRows = await repo.findByTeam({
+              teamId,
+              resourceType: PerResourceTypeEnum.model,
+              tx
+            });
+            expect(afterTeamRows.find((row) => row.tmbId === backslashTmbId)?.resourceName).toBe(
+              'legacy\\model'
+            );
+            expect(
+              await repo.findDistinctResourceIdsByCollaborators({
+                teamId,
+                resourceType: PerResourceTypeEnum.model,
+                tmbId: backslashTmbId,
+                tx
+              })
+            ).toEqual(['model\\key']);
+          } finally {
+            await sql`SET SESSION sql_mode = ${originalMode}`.execute(txDb);
+          }
+        },
+        { repos: [ResourcePermissionRepoToken] }
+      );
+      return;
+    }
+
+    await expect(
+      insertLegacyRow({
+        targetTmbId: tmbId,
+        resourceName: 'key',
+        permission: ManageRoleVal
+      })
+    ).rejects.toThrow(/E11000/);
+
+    await insertLegacyRow({
+      targetTmbId: backslashTmbId,
+      resourceName: 'legacy\\model',
+      permission: ReadRoleVal
+    });
+    await insertLegacyRow({
+      targetTmbId: backslashTmbId,
+      resourceId: 'model\\key',
+      permission: WriteRoleVal
+    });
+    const mongoTeamRows = await repo.findByTeam({
+      teamId,
+      resourceType: PerResourceTypeEnum.model
+    });
+    expect(mongoTeamRows.find((row) => row.tmbId === backslashTmbId)?.resourceName).toBe(
+      'legacy\\model'
+    );
+    expect(
+      await repo.findDistinctResourceIdsByCollaborators({
+        teamId,
+        resourceType: PerResourceTypeEnum.model,
+        tmbId: backslashTmbId
+      })
+    ).toEqual(['model\\key']);
+  });
 });
 
 describe('ResourcePermissionRepository Mongo-specific behavior, legacy upgrade, and IXSCAN verification', () => {
@@ -2580,13 +2840,13 @@ describe('ResourcePermissionRepository OceanBase DDL, legacy tolerance, conflict
     );
     expect(RESOURCE_PERMISSION_OCEANBASE_DDL).toContain('`_id` VARCHAR(24) NOT NULL');
     expect(RESOURCE_PERMISSION_OCEANBASE_DDL).toContain(
-      "`resource_id` VARCHAR(128) NOT NULL DEFAULT ''"
+      "`resource_id` VARBINARY(512) NOT NULL DEFAULT ''"
     );
     expect(RESOURCE_PERMISSION_OCEANBASE_DDL).toContain(
       '`resource_id_is_null` TINYINT(1) NOT NULL DEFAULT 0'
     );
     expect(RESOURCE_PERMISSION_OCEANBASE_DDL).toContain(
-      "`resource_name` VARCHAR(255) NOT NULL DEFAULT ''"
+      "`resource_name` VARBINARY(1020) NOT NULL DEFAULT ''"
     );
     expect(RESOURCE_PERMISSION_OCEANBASE_DDL).toContain('`permission` BIGINT NOT NULL');
     expect(RESOURCE_PERMISSION_OCEANBASE_DDL).toContain(
@@ -2843,8 +3103,8 @@ describe('ResourcePermissionRepository OceanBase DDL, legacy tolerance, conflict
           _id: createEntityId(),
           team_id: legacyTeamId,
           resource_type: PerResourceTypeEnum.model,
-          resource_id: '',
-          resource_name: 'legacy-gpt-4',
+          resource_id: Buffer.alloc(0),
+          resource_name: Buffer.from('legacy-gpt-4', 'utf8'),
           collaborator_type: 'tmb',
           collaborator_id: legacyTmbId,
           permission: ReadRoleVal
@@ -2856,8 +3116,8 @@ describe('ResourcePermissionRepository OceanBase DDL, legacy tolerance, conflict
           _id: createEntityId(),
           team_id: legacyTeamId,
           resource_type: PerResourceTypeEnum.model,
-          resource_id: 'model-with-manage',
-          resource_name: '',
+          resource_id: Buffer.from('model-with-manage', 'utf8'),
+          resource_name: Buffer.alloc(0),
           collaborator_type: 'tmb',
           collaborator_id: legacyTmbId,
           permission: ManagePermissionVal
@@ -2869,8 +3129,8 @@ describe('ResourcePermissionRepository OceanBase DDL, legacy tolerance, conflict
           _id: createEntityId(),
           team_id: legacyTeamId,
           resource_type: PerResourceTypeEnum.team,
-          resource_id: '',
-          resource_name: '',
+          resource_id: Buffer.alloc(0),
+          resource_name: Buffer.alloc(0),
           collaborator_type: 'invalid_type',
           collaborator_id: corruptTmbId,
           permission: ReadRoleVal
@@ -2882,8 +3142,8 @@ describe('ResourcePermissionRepository OceanBase DDL, legacy tolerance, conflict
           _id: createEntityId(),
           team_id: legacyTeamId,
           resource_type: PerResourceTypeEnum.collection,
-          resource_id: validColId,
-          resource_name: '',
+          resource_id: Buffer.from(validColId, 'utf8'),
+          resource_name: Buffer.alloc(0),
           collaborator_type: 'tmb',
           collaborator_id: pageTmbId,
           permission: ReadRoleVal
@@ -2895,8 +3155,8 @@ describe('ResourcePermissionRepository OceanBase DDL, legacy tolerance, conflict
           _id: createEntityId(),
           team_id: legacyTeamId,
           resource_type: PerResourceTypeEnum.collection,
-          resource_id: 'corrupted-not-entity-id',
-          resource_name: '',
+          resource_id: Buffer.from('corrupted-not-entity-id', 'utf8'),
+          resource_name: Buffer.alloc(0),
           collaborator_type: 'tmb',
           collaborator_id: pageTmbId,
           permission: ReadRoleVal
@@ -2908,8 +3168,8 @@ describe('ResourcePermissionRepository OceanBase DDL, legacy tolerance, conflict
           _id: createEntityId(),
           team_id: legacyTeamId,
           resource_type: PerResourceTypeEnum.collection,
-          resource_id: tailColId,
-          resource_name: '',
+          resource_id: Buffer.from(tailColId, 'utf8'),
+          resource_name: Buffer.alloc(0),
           collaborator_type: 'tmb',
           collaborator_id: pageTmbId,
           permission: ReadRoleVal
@@ -2962,22 +3222,68 @@ describe('ResourcePermissionRepository OceanBase DDL, legacy tolerance, conflict
       expect(page2.items.map((item) => item.resourceId)).toEqual([tailColId]);
       expect(page2.nextCursor).toBeUndefined();
 
-      // 2. 写入多租户噪声数据 + ANALYZE TABLE 并核验核心查询 EXPLAIN 全部命中 fg_rp_* 索引（零 TABLE FULL SCAN）
+      // 2. 写入多租户噪声数据 + ANALYZE TABLE 并用 createOceanBaseExplainCapture 捕获仓储真实 SQL（零 TABLE FULL SCAN）
       const hotTeamId = createEntityId();
       const hotTmbId = createEntityId();
+      const hotAltTmbId = createEntityId();
       const hotGroupId = createEntityId();
+      const hotOrgId = createEntityId();
+      const hotAltOrgId = createEntityId();
       const hotResourceId = createEntityId();
+      const hotSecondResourceId = createEntityId();
+      const hotThirdResourceId = createEntityId();
+      const hotFourthResourceId = createEntityId();
+      const hotOrgResourceId = createEntityId();
+      const hotAppResourceId = createEntityId();
 
       await repo.insertResources({
         teamId: hotTeamId,
         resourceType: PerResourceTypeEnum.collection,
         resources: Array.from({ length: 200 }, (_, i) => ({
-          resourceId: i === 0 ? hotResourceId : createEntityId(),
+          resourceId:
+            i === 0
+              ? hotResourceId
+              : i === 1
+                ? hotSecondResourceId
+                : i === 2
+                  ? hotThirdResourceId
+                  : i === 3
+                    ? hotFourthResourceId
+                    : createEntityId(),
           collaborators: [
             { tmbId: hotTmbId, permission: ReadRoleVal },
             { groupId: hotGroupId, permission: WriteRoleVal }
           ]
         }))
+      });
+      await repo.insertResources({
+        teamId: hotTeamId,
+        resourceType: PerResourceTypeEnum.collection,
+        resources: [
+          {
+            resourceId: hotOrgResourceId,
+            collaborators: [{ orgId: hotOrgId, permission: ReadRoleVal }]
+          }
+        ]
+      });
+      await repo.upsertCollaborator({
+        teamId: hotTeamId,
+        resourceType: PerResourceTypeEnum.team,
+        collaborator: { tmbId: hotTmbId },
+        permission: ReadRoleVal
+      });
+      await repo.insertResources({
+        teamId: hotTeamId,
+        resourceType: PerResourceTypeEnum.app,
+        resources: [
+          {
+            resourceId: hotAppResourceId,
+            collaborators: [
+              { tmbId: hotTmbId, permission: ReadRoleVal },
+              { orgId: hotOrgId, permission: WriteRoleVal }
+            ]
+          }
+        ]
       });
       for (let t = 0; t < 10; t += 1) {
         await repo.insertResources({
@@ -2991,142 +3297,325 @@ describe('ResourcePermissionRepository OceanBase DDL, legacy tolerance, conflict
       }
       await sql`ANALYZE TABLE \`resource_permissions\``.execute(executor);
 
-      const explainPlan = async (statement: ReturnType<typeof sql<Record<string, unknown>>>) => {
-        const res = await statement.execute(executor);
-        return JSON.stringify(res.rows);
-      };
+      const explainCapture = createOceanBaseExplainCapture({
+        executor,
+        repoToken: ResourcePermissionRepoToken
+      });
 
-      const pFindByRes = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN SELECT * FROM \`resource_permissions\`
-        WHERE \`team_id\` = ${hotTeamId} AND \`resource_type\` = 'collection' AND \`resource_id\` = ${hotResourceId}
-      `);
-      expect(pFindByRes).toContain('fg_rp_uniq_res_clb');
-      expect(pFindByRes).not.toContain('TABLE FULL SCAN');
+      const hotAppRows = await repo.findByResource({
+        teamId: hotTeamId,
+        resourceType: PerResourceTypeEnum.app,
+        resourceId: hotAppResourceId
+      });
+      const hotAppTmbRow = hotAppRows.find((row) => row.tmbId === hotTmbId)!;
+      const hotAppOrgRow = hotAppRows.find((row) => row.orgId === hotOrgId)!;
 
-      const pFindPerm = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN SELECT \`_id\`, \`permission\` FROM \`resource_permissions\`
-        WHERE \`team_id\` = ${hotTeamId} AND \`resource_type\` = 'collection' AND \`resource_id\` = ${hotResourceId}
-          AND \`collaborator_type\` = 'tmb' AND \`collaborator_id\` = ${hotTmbId}
-        LIMIT 1
-      `);
-      expect(pFindPerm).toContain('fg_rp_uniq_res_clb');
-      expect(pFindPerm).not.toContain('TABLE FULL SCAN');
+      // 捕获全部真实非事务读查询（含第 1 页与第 2 页真实 _id > afterId 游标分支）
+      const readQueries = await explainCapture.captureNonTx(async () => {
+        expect(
+          await repo.findByResource({
+            teamId: hotTeamId,
+            resourceType: PerResourceTypeEnum.collection,
+            resourceId: hotResourceId
+          })
+        ).toHaveLength(2);
+        expect(
+          await repo.findByResource({
+            teamId: hotTeamId,
+            resourceType: PerResourceTypeEnum.team
+          })
+        ).toHaveLength(1);
+        expect(
+          await repo.findByResourceIds({
+            teamId: hotTeamId,
+            resourceType: PerResourceTypeEnum.collection,
+            resourceIds: [hotResourceId, hotSecondResourceId]
+          })
+        ).toHaveLength(4);
+        expect(
+          await repo.findByResourceIdsAndCollaborators({
+            teamId: hotTeamId,
+            resourceType: PerResourceTypeEnum.collection,
+            resourceIds: [hotResourceId, hotSecondResourceId],
+            collaborators: [{ tmbId: hotTmbId }, { groupId: hotGroupId }]
+          })
+        ).toHaveLength(4);
+        expect(
+          await repo.findByResourceIdsWithAnyPermissionBits({
+            teamId: hotTeamId,
+            resourceType: PerResourceTypeEnum.collection,
+            resourceIds: [hotResourceId, hotSecondResourceId],
+            tmbId: hotTmbId,
+            groupIds: [hotGroupId],
+            orgIds: [hotOrgId],
+            permissionMask: ReadRoleVal
+          })
+        ).toHaveLength(2);
+        expect(
+          await repo.findDistinctResourceIdsWithAnyPermissionBits({
+            teamId: hotTeamId,
+            resourceType: PerResourceTypeEnum.collection,
+            resourceIds: [hotResourceId, hotSecondResourceId],
+            tmbId: hotTmbId,
+            groupIds: [hotGroupId],
+            orgIds: [hotOrgId],
+            permissionMask: ReadRoleVal
+          })
+        ).toHaveLength(2);
+        expect(
+          await repo.findDistinctResourceIdsByCollaborators({
+            teamId: hotTeamId,
+            resourceType: PerResourceTypeEnum.collection,
+            tmbId: hotTmbId,
+            roleMask: ReadRoleVal,
+            bitMatchMode: 'any'
+          })
+        ).toHaveLength(200);
+        expect(
+          (
+            await repo.findByTeam({
+              teamId: hotTeamId,
+              resourceType: PerResourceTypeEnum.collection
+            })
+          ).length
+        ).toBe(401);
+        expect(
+          await repo.findPermission({
+            teamId: hotTeamId,
+            resourceType: PerResourceTypeEnum.collection,
+            resourceId: hotResourceId,
+            collaborator: { tmbId: hotTmbId }
+          })
+        ).toBe(ReadRoleVal);
+        expect(
+          await repo.findByCollaborators({
+            teamId: hotTeamId,
+            resourceType: PerResourceTypeEnum.collection,
+            resourceId: hotResourceId,
+            collaborators: [{ tmbId: hotTmbId }]
+          })
+        ).toHaveLength(1);
+        const explainPage1 = await repo.findCollaboratorResourcePage({
+          teamId: hotTeamId,
+          collaborator: { tmbId: hotTmbId },
+          resourceType: PerResourceTypeEnum.collection,
+          limit: 2
+        });
+        expect(explainPage1.items).toHaveLength(2);
+        expect(explainPage1.nextCursor).toBeDefined();
+        const explainPage2 = await repo.findCollaboratorResourcePage({
+          teamId: hotTeamId,
+          collaborator: { tmbId: hotTmbId },
+          resourceType: PerResourceTypeEnum.collection,
+          afterId: explainPage1.nextCursor,
+          limit: 2
+        });
+        expect(explainPage2.items).toHaveLength(2);
+        expect(
+          await repo.listByTeamAndTmbs({
+            teamId: hotTeamId,
+            tmbIds: [hotTmbId],
+            resourceTypes: [PerResourceTypeEnum.collection],
+            resourceIds: [hotResourceId, hotSecondResourceId]
+          })
+        ).toHaveLength(2);
+        expect(await repo.listOrgRowsByTeam({ teamId: hotTeamId })).toHaveLength(2);
+        expect(
+          await repo.findDistinctTeamIdsByCollaborator({
+            collaborator: { tmbId: hotTmbId },
+            resourceType: PerResourceTypeEnum.collection
+          })
+        ).toEqual([hotTeamId]);
+        expect(
+          await repo.findDistinctTeamIdsByCollaborator({
+            collaborator: { tmbId: hotTmbId },
+            resourceType: PerResourceTypeEnum.collection,
+            resourceIds: [hotResourceId, hotSecondResourceId]
+          })
+        ).toEqual([hotTeamId]);
+      });
 
-      const pFindByIdsBits = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN SELECT \`resource_id\`, \`permission\`, \`collaborator_type\`, \`collaborator_id\`
-        FROM \`resource_permissions\`
-        WHERE \`resource_type\` = 'collection' AND \`team_id\` = ${hotTeamId}
-          AND \`resource_id\` IN (${hotResourceId}, ${validColId})
-          AND ((\`collaborator_type\` = 'tmb' AND \`collaborator_id\` = ${hotTmbId})
-            OR (\`collaborator_type\` = 'group' AND \`collaborator_id\` = ${hotGroupId}))
-          AND (\`permission\` & ${ReadRoleVal}) != 0
-      `);
-      expect(pFindByIdsBits).toContain('fg_rp_uniq_res_clb');
-      expect(pFindByIdsBits).not.toContain('TABLE FULL SCAN');
+      expect(readQueries.some((q) => q.sql.includes('`_id` >'))).toBe(true);
+      expect(readQueries.some((q) => q.sql.includes('OCTET_LENGTH(`resource_name`) > 0'))).toBe(
+        true
+      );
 
-      const pDistinctByClb = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN SELECT DISTINCT \`resource_id\` FROM \`resource_permissions\`
-        WHERE \`team_id\` = ${hotTeamId} AND \`collaborator_type\` = 'tmb' AND \`collaborator_id\` = ${hotTmbId}
-          AND \`resource_type\` = 'collection' AND \`resource_id\` != ''
-          AND (\`permission\` & ${ReadRoleVal}) != 0
-      `);
-      expect(pDistinctByClb).toMatch(/fg_rp_(?:team_clb_type_id|uniq_res_clb)/);
-      expect(pDistinctByClb).not.toContain('TABLE FULL SCAN');
+      // 捕获回滚事务内的全部真实 UPDATE / DELETE SQL（命中真实数据行，完成后由哨兵自动回滚）
+      const writeQueries = await explainCapture.captureRolledBackTx(async (tx) => {
+        await repo.patchResources({
+          teamId: hotTeamId,
+          resourceType: PerResourceTypeEnum.collection,
+          patches: [
+            {
+              resourceId: hotResourceId,
+              collaborator: { tmbId: hotTmbId },
+              action: 'update',
+              permission: ReadRoleVal | WriteRoleVal
+            },
+            {
+              resourceId: hotResourceId,
+              collaborator: { groupId: hotGroupId },
+              action: 'delete'
+            }
+          ],
+          tx
+        });
+        await repo.patchResources({
+          teamId: hotTeamId,
+          resourceType: PerResourceTypeEnum.collection,
+          patches: [
+            {
+              resourceId: hotSecondResourceId,
+              collaborator: { tmbId: hotTmbId },
+              action: 'update',
+              permission: ManagePermissionVal
+            },
+            {
+              resourceId: hotThirdResourceId,
+              collaborator: { tmbId: hotTmbId },
+              action: 'update',
+              permission: ManagePermissionVal
+            },
+            {
+              resourceId: hotSecondResourceId,
+              collaborator: { groupId: hotGroupId },
+              action: 'delete'
+            },
+            {
+              resourceId: hotThirdResourceId,
+              collaborator: { groupId: hotGroupId },
+              action: 'delete'
+            }
+          ],
+          tx
+        });
+        await repo.applyRowMutations({
+          teamId: hotTeamId,
+          operations: [
+            {
+              action: 'updatePermission',
+              id: hotAppTmbRow._id,
+              permission: ReadRoleVal | WriteRoleVal
+            },
+            {
+              action: 'reassignTmb',
+              id: hotAppTmbRow._id,
+              tmbId: hotAltTmbId,
+              permission: ManagePermissionVal
+            },
+            {
+              action: 'reassignOrg',
+              id: hotAppOrgRow._id,
+              orgId: hotAltOrgId
+            },
+            {
+              action: 'delete',
+              id: hotAppOrgRow._id
+            }
+          ],
+          tx
+        });
+        await repo.replaceResource({
+          teamId: hotTeamId,
+          resourceType: PerResourceTypeEnum.collection,
+          resourceId: hotFourthResourceId,
+          collaborators: [{ tmbId: hotTmbId, permission: ReadRoleVal }],
+          tx
+        });
+        await repo.replaceResources({
+          teamId: hotTeamId,
+          resourceType: PerResourceTypeEnum.collection,
+          resources: [
+            {
+              resourceId: hotFourthResourceId,
+              collaborators: [{ tmbId: hotTmbId, permission: WriteRoleVal }]
+            }
+          ],
+          tx
+        });
+        await repo.replaceTeam({
+          teamId: hotTeamId,
+          collaborators: [{ tmbId: hotTmbId, permission: WriteRoleVal }],
+          tx
+        });
+        await repo.deleteByResource({
+          teamId: hotTeamId,
+          resourceType: PerResourceTypeEnum.collection,
+          resourceId: hotResourceId,
+          tx
+        });
+        await repo.deleteByResources({
+          teamId: hotTeamId,
+          resourceType: PerResourceTypeEnum.collection,
+          resourceIds: [hotSecondResourceId, hotThirdResourceId],
+          tx
+        });
+        await repo.deleteByResourceIdsForTeams({
+          teamIds: [hotTeamId],
+          resourceType: PerResourceTypeEnum.collection,
+          resourceIds: [hotFourthResourceId],
+          tx
+        });
+        await repo.deleteByResourceIdsAcrossTeams({
+          resourceType: PerResourceTypeEnum.collection,
+          resourceIds: [hotOrgResourceId],
+          tx
+        });
+        await repo.deleteCollaborator({
+          collaborator: { tmbId: hotTmbId },
+          tx
+        });
+        await repo.deleteCollaborator({
+          teamId: hotTeamId,
+          collaborator: { tmbId: hotAltTmbId },
+          excludeResourceType: [PerResourceTypeEnum.team],
+          resourceIds: [hotAppResourceId],
+          tx
+        });
+        await repo.deleteByTeam({
+          teamId: hotTeamId,
+          tx
+        });
+      });
 
-      const pPage = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN SELECT \`_id\`, \`resource_id\` FROM \`resource_permissions\`
-        WHERE \`team_id\` = ${hotTeamId} AND \`collaborator_type\` = 'tmb' AND \`collaborator_id\` = ${hotTmbId}
-          AND \`resource_type\` = 'collection' AND \`resource_id\` != ''
-        ORDER BY \`_id\` ASC LIMIT 21
-      `);
-      expect(pPage).toContain('fg_rp_team_clb_type_id');
-      expect(pPage).not.toContain('TABLE FULL SCAN');
+      const readPlans = await explainCapture.explainQueries(readQueries);
+      const writePlans = await explainCapture.explainQueries(writeQueries);
+      expect(readPlans.length).toBeGreaterThanOrEqual(16);
+      expect(writePlans.some((entry) => /^\s*update\b/i.test(entry.sql))).toBe(true);
+      expect(writePlans.some((entry) => /^\s*delete\b/i.test(entry.sql))).toBe(true);
 
-      const pCrossTeam = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN SELECT DISTINCT \`team_id\` FROM \`resource_permissions\`
-        WHERE \`collaborator_type\` = 'tmb' AND \`collaborator_id\` = ${hotTmbId} AND \`resource_type\` = 'collection'
-      `);
-      expect(pCrossTeam).toContain('fg_rp_clb_type_res_team');
-      expect(pCrossTeam).not.toContain('TABLE FULL SCAN');
+      const allPlans = [...readPlans, ...writePlans];
+      expect(allPlans.length).toBeGreaterThanOrEqual(30);
+      for (const entry of allPlans) {
+        expect(
+          entry.plan,
+          `Unexpected TABLE FULL SCAN for SQL:\n${entry.sql}\n${entry.plan}`
+        ).not.toMatch(/TABLE FULL SCAN/i);
+        expect(
+          entry.plan,
+          `Expected PRIMARY (range_key([resource_permissions._id])) or fg_rp_* index for SQL:\n${entry.sql}\n${entry.plan}`
+        ).toMatch(
+          /(?:range_key\(\[resource_permissions\._id\]\)|fg_rp_(?:uniq_res_clb|team_clb_type_id|clb_type_res_team|type_res))/
+        );
+      }
 
-      const pAcrossTeamsDel = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN DELETE FROM \`resource_permissions\`
-        WHERE \`resource_type\` = 'collection' AND \`resource_id\` = ${hotResourceId}
-      `);
-      expect(pAcrossTeamsDel).toContain('fg_rp_type_res');
-      expect(pAcrossTeamsDel).not.toContain('TABLE FULL SCAN');
-
-      const pFindByTeam = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN SELECT \`_id\`, \`team_id\`, \`resource_type\`, \`resource_id\`, \`resource_id_is_null\`, \`resource_name\`, \`collaborator_type\`, \`collaborator_id\`, \`permission\`
-        FROM \`resource_permissions\`
-        WHERE \`team_id\` = ${hotTeamId} AND \`resource_type\` = 'collection'
-          AND (\`resource_id\` != '' OR \`resource_id_is_null\` = 1 OR \`resource_name\` != '')
-      `);
-      expect(pFindByTeam).toContain('fg_rp_uniq_res_clb');
-      expect(pFindByTeam).not.toContain('TABLE FULL SCAN');
-
-      const pFindByResIds = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN SELECT \`_id\`, \`team_id\`, \`resource_type\`, \`resource_id\`, \`resource_id_is_null\`, \`resource_name\`, \`collaborator_type\`, \`collaborator_id\`, \`permission\`
-        FROM \`resource_permissions\`
-        WHERE \`team_id\` = ${hotTeamId} AND \`resource_type\` = 'collection'
-          AND \`resource_id\` IN (${hotResourceId}, ${validColId})
-      `);
-      expect(pFindByResIds).toContain('fg_rp_uniq_res_clb');
-      expect(pFindByResIds).not.toContain('TABLE FULL SCAN');
-
-      const pFindByClbs = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN SELECT \`_id\`, \`team_id\`, \`resource_type\`, \`resource_id\`, \`resource_id_is_null\`, \`resource_name\`, \`collaborator_type\`, \`collaborator_id\`, \`permission\`
-        FROM \`resource_permissions\`
-        WHERE \`team_id\` = ${hotTeamId} AND \`resource_type\` = 'collection'
-          AND \`resource_id\` = ${hotResourceId} AND \`collaborator_type\` = 'tmb' AND \`collaborator_id\` = ${hotTmbId}
-      `);
-      expect(pFindByClbs).toMatch(/fg_rp_(?:uniq_res_clb|clb_type_res_team)/);
-      expect(pFindByClbs).not.toContain('TABLE FULL SCAN');
-
-      const pListByTeamTmbs = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN SELECT \`_id\`, \`team_id\`, \`resource_type\`, \`resource_id\`, \`resource_id_is_null\`, \`resource_name\`, \`collaborator_type\`, \`collaborator_id\`, \`permission\`
-        FROM \`resource_permissions\`
-        WHERE \`team_id\` = ${hotTeamId} AND \`collaborator_type\` = 'tmb' AND \`collaborator_id\` = ${hotTmbId}
-          AND \`resource_type\` = 'collection'
-      `);
-      expect(pListByTeamTmbs).toContain('fg_rp_team_clb_type_id');
-      expect(pListByTeamTmbs).not.toContain('TABLE FULL SCAN');
-
-      const pListOrgRows = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN SELECT \`_id\`, \`team_id\`, \`resource_type\`, \`resource_id\`, \`resource_id_is_null\`, \`resource_name\`, \`collaborator_type\`, \`collaborator_id\`, \`permission\`
-        FROM \`resource_permissions\`
-        WHERE \`team_id\` = ${hotTeamId} AND \`collaborator_type\` = 'org'
-      `);
-      expect(pListOrgRows).toContain('fg_rp_team_clb_type_id');
-      expect(pListOrgRows).not.toContain('TABLE FULL SCAN');
-
-      const pDeleteByTeam = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN DELETE FROM \`resource_permissions\`
-        WHERE \`team_id\` = ${hotTeamId}
-      `);
-      expect(pDeleteByTeam).toMatch(/fg_rp_(?:uniq_res_clb|team_clb_type_id)/);
-      expect(pDeleteByTeam).not.toContain('TABLE FULL SCAN');
-
-      const pDeleteClbGlobal = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN DELETE FROM \`resource_permissions\`
-        WHERE \`collaborator_type\` = 'tmb' AND \`collaborator_id\` = ${hotTmbId}
-      `);
-      expect(pDeleteClbGlobal).toContain('fg_rp_clb_type_res_team');
-      expect(pDeleteClbGlobal).not.toContain('TABLE FULL SCAN');
-
-      const pDeleteClbTeam = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN DELETE FROM \`resource_permissions\`
-        WHERE \`collaborator_type\` = 'tmb' AND \`collaborator_id\` = ${hotTmbId}
-          AND \`team_id\` = ${hotTeamId} AND \`resource_type\` != 'team'
-      `);
-      expect(pDeleteClbTeam).toMatch(/fg_rp_(?:team_clb_type_id|clb_type_res_team)/);
-      expect(pDeleteClbTeam).not.toContain('TABLE FULL SCAN');
-
-      const pApplyRowMut = await explainPlan(sql<Record<string, unknown>>`
-        EXPLAIN UPDATE \`resource_permissions\` SET \`permission\` = ${ReadRoleVal}
-        WHERE \`_id\` = ${hotResourceId} AND \`team_id\` = ${hotTeamId}
-      `);
-      expect(pApplyRowMut).not.toContain('TABLE FULL SCAN');
+      const page2Plan = readPlans.find((entry) => entry.sql.includes('`_id` >'));
+      expect(page2Plan?.plan).toContain('fg_rp_team_clb_type_id');
+      const findByTeamPlan = readPlans.find((entry) =>
+        entry.sql.includes('OCTET_LENGTH(`resource_name`) > 0')
+      );
+      expect(findByTeamPlan?.plan).toContain('fg_rp_uniq_res_clb');
+      const acrossTeamsDelPlan = writePlans.find(
+        (entry) =>
+          /^\s*delete\b/i.test(entry.sql) &&
+          !entry.sql.includes('`team_id`') &&
+          !entry.sql.includes('`collaborator_type`')
+      );
+      expect(acrossTeamsDelPlan?.plan).toContain('fg_rp_type_res');
+      const applyRowMutPlan = writePlans.find(
+        (entry) => /^\s*update\b/i.test(entry.sql) && entry.sql.includes('`_id` =')
+      );
+      expect(applyRowMutPlan?.plan).toContain('range_key([resource_permissions._id])');
 
       // 3. 10,000 节点子树继承批量写、位掩码鉴权与事务补丁实库基准
       const benchTeamId = createEntityId();

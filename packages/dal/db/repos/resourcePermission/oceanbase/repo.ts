@@ -74,6 +74,15 @@ const DEFAULT_COLLABORATOR_PAGE_LIMIT = 500;
 const MAX_COLLABORATOR_PAGE_LIMIT = 5000;
 const UNIQUE_RES_CLB_INDEX_NAME = 'fg_rp_uniq_res_clb';
 const EMPTY_SENTINEL = '';
+const EMPTY_BINARY_SENTINEL = Buffer.alloc(0);
+
+const encodeBinaryKey = (value: string): Buffer =>
+  value === EMPTY_SENTINEL ? EMPTY_BINARY_SENTINEL : Buffer.from(value, 'utf8');
+
+const decodeBinaryKey = (raw: Buffer | string): string =>
+  typeof raw === 'string'
+    ? raw
+    : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8');
 
 const RESOURCE_PERMISSION_SELECT_COLUMNS = [
   '_id',
@@ -153,40 +162,43 @@ export class OceanBaseResourcePermissionRepository
   }
 
   private mapRow(row: ResourcePermissionOceanBaseRow) {
+    const resourceId = decodeBinaryKey(row.resource_id);
+    const resourceName = decodeBinaryKey(row.resource_name);
     return {
       _id: row._id,
       teamId: row.team_id,
       resourceType: row.resource_type,
       permission: parseOceanBaseIntegerColumn(row.permission),
       // 与 MongoDB 原始文档及 ReadSchema 保持一致：显式 null 透传 null，缺失字段省略属性。
-      ...(row.resource_id !== EMPTY_SENTINEL
-        ? { resourceId: row.resource_id }
+      ...(resourceId !== EMPTY_SENTINEL
+        ? { resourceId }
         : row.resource_id_is_null === 1
           ? { resourceId: null }
           : {}),
-      ...(row.resource_name !== EMPTY_SENTINEL ? { resourceName: row.resource_name } : {}),
+      ...(resourceName !== EMPTY_SENTINEL ? { resourceName } : {}),
       ...buildCollaboratorIdSpread(row.collaborator_type, row.collaborator_id)
     };
   }
 
   private mapMemberRow(row: {
-    resource_id: string;
+    resource_id: Buffer | string;
     permission: number | string;
     collaborator_type: string;
     collaborator_id: string;
   }) {
     return {
-      resourceId: row.resource_id,
+      resourceId: decodeBinaryKey(row.resource_id),
       permission: parseOceanBaseIntegerColumn(row.permission),
       ...buildCollaboratorIdSpread(row.collaborator_type, row.collaborator_id)
     };
   }
 
-  private normalizeOptionalResourceIdFilter(resourceId?: string): string | null {
+  private normalizeOptionalResourceIdFilter(resourceId?: string): Buffer | null {
     if (resourceId === undefined || resourceId === EMPTY_SENTINEL) {
-      return EMPTY_SENTINEL;
+      return EMPTY_BINARY_SENTINEL;
     }
-    return this.tryNormalizeId(resourceId);
+    const normalized = this.tryNormalizeId(resourceId);
+    return normalized === null ? null : encodeBinaryKey(normalized);
   }
 
   private parseCollaboratorFilter(
@@ -329,9 +341,9 @@ export class OceanBaseResourcePermissionRepository
       _id: createEntityId(),
       team_id: teamId,
       resource_type: resourceType,
-      resource_id: resourceId,
+      resource_id: encodeBinaryKey(resourceId),
       resource_id_is_null: resourceIdIsNull,
-      resource_name: EMPTY_SENTINEL,
+      resource_name: EMPTY_BINARY_SENTINEL,
       collaborator_type: collaborator.type,
       collaborator_id: collaborator.id,
       permission
@@ -390,7 +402,8 @@ export class OceanBaseResourcePermissionRepository
   ) {
     const tupleExpr = sql.join(
       items.map(
-        (item) => sql`(${item.resourceId}, ${item.collaborator.type}, ${item.collaborator.id})`
+        (item) =>
+          sql`(${encodeBinaryKey(item.resourceId)}, ${item.collaborator.type}, ${item.collaborator.id})`
       ),
       sql`, `
     );
@@ -450,6 +463,7 @@ export class OceanBaseResourcePermissionRepository
 
     const parsedRows: ResourcePermissionDTO[] = [];
     for (const chunk of this.chunkBatch(validResourceIds, RESOURCE_PERMISSION_CHUNK_SIZE)) {
+      const encodedChunk = chunk.map(encodeBinaryKey);
       const rows = await executor
         .selectFrom(ResourcePermissionTableName)
         .select(RESOURCE_PERMISSION_SELECT_COLUMNS)
@@ -457,8 +471,8 @@ export class OceanBaseResourcePermissionRepository
         .where('resource_type', '=', resourceType)
         .where(
           'resource_id',
-          chunk.length === 1 ? '=' : 'in',
-          chunk.length === 1 ? chunk[0]! : chunk
+          encodedChunk.length === 1 ? '=' : 'in',
+          encodedChunk.length === 1 ? encodedChunk[0]! : encodedChunk
         )
         .execute();
 
@@ -504,6 +518,7 @@ export class OceanBaseResourcePermissionRepository
       resourceIds: validResourceIds,
       fixedParams: 2,
       runBatch: async (collabBatch, chunk) => {
+        const encodedChunk = chunk.map(encodeBinaryKey);
         const rows = await executor
           .selectFrom(ResourcePermissionTableName)
           .select(['resource_id', 'permission', 'collaborator_type', 'collaborator_id'])
@@ -512,8 +527,8 @@ export class OceanBaseResourcePermissionRepository
           .where((eb) => this.buildCollaboratorGroupsCondition(eb, collabBatch))
           .where(
             'resource_id',
-            chunk.length === 1 ? '=' : 'in',
-            chunk.length === 1 ? chunk[0]! : chunk
+            encodedChunk.length === 1 ? '=' : 'in',
+            encodedChunk.length === 1 ? encodedChunk[0]! : encodedChunk
           )
           .execute();
 
@@ -564,6 +579,7 @@ export class OceanBaseResourcePermissionRepository
       resourceIds: validResourceIds,
       fixedParams: 3,
       runBatch: async (collabBatch, chunk) => {
+        const encodedChunk = chunk.map(encodeBinaryKey);
         const rows = await executor
           .selectFrom(ResourcePermissionTableName)
           .select(['resource_id', 'permission', 'collaborator_type', 'collaborator_id'])
@@ -573,8 +589,8 @@ export class OceanBaseResourcePermissionRepository
           .where(sqlBitmaskHasAny('permission', permissionMask))
           .where(
             'resource_id',
-            chunk.length === 1 ? '=' : 'in',
-            chunk.length === 1 ? chunk[0]! : chunk
+            encodedChunk.length === 1 ? '=' : 'in',
+            encodedChunk.length === 1 ? encodedChunk[0]! : encodedChunk
           )
           .execute();
 
@@ -625,6 +641,7 @@ export class OceanBaseResourcePermissionRepository
       resourceIds: validResourceIds,
       fixedParams: 3,
       runBatch: async (collabBatch, chunk) => {
+        const encodedChunk = chunk.map(encodeBinaryKey);
         const rows = await executor
           .selectFrom(ResourcePermissionTableName)
           .select('resource_id')
@@ -635,14 +652,15 @@ export class OceanBaseResourcePermissionRepository
           .where(sqlBitmaskHasAny('permission', permissionMask))
           .where(
             'resource_id',
-            chunk.length === 1 ? '=' : 'in',
-            chunk.length === 1 ? chunk[0]! : chunk
+            encodedChunk.length === 1 ? '=' : 'in',
+            encodedChunk.length === 1 ? encodedChunk[0]! : encodedChunk
           )
           .execute();
 
         for (const row of rows) {
-          if (row.resource_id.length > 0) {
-            matchedIds.add(normalizeEntityId(row.resource_id));
+          const resourceId = decodeBinaryKey(row.resource_id);
+          if (resourceId.length > 0) {
+            matchedIds.add(normalizeEntityId(resourceId));
           }
         }
       }
@@ -699,7 +717,7 @@ export class OceanBaseResourcePermissionRepository
           group.ids.length === 1 ? group.ids[0]! : group.ids
         )
         .where('resource_type', '=', resourceType)
-        .where('resource_id', '!=', EMPTY_SENTINEL)
+        .where(sql<SqlBool>`OCTET_LENGTH(\`resource_id\`) > 0`)
         .$if(roleMask !== undefined, (qb) =>
           qb.where(
             bitMatchMode === 'all'
@@ -709,7 +727,7 @@ export class OceanBaseResourcePermissionRepository
         )
         .execute();
       for (const row of rows) {
-        matchedIds.add(normalizeEntityId(row.resource_id));
+        matchedIds.add(normalizeEntityId(decodeBinaryKey(row.resource_id)));
       }
     }
 
@@ -738,9 +756,9 @@ export class OceanBaseResourcePermissionRepository
       .where('resource_type', '=', resourceType)
       .where((eb) =>
         eb.or([
-          eb('resource_id', '!=', EMPTY_SENTINEL),
+          sql<SqlBool>`OCTET_LENGTH(\`resource_id\`) > 0`,
           eb('resource_id_is_null', '=', 1),
-          eb('resource_name', '!=', EMPTY_SENTINEL)
+          sql<SqlBool>`OCTET_LENGTH(\`resource_name\`) > 0`
         ])
       )
       .execute();
@@ -884,7 +902,7 @@ export class OceanBaseResourcePermissionRepository
       .where('collaborator_type', '=', parsedCollaborator.type)
       .where('collaborator_id', '=', parsedCollaborator.id)
       .where('resource_type', '=', resourceType)
-      .where('resource_id', '!=', EMPTY_SENTINEL)
+      .where(sql<SqlBool>`OCTET_LENGTH(\`resource_id\`) > 0`)
       .$if(normalizedAfterId !== undefined, (qb) => qb.where('_id', '>', normalizedAfterId!))
       .orderBy('_id', 'asc')
       .limit(safeLimit + 1)
@@ -908,7 +926,7 @@ export class OceanBaseResourcePermissionRepository
       items: this.parseList(
         pageRawRows.map((row) => ({
           id: row._id,
-          resourceId: row.resource_id
+          resourceId: decodeBinaryKey(row.resource_id)
         })),
         ResourcePermissionCollaboratorResourceItemReadSchema
       ),
@@ -998,13 +1016,14 @@ export class OceanBaseResourcePermissionRepository
               uniqueResourceTypes!.length === 1 ? uniqueResourceTypes![0]! : uniqueResourceTypes!
             )
           )
-          .$if(resChunk !== undefined, (qb) =>
-            qb.where(
+          .$if(resChunk !== undefined, (qb) => {
+            const encodedResChunk = resChunk!.map(encodeBinaryKey);
+            return qb.where(
               'resource_id',
-              resChunk!.length === 1 ? '=' : 'in',
-              resChunk!.length === 1 ? resChunk![0]! : resChunk!
-            )
-          )
+              encodedResChunk.length === 1 ? '=' : 'in',
+              encodedResChunk.length === 1 ? encodedResChunk[0]! : encodedResChunk
+            );
+          })
           .execute();
         for (const item of this.parseList(rows.map((row) => this.mapRow(row)))) {
           parsedRows.push(item);
@@ -1073,6 +1092,7 @@ export class OceanBaseResourcePermissionRepository
 
     const matchedTeamIds = new Set<string>();
     for (const chunk of this.chunkBatch(validResourceIds, RESOURCE_PERMISSION_CHUNK_SIZE)) {
+      const encodedChunk = chunk.map(encodeBinaryKey);
       const rows = await executor
         .selectFrom(ResourcePermissionTableName)
         .select('team_id')
@@ -1082,8 +1102,8 @@ export class OceanBaseResourcePermissionRepository
         .where('resource_type', '=', resourceType)
         .where(
           'resource_id',
-          chunk.length === 1 ? '=' : 'in',
-          chunk.length === 1 ? chunk[0]! : chunk
+          encodedChunk.length === 1 ? '=' : 'in',
+          encodedChunk.length === 1 ? encodedChunk[0]! : encodedChunk
         )
         .execute();
 
@@ -1288,7 +1308,7 @@ export class OceanBaseResourcePermissionRepository
         .deleteFrom(ResourcePermissionTableName)
         .where('team_id', '=', normalizedTeamId)
         .where('resource_type', '=', parsedType)
-        .where('resource_id', '=', normalizedResourceId)
+        .where('resource_id', '=', encodeBinaryKey(normalizedResourceId))
         .execute();
 
       if (rows.length === 0) {
@@ -1334,14 +1354,15 @@ export class OceanBaseResourcePermissionRepository
 
     await writeTx.run(async (executor, activeTx) => {
       for (const chunk of this.chunkBatch(resourceIds, RESOURCE_PERMISSION_CHUNK_SIZE)) {
+        const encodedChunk = chunk.map(encodeBinaryKey);
         await executor
           .deleteFrom(ResourcePermissionTableName)
           .where('team_id', '=', normalizedTeamId)
           .where('resource_type', '=', parsedType)
           .where(
             'resource_id',
-            chunk.length === 1 ? '=' : 'in',
-            chunk.length === 1 ? chunk[0]! : chunk
+            encodedChunk.length === 1 ? '=' : 'in',
+            encodedChunk.length === 1 ? encodedChunk[0]! : encodedChunk
           )
           .execute();
       }
@@ -1393,7 +1414,7 @@ export class OceanBaseResourcePermissionRepository
         .deleteFrom(ResourcePermissionTableName)
         .where('team_id', '=', normalizedTeamId)
         .where('resource_type', '=', PerResourceTypeEnumValue.team)
-        .where('resource_id', '=', EMPTY_SENTINEL)
+        .where('resource_id', '=', EMPTY_BINARY_SENTINEL)
         .execute();
 
       if (rows.length === 0) {
@@ -1496,10 +1517,10 @@ export class OceanBaseResourcePermissionRepository
           .deleteFrom(ResourcePermissionTableName)
           .where('team_id', '=', normalizedTeamId)
           .where('resource_type', '=', parsedType)
-          .where('resource_name', '=', EMPTY_SENTINEL)
+          .where('resource_name', '=', EMPTY_BINARY_SENTINEL)
           .$if(chunk.length === 1, (qb) =>
             qb
-              .where('resource_id', '=', chunk[0]!.resourceId)
+              .where('resource_id', '=', encodeBinaryKey(chunk[0]!.resourceId))
               .where('collaborator_type', '=', chunk[0]!.collaborator.type)
               .where('collaborator_id', '=', chunk[0]!.collaborator.id)
           )
@@ -1519,10 +1540,10 @@ export class OceanBaseResourcePermissionRepository
             .set({ permission: permissionVal })
             .where('team_id', '=', normalizedTeamId)
             .where('resource_type', '=', parsedType)
-            .where('resource_name', '=', EMPTY_SENTINEL)
+            .where('resource_name', '=', EMPTY_BINARY_SENTINEL)
             .$if(chunk.length === 1, (qb) =>
               qb
-                .where('resource_id', '=', chunk[0]!.resourceId)
+                .where('resource_id', '=', encodeBinaryKey(chunk[0]!.resourceId))
                 .where('collaborator_type', '=', chunk[0]!.collaborator.type)
                 .where('collaborator_id', '=', chunk[0]!.collaborator.id)
             )
@@ -1708,14 +1729,15 @@ export class OceanBaseResourcePermissionRepository
 
     let deleted = 0;
     for (const chunk of this.chunkBatch(validResourceIds, RESOURCE_PERMISSION_CHUNK_SIZE)) {
+      const encodedChunk = chunk.map(encodeBinaryKey);
       const res = await executor
         .deleteFrom(ResourcePermissionTableName)
         .where('team_id', '=', normalizedTeamId)
         .where('resource_type', '=', resourceType)
         .where(
           'resource_id',
-          chunk.length === 1 ? '=' : 'in',
-          chunk.length === 1 ? chunk[0]! : chunk
+          encodedChunk.length === 1 ? '=' : 'in',
+          encodedChunk.length === 1 ? encodedChunk[0]! : encodedChunk
         )
         .executeTakeFirst();
       deleted += Number(res.numDeletedRows ?? 0n);
@@ -1759,6 +1781,7 @@ export class OceanBaseResourcePermissionRepository
         )
       );
       for (const resChunk of this.chunkBatch(validResourceIds, resChunkSize)) {
+        const encodedResChunk = resChunk.map(encodeBinaryKey);
         const res = await executor
           .deleteFrom(ResourcePermissionTableName)
           .where('resource_type', '=', resourceType)
@@ -1769,8 +1792,8 @@ export class OceanBaseResourcePermissionRepository
           )
           .where(
             'resource_id',
-            resChunk.length === 1 ? '=' : 'in',
-            resChunk.length === 1 ? resChunk[0]! : resChunk
+            encodedResChunk.length === 1 ? '=' : 'in',
+            encodedResChunk.length === 1 ? encodedResChunk[0]! : encodedResChunk
           )
           .executeTakeFirst();
         deleted += Number(res.numDeletedRows ?? 0n);
@@ -1796,13 +1819,14 @@ export class OceanBaseResourcePermissionRepository
 
     let deleted = 0;
     for (const chunk of this.chunkBatch(validResourceIds, RESOURCE_PERMISSION_CHUNK_SIZE)) {
+      const encodedChunk = chunk.map(encodeBinaryKey);
       const res = await executor
         .deleteFrom(ResourcePermissionTableName)
         .where('resource_type', '=', resourceType)
         .where(
           'resource_id',
-          chunk.length === 1 ? '=' : 'in',
-          chunk.length === 1 ? chunk[0]! : chunk
+          encodedChunk.length === 1 ? '=' : 'in',
+          encodedChunk.length === 1 ? encodedChunk[0]! : encodedChunk
         )
         .executeTakeFirst();
       deleted += Number(res.numDeletedRows ?? 0n);
@@ -1882,13 +1906,14 @@ export class OceanBaseResourcePermissionRepository
             types.length === 1 ? types[0]! : types
           );
         })
-        .$if(resChunk !== undefined, (qb) =>
-          qb.where(
+        .$if(resChunk !== undefined, (qb) => {
+          const encodedResChunk = resChunk!.map(encodeBinaryKey);
+          return qb.where(
             'resource_id',
-            resChunk!.length === 1 ? '=' : 'in',
-            resChunk!.length === 1 ? resChunk![0]! : resChunk!
-          )
-        )
+            encodedResChunk.length === 1 ? '=' : 'in',
+            encodedResChunk.length === 1 ? encodedResChunk[0]! : encodedResChunk
+          );
+        })
         .executeTakeFirst();
 
     if (resourceIds !== undefined) {
