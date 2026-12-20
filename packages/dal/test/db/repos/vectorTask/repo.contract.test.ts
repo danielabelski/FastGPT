@@ -323,10 +323,39 @@ describe.each(
     expect(claimedTasks).toHaveLength(taskCount);
     expect(new Set(claimedTasks.map((t) => t._id)).size).toBe(taskCount);
 
-    // 伪造第二项 leaseToken 不匹配，确认 complete 事务整体回滚不误删首项
-    const mixedBatch = [claimedTasks[0]!, { ...claimedTasks[1]!, leaseToken: createEntityId() }];
-    await expect(repo.complete(mixedBatch)).rejects.toThrow('lease lost');
-    expect(await countAll()).toBe(taskCount);
+    // 同一租约批（2 条过期 writing 任务）：篡改第 2 条数据库租约模拟并发失锁，确认 renew 与 complete 事务均整体回滚
+    const pairScope = {
+      storeKey: 'pg:rollback-pair',
+      teamId: createEntityId(),
+      datasetId: createEntityId(),
+      collectionId: createEntityId()
+    };
+    const pairId1 = await repo.register(pairScope);
+    const pairId2 = await repo.register(pairScope);
+    await obDb()
+      .updateTable(VectorTaskTableName)
+      .set({ expired_time: new Date(0) })
+      .where('_id', 'in', [pairId1, pairId2])
+      .execute();
+    const pairBatch = await runInTransaction(
+      (tx) => repo.claim({ storeKey: pairScope.storeKey, tx }),
+      { repos: [VectorTaskRepoToken] }
+    );
+    expect(pairBatch).toHaveLength(2);
+    const firstBefore = await readRawById(pairBatch[0]!._id);
+    await obDb()
+      .updateTable(VectorTaskTableName)
+      .set({ lease_token: createEntityId() })
+      .where('_id', '=', pairBatch[1]!._id)
+      .execute();
+
+    await expect(repo.renew(pairBatch, true)).rejects.toThrow('Vector task lease lost');
+    const firstAfterRenew = await readRawById(pairBatch[0]!._id);
+    expect(firstAfterRenew?.expiredTime.getTime()).toBe(firstBefore?.expiredTime.getTime());
+
+    await expect(repo.complete(pairBatch)).rejects.toThrow('Vector task lease lost');
+    expect(await readRawById(pairBatch[0]!._id)).not.toBeNull();
+    expect(await countAll()).toBe(taskCount + 2);
   });
 
   it('uses declared OceanBase indexes across vectorTask queries (EXPLAIN)', async () => {

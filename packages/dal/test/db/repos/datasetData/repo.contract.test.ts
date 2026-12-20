@@ -1825,17 +1825,18 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
         }
       ]
     });
-    const modeRows = await obDb.executeQuery<{ mode: string }>(
-      CompiledQuery.raw('SELECT @@SESSION.sql_mode AS mode')
-    );
-    const originalMode = modeRows.rows[0]?.mode ?? '';
-    await obDb.connection().execute(async (conn) => {
+    await obDb.transaction().execute(async (trx) => {
+      const modeRes = await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(trx);
+      const originalMode = modeRes.rows[0]?.mode ?? '';
+      await sql`SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')`.execute(
+        trx
+      );
+      const managed = createManagedDbSession({
+        dialect: 'oceanbase',
+        datasource: 'main',
+        nativeTx: trx
+      });
       try {
-        await conn.executeQuery(
-          CompiledQuery.raw(
-            `SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')`
-          )
-        );
         for (const [needle, expectedQ] of [
           ['100%', 'pct 100% match'],
           ['UNDER_SCORE', 'under_score key'],
@@ -1848,13 +1849,15 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
             collectionId: colA,
             searchText: needle,
             offset: 0,
-            limit: 10
+            limit: 10,
+            tx: managed.session
           });
           expect(page.total).toBe(1);
           expect(page.list[0]?.q).toBe(expectedQ);
         }
       } finally {
-        await conn.executeQuery(CompiledQuery.raw('SET SESSION sql_mode = ?', [originalMode]));
+        managed.dispose();
+        await sql`SET SESSION sql_mode = ${originalMode}`.execute(trx);
       }
     });
 

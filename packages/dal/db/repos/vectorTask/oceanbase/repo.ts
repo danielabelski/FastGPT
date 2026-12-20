@@ -240,8 +240,8 @@ export class OceanBaseVectorTaskRepository
     id,
     tx
   }: Parameters<VectorTaskRepository['claim']>[0]): Promise<VectorTask[]> {
-    const outerExecutor = tx !== undefined ? this.db(tx) : undefined;
-    if (id === undefined && (tx === undefined || outerExecutor === undefined)) {
+    const outerServerTime = tx !== undefined ? await this.getServerTime(tx) : undefined;
+    if (id === undefined && tx === undefined) {
       throw new DbConfigurationError('Batch vector task claims require an active transaction');
     }
 
@@ -272,10 +272,7 @@ export class OceanBaseVectorTaskRepository
     }
 
     const activeOuterTx = tx!;
-    const nowRow = await outerExecutor!
-      .selectNoFrom(sql<Date>`UTC_TIMESTAMP(3)`.as('now'))
-      .executeTakeFirstOrThrow();
-    const now = nowRow.now instanceof Date ? nowRow.now : new Date(String(nowRow.now));
+    const now = outerServerTime!;
     const leaseToken = createEntityId();
     const nextExpiredTime = new Date(now.getTime() + LEASE);
 
@@ -471,7 +468,7 @@ export class OceanBaseVectorTaskRepository
       }
     };
 
-    if (owned.ids.length > DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE) {
+    if (owned.ids.length > 1) {
       await writeTx.run((exec, activeTx) => executeRenew(exec, activeTx));
     } else {
       await executeRenew(writeTx.executor);

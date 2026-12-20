@@ -1,7 +1,6 @@
 import { sql, type ExpressionBuilder, type Insertable, type Kysely, type SqlBool } from 'kysely';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import {
-  chunkOceanBaseByParamBudget,
   compareOceanBaseUtf8,
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
   DEFAULT_OCEANBASE_MAX_BIND_PARAMS,
@@ -699,21 +698,12 @@ export class OceanBaseDatasetQaTrainingRepository
     }
 
     let deletedTotal = 0;
-    const batches = chunkOceanBaseByParamBudget({
-      items: chunks,
-      estimateParams: (c) =>
-        (c.teamId !== undefined ? 1 : 0) +
-        (c.datasetIds?.length ?? 0) +
-        (c.collectionIds?.length ?? 0)
-    });
-    for (const batch of batches) {
-      for (const chunkScope of batch) {
-        const res = await executor
-          .deleteFrom(DatasetQaTrainingTableName)
-          .where(buildScopeWhere(chunkScope))
-          .executeTakeFirst();
-        deletedTotal += Number(res?.numDeletedRows ?? 0n);
-      }
+    for (const chunkScope of chunks) {
+      const res = await executor
+        .deleteFrom(DatasetQaTrainingTableName)
+        .where(buildScopeWhere(chunkScope))
+        .executeTakeFirst();
+      deletedTotal += Number(res?.numDeletedRows ?? 0n);
     }
     return deletedTotal;
   }
