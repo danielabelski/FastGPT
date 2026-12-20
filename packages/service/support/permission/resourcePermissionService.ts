@@ -559,7 +559,6 @@ export class ResourcePermissionService {
     permission: number;
     tx?: DbSession;
   }): Promise<void> {
-    const touchesModel = affectsModelResourcePermission({ resourceType: resourceTypes });
     assertDbSession({ tx, repos: RESOURCE_PERMISSION_BASE_REPOS });
     if (resourceIds.length === 0 || resourceTypes.length === 0) return;
 
@@ -680,7 +679,6 @@ export class ResourcePermissionService {
           ? resourceType
           : [resourceType]
         : undefined;
-    const touchesModel = affectsModelResourcePermission({ resourceType: resourceTypes });
     assertDbSession({ tx, repos: RESOURCE_PERMISSION_BASE_REPOS });
     const normalizedTeamId = String(teamId);
     const normalizedResourceIds = resourceIds?.map(String);
@@ -1419,7 +1417,6 @@ export class ResourcePermissionService {
     parentResourceId?: string;
     tx?: DbSession;
   } & WritableResourceTreePermissionSource): Promise<void> {
-    const touchesModel = affectsModelResourcePermission({ resourceType });
     assertDbSession({ tx, repos: RESOURCE_PERMISSION_BASE_REPOS });
     // 进入事务前先解析并校验来源合法性，避免配置错误仍开启空事务。
     const adapter = resolveWritableResourceTreeAdapter({
