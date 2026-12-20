@@ -42,7 +42,6 @@ import type { parseHeaderCertRet } from '@test/mocks/request';
 import { getFakeUsers } from '@test/datas/users';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
 import {
-  createHybridAuthReadOnlyMockExecutor,
   ensureHybridAuthDefaultGroup,
   HYBRID_AUTH_OCEANBASE_TABLES,
   selectCoreOceanBaseDdls
@@ -407,7 +406,6 @@ const restoreMongoRuntime = async () => {
   await closeDbRuntime();
   configureDalRuntime({ dialect: 'mongo' });
 };
-
 
 const withHybridOceanBaseMongoRuntime = async (
   owner: parseHeaderCertRet,
