@@ -414,6 +414,94 @@ type ResolvedActiveListFilter = {
   searchKey?: string;
 };
 
+type ActiveListPartition =
+  | { kind: 'ids'; ids: string[] }
+  | { kind: 'teamOwnerBase' }
+  | { kind: 'teamOwnerGrantedIds'; ids: string[] }
+  | { kind: 'root' }
+  | { kind: 'folders'; ids: string[] }
+  | { kind: 'creators'; ids: string[] }
+  | { kind: 'all' };
+
+type BudgetedActiveListPartitionPlan = {
+  partitions: ActiveListPartition[];
+  pushAccessInSql: boolean;
+  pushCreatorsInSql: boolean;
+  pushParentScopeInSql: boolean;
+  needsAccessPostFilter: boolean;
+  needsCreatorPostFilter: boolean;
+  needsParentPostFilter: boolean;
+  canExactCountInSql: boolean;
+  accessIdSet: Set<string> | null;
+  parentIdSet: Set<string> | null;
+  folderIdSet: Set<string> | null;
+  creatorSet: Set<string> | null;
+};
+
+type DatasetSortKeyRow = {
+  _id: string;
+  _uMs: number;
+};
+
+const compareDatasetListSortEntry = (
+  a: DatasetSortKeyRow,
+  b: DatasetSortKeyRow,
+  sort?: DatasetListSort
+): number => {
+  if (sort === 'createTimeAsc') {
+    return compareOceanBaseUtf8(a._id, b._id);
+  }
+  if (sort === 'createTimeDesc') {
+    return compareOceanBaseUtf8(b._id, a._id);
+  }
+  if (a._uMs !== b._uMs) {
+    return b._uMs < a._uMs ? -1 : 1;
+  }
+  return compareOceanBaseUtf8(b._id, a._id);
+};
+
+/** 维护容量为 `limit` 的有界最大堆（堆顶为当前 top-K 中最差项），保证跨分片归并内存严格有界。 */
+const pushBoundedTopK = <T>(
+  heap: T[],
+  item: T,
+  limit: number,
+  compare: (a: T, b: T) => number
+): void => {
+  if (limit <= 0) return;
+  if (heap.length < limit) {
+    heap.push(item);
+    let idx = heap.length - 1;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (compare(heap[idx]!, heap[parent]!) <= 0) break;
+      const tmp = heap[idx]!;
+      heap[idx] = heap[parent]!;
+      heap[parent] = tmp;
+      idx = parent;
+    }
+    return;
+  }
+  if (compare(item, heap[0]!) >= 0) return;
+  heap[0] = item;
+  let idx = 0;
+  while (true) {
+    const left = idx * 2 + 1;
+    const right = left + 1;
+    let worst = idx;
+    if (left < heap.length && compare(heap[left]!, heap[worst]!) > 0) {
+      worst = left;
+    }
+    if (right < heap.length && compare(heap[right]!, heap[worst]!) > 0) {
+      worst = right;
+    }
+    if (worst === idx) break;
+    const tmp = heap[idx]!;
+    heap[idx] = heap[worst]!;
+    heap[worst] = tmp;
+    idx = worst;
+  }
+};
+
 /** 知识库领域仓储的 OceanBase（4.3+ / SeekDB MySQL 兼容模式，`mysql2` + `Kysely`）策略实现。 */
 export class OceanBaseDatasetRepository
   extends OceanBaseRepositoryBase<
@@ -683,16 +771,18 @@ export class OceanBaseDatasetRepository
     };
   }
 
-  private applyActiveListFilter<TOutput>(
+  private applyActiveListScalarPredicates<TOutput>(
     baseQuery: SelectQueryBuilder<DatasetDatabase, 'datasets', TOutput>,
     filter: ResolvedActiveListFilter,
-    idWhitelistOverride?: readonly string[]
+    options: {
+      includeAccessInSql: boolean;
+      includeCreatorsInSql: boolean;
+      includeParentScopeInSql: boolean;
+    }
   ): SelectQueryBuilder<DatasetDatabase, 'datasets', TOutput> {
     let query = baseQuery.where('team_id', '=', filter.teamId).where('delete_time', 'is', null);
 
-    if (idWhitelistOverride !== undefined) {
-      query = query.where('_id', 'in', [...idWhitelistOverride]);
-    } else {
+    if (options.includeAccessInSql) {
       if (filter.access.kind === 'ids' && filter.accessDatasetIds !== null) {
         query = query.where('_id', 'in', filter.accessDatasetIds);
       } else if (filter.access.kind === 'teamOwnerWithoutApiDataset') {
@@ -711,10 +801,10 @@ export class OceanBaseDatasetRepository
           return eb.or(branches);
         });
       }
+    }
 
-      if (filter.parentMode.kind === 'ids') {
-        query = query.where('_id', 'in', filter.parentMode.datasetIds);
-      }
+    if (options.includeParentScopeInSql && filter.parentMode.kind === 'ids') {
+      query = query.where('_id', 'in', filter.parentMode.datasetIds);
     }
 
     if (filter.types !== null) {
@@ -724,7 +814,7 @@ export class OceanBaseDatasetRepository
           : query.where('type', 'in', filter.types);
     }
 
-    if (filter.creatorTmbIds !== null) {
+    if (options.includeCreatorsInSql && filter.creatorTmbIds !== null) {
       query =
         filter.creatorTmbIds.length === 1
           ? query.where('tmb_id', '=', filter.creatorTmbIds[0]!)
@@ -735,7 +825,7 @@ export class OceanBaseDatasetRepository
       query = query.where('parent_id', 'is', null);
     } else if (filter.parentMode.kind === 'parent') {
       query = query.where('parent_id', '=', filter.parentMode.parentId);
-    } else if (filter.parentMode.kind === 'inFolders') {
+    } else if (options.includeParentScopeInSql && filter.parentMode.kind === 'inFolders') {
       const { folderIds, includeRoot } = filter.parentMode;
       if (includeRoot) {
         query =
@@ -762,6 +852,17 @@ export class OceanBaseDatasetRepository
     return query;
   }
 
+  private applyActiveListFilter<TOutput>(
+    baseQuery: SelectQueryBuilder<DatasetDatabase, 'datasets', TOutput>,
+    filter: ResolvedActiveListFilter
+  ): SelectQueryBuilder<DatasetDatabase, 'datasets', TOutput> {
+    return this.applyActiveListScalarPredicates(baseQuery, filter, {
+      includeAccessInSql: true,
+      includeCreatorsInSql: true,
+      includeParentScopeInSql: true
+    });
+  }
+
   private needsBudgetedActiveListResolution(filter: ResolvedActiveListFilter): boolean {
     const paramCount =
       (filter.accessDatasetIds?.length ?? 0) +
@@ -771,78 +872,258 @@ export class OceanBaseDatasetRepository
     return paramCount > DEFAULT_OCEANBASE_MAX_BIND_PARAMS - 64;
   }
 
-  /** 当列表组合过滤总绑定参数超预算时，在单条行级 SELECT 内同步施加可下推谓词并在同一行快照上复验其余条件，杜绝候选 ID 与回表间的数据撕裂。 */
-  private async collectBudgetedActiveListRows(
-    executor: Kysely<DatasetDatabase>,
+  private planBudgetedActiveListPartitions(
     filter: ResolvedActiveListFilter
-  ): Promise<
-    Array<
-      Pick<
-        DatasetSelectableRow,
-        (typeof LIST_ITEM_COLUMNS)[number] | 'tmb_id' | 'parent_id' | 'api_dataset_server_json'
-      >
-    >
-  > {
-    type BudgetedDatasetRow = Pick<
-      DatasetSelectableRow,
-      (typeof LIST_ITEM_COLUMNS)[number] | 'tmb_id' | 'parent_id' | 'api_dataset_server_json'
-    >;
-
+  ): BudgetedActiveListPartitionPlan {
+    const totalBudget = DEFAULT_OCEANBASE_MAX_BIND_PARAMS - 64;
+    const baseFixedParams =
+      1 +
+      (filter.types?.length ?? 0) +
+      (filter.searchKey ? 2 : 0) +
+      (filter.parentMode.kind === 'parent' ? 1 : 0) +
+      1;
     const accessIdSet = filter.accessDatasetIds !== null ? new Set(filter.accessDatasetIds) : null;
     const parentIdSet =
       filter.parentMode.kind === 'ids' ? new Set(filter.parentMode.datasetIds) : null;
     const folderIdSet =
       filter.parentMode.kind === 'inFolders' ? new Set(filter.parentMode.folderIds) : null;
     const creatorSet = filter.creatorTmbIds !== null ? new Set(filter.creatorTmbIds) : null;
-    const pushCreatorInSql = filter.creatorTmbIds !== null && filter.creatorTmbIds.length <= 500;
 
-    const applyCommonRowFilters = <TOutput>(
-      base: SelectQueryBuilder<DatasetDatabase, 'datasets', TOutput>
-    ): SelectQueryBuilder<DatasetDatabase, 'datasets', TOutput> => {
-      let q = base.where('team_id', '=', filter.teamId).where('delete_time', 'is', null);
-      if (filter.types !== null) {
-        q =
-          filter.types.length === 1
-            ? q.where('type', '=', filter.types[0]!)
-            : q.where('type', 'in', filter.types);
+    const buildPlan = ({
+      partitions,
+      axis,
+      maxPartParams
+    }: {
+      partitions: ActiveListPartition[];
+      axis: 'access' | 'parent' | 'creators' | 'none';
+      maxPartParams: number;
+    }): BudgetedActiveListPartitionPlan => {
+      let remaining = totalBudget - baseFixedParams - maxPartParams;
+      let pushCreatorsInSql = false;
+      if (axis !== 'creators') {
+        const creatorCost = filter.creatorTmbIds?.length ?? 0;
+        if (
+          filter.creatorTmbIds === null ||
+          (creatorCost <= DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE && creatorCost <= remaining)
+        ) {
+          pushCreatorsInSql = true;
+          remaining -= creatorCost;
+        }
       }
-      if (pushCreatorInSql && filter.creatorTmbIds !== null) {
-        q =
-          filter.creatorTmbIds.length === 1
-            ? q.where('tmb_id', '=', filter.creatorTmbIds[0]!)
-            : q.where('tmb_id', 'in', filter.creatorTmbIds);
+      let pushParentScopeInSql = false;
+      if (axis !== 'parent') {
+        if (filter.parentMode.kind === 'inFolders') {
+          const folderCost = filter.parentMode.folderIds.length;
+          if (folderCost <= DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE && folderCost <= remaining) {
+            pushParentScopeInSql = true;
+            remaining -= folderCost;
+          }
+        } else if (filter.parentMode.kind !== 'ids') {
+          pushParentScopeInSql = true;
+        }
       }
-      if (filter.parentMode.kind === 'root') {
-        q = q.where('parent_id', 'is', null);
-      } else if (filter.parentMode.kind === 'parent') {
-        q = q.where('parent_id', '=', filter.parentMode.parentId);
+      let pushAccessInSql = false;
+      if (axis !== 'access') {
+        if (filter.access.kind === 'all') {
+          pushAccessInSql = true;
+        } else if (filter.access.kind === 'teamOwnerWithoutApiDataset') {
+          const accessIdsLen = filter.accessDatasetIds?.length ?? 0;
+          const accessCost = accessIdsLen + (filter.ownerTmbId !== null ? 1 : 0);
+          if (accessIdsLen <= DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE && accessCost <= remaining) {
+            pushAccessInSql = true;
+          }
+        }
       }
-      if (filter.searchKey) {
-        const pattern = `%${escapeOceanBaseLikePattern(filter.searchKey.toLowerCase())}%`;
-        q = q.where((eb) =>
-          eb.or([
-            sqlLikeWithEscape(sql`LOWER(${sql.ref('name')})`, pattern),
-            sqlLikeWithEscape(sql`LOWER(COALESCE(${sql.ref('intro')}, ''))`, pattern)
-          ])
-        );
-      }
-      return q;
+      const needsCreatorPostFilter =
+        axis !== 'creators' && filter.creatorTmbIds !== null && !pushCreatorsInSql;
+      const needsParentPostFilter =
+        axis !== 'parent' && filter.parentMode.kind === 'inFolders' && !pushParentScopeInSql;
+      const needsAccessPostFilter =
+        axis !== 'access' && filter.access.kind !== 'all' && !pushAccessInSql;
+      return {
+        partitions,
+        pushAccessInSql,
+        pushCreatorsInSql,
+        pushParentScopeInSql,
+        needsAccessPostFilter,
+        needsCreatorPostFilter,
+        needsParentPostFilter,
+        canExactCountInSql:
+          !needsAccessPostFilter && !needsCreatorPostFilter && !needsParentPostFilter,
+        accessIdSet,
+        parentIdSet,
+        folderIdSet,
+        creatorSet
+      };
     };
 
-    const matchesRowSnapshot = (row: BudgetedDatasetRow): boolean => {
-      if (creatorSet !== null && !creatorSet.has(row.tmb_id)) {
+    if (filter.access.kind === 'ids' && filter.accessDatasetIds !== null) {
+      return buildPlan({
+        partitions: this.chunkBatch(
+          filter.accessDatasetIds,
+          DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
+        ).map((ids) => ({ kind: 'ids', ids })),
+        axis: 'access',
+        maxPartParams: Math.min(filter.accessDatasetIds.length, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)
+      });
+    }
+
+    if (filter.parentMode.kind === 'ids') {
+      return buildPlan({
+        partitions: this.chunkBatch(
+          filter.parentMode.datasetIds,
+          DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
+        ).map((ids) => ({ kind: 'ids', ids })),
+        axis: 'parent',
+        maxPartParams: Math.min(
+          filter.parentMode.datasetIds.length,
+          DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
+        )
+      });
+    }
+
+    if (
+      filter.access.kind === 'teamOwnerWithoutApiDataset' &&
+      filter.accessDatasetIds !== null &&
+      filter.accessDatasetIds.length > DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
+    ) {
+      // 分区 A（普通库或所有者库）与各分区 B（非空 API 库且非所有者且 _id IN 互斥切片）严格互补互斥，无 UNKNOWN 漏洞。
+      const partitions: ActiveListPartition[] = [
+        { kind: 'teamOwnerBase' },
+        ...this.chunkBatch(filter.accessDatasetIds, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE).map(
+          (ids) => ({ kind: 'teamOwnerGrantedIds' as const, ids })
+        )
+      ];
+      return buildPlan({
+        partitions,
+        axis: 'access',
+        maxPartParams: DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE + (filter.ownerTmbId !== null ? 1 : 0)
+      });
+    }
+
+    if (
+      filter.parentMode.kind === 'inFolders' &&
+      filter.parentMode.folderIds.length > DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
+    ) {
+      const partitions: ActiveListPartition[] = [
+        ...(filter.parentMode.includeRoot ? [{ kind: 'root' as const }] : []),
+        ...this.chunkBatch(filter.parentMode.folderIds, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE).map(
+          (ids) => ({ kind: 'folders' as const, ids })
+        )
+      ];
+      return buildPlan({
+        partitions,
+        axis: 'parent',
+        maxPartParams: DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
+      });
+    }
+
+    if (
+      filter.creatorTmbIds !== null &&
+      filter.creatorTmbIds.length > DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
+    ) {
+      return buildPlan({
+        partitions: this.chunkBatch(filter.creatorTmbIds, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE).map(
+          (ids) => ({ kind: 'creators', ids })
+        ),
+        axis: 'creators',
+        maxPartParams: DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
+      });
+    }
+
+    if (filter.creatorTmbIds !== null && filter.creatorTmbIds.length > 0) {
+      return buildPlan({
+        partitions: this.chunkBatch(filter.creatorTmbIds, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE).map(
+          (ids) => ({ kind: 'creators', ids })
+        ),
+        axis: 'creators',
+        maxPartParams: Math.min(filter.creatorTmbIds.length, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)
+      });
+    }
+
+    return buildPlan({
+      partitions: [{ kind: 'all' }],
+      axis: 'none',
+      maxPartParams: 0
+    });
+  }
+
+  private applyActiveListPartition<TOutput>(
+    baseQuery: SelectQueryBuilder<DatasetDatabase, 'datasets', TOutput>,
+    filter: ResolvedActiveListFilter,
+    plan: BudgetedActiveListPartitionPlan,
+    partition: ActiveListPartition
+  ): SelectQueryBuilder<DatasetDatabase, 'datasets', TOutput> {
+    let query = this.applyActiveListScalarPredicates(baseQuery, filter, {
+      includeAccessInSql: plan.pushAccessInSql,
+      includeCreatorsInSql: plan.pushCreatorsInSql,
+      includeParentScopeInSql: plan.pushParentScopeInSql
+    });
+
+    if (partition.kind === 'ids') {
+      query = query.where('_id', 'in', partition.ids);
+    } else if (partition.kind === 'teamOwnerBase') {
+      query = query.where((eb) => {
+        const branches: Array<Expression<SqlBool>> = [
+          sql<SqlBool>`(${sql.ref('api_dataset_server_json')} IS NULL OR JSON_TYPE(${sql.ref('api_dataset_server_json')}) = 'NULL')`
+        ];
+        if (filter.ownerTmbId !== null) {
+          branches.push(eb('tmb_id', '=', filter.ownerTmbId));
+        }
+        return eb.or(branches);
+      });
+    } else if (partition.kind === 'teamOwnerGrantedIds') {
+      query = query
+        .where(
+          sql<SqlBool>`(${sql.ref('api_dataset_server_json')} IS NOT NULL AND JSON_TYPE(${sql.ref('api_dataset_server_json')}) != 'NULL')`
+        )
+        .where('_id', 'in', partition.ids);
+      if (filter.ownerTmbId !== null) {
+        query = query.where('tmb_id', '!=', filter.ownerTmbId);
+      }
+    } else if (partition.kind === 'root') {
+      query = query.where('parent_id', 'is', null);
+    } else if (partition.kind === 'folders') {
+      query = query.where('parent_id', 'in', partition.ids);
+    } else if (partition.kind === 'creators') {
+      query = query.where('tmb_id', 'in', partition.ids);
+    }
+    return query;
+  }
+
+  private matchesActiveListPlanSnapshot(
+    filter: ResolvedActiveListFilter,
+    plan: BudgetedActiveListPartitionPlan,
+    row: {
+      _id: string;
+      tmb_id?: string;
+      parent_id?: string | null;
+      api_dataset_server_json?: unknown;
+    },
+    recheckParent = false
+  ): boolean {
+    if (plan.needsCreatorPostFilter) {
+      if (
+        row.tmb_id === undefined ||
+        plan.creatorSet === null ||
+        !plan.creatorSet.has(row.tmb_id)
+      ) {
         return false;
       }
+    }
+    if (plan.needsAccessPostFilter) {
       if (filter.access.kind === 'ids') {
-        if (accessIdSet === null || !accessIdSet.has(row._id)) return false;
+        if (plan.accessIdSet === null || !plan.accessIdSet.has(row._id)) return false;
       } else if (filter.access.kind === 'teamOwnerWithoutApiDataset') {
         const isApiNull = parseOptionalJson(row.api_dataset_server_json) === undefined;
         const isOwner = filter.ownerTmbId !== null && row.tmb_id === filter.ownerTmbId;
-        const isGranted = accessIdSet !== null && accessIdSet.has(row._id);
+        const isGranted = plan.accessIdSet !== null && plan.accessIdSet.has(row._id);
         if (!isApiNull && !isOwner && !isGranted) return false;
       }
+    }
+    if (plan.needsParentPostFilter || recheckParent) {
       if (filter.parentMode.kind === 'ids') {
-        if (parentIdSet === null || !parentIdSet.has(row._id)) return false;
+        if (plan.parentIdSet === null || !plan.parentIdSet.has(row._id)) return false;
       } else if (filter.parentMode.kind === 'root') {
         if (row.parent_id !== null) return false;
       } else if (filter.parentMode.kind === 'parent') {
@@ -850,111 +1131,55 @@ export class OceanBaseDatasetRepository
       } else if (filter.parentMode.kind === 'inFolders') {
         const matchesRoot = filter.parentMode.includeRoot && row.parent_id === null;
         const matchesFolder =
-          row.parent_id !== null && folderIdSet !== null && folderIdSet.has(row.parent_id);
+          row.parent_id !== null &&
+          row.parent_id !== undefined &&
+          plan.folderIdSet !== null &&
+          plan.folderIdSet.has(row.parent_id);
         if (!matchesRoot && !matchesFolder) return false;
       }
-      return true;
-    };
+    }
+    return true;
+  }
 
-    const seen = new Map<string, BudgetedDatasetRow>();
-    const collect = (rows: BudgetedDatasetRow[]) => {
-      for (const row of rows) {
-        if (!seen.has(row._id) && matchesRowSnapshot(row)) {
-          seen.set(row._id, row);
+  /** 按严格互斥分片 + `_id` 游标（LIMIT 500）分批读取，保障每条 SQL 有界且避免宽行全量驻留。 */
+  private async forEachActiveListPartitionCursorBatch<TRow extends { _id: string }>(
+    filter: ResolvedActiveListFilter,
+    plan: BudgetedActiveListPartitionPlan,
+    buildSelect: () => SelectQueryBuilder<DatasetDatabase, 'datasets', TRow>,
+    onBatch: (rows: TRow[]) => void
+  ): Promise<void> {
+    for (const partition of plan.partitions) {
+      if (partition.kind === 'ids' || partition.kind === 'teamOwnerGrantedIds') {
+        // _id 为主键且分片 ≤ 500 条，单条 LIMIT 500 查询即可覆盖整个互斥分片。
+        const rows = await this.applyActiveListPartition(buildSelect(), filter, plan, partition)
+          .orderBy('_id', 'asc')
+          .limit(DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)
+          .execute();
+        if (rows.length > 0) {
+          onBatch(rows);
         }
+        continue;
       }
-    };
 
-    const fetchByIdChunks = async (ids: readonly string[]) => {
-      for (const chunk of this.chunkBatch(ids, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)) {
-        const rows = await applyCommonRowFilters(
-          executor.selectFrom(DatasetTableName).select(LIST_ITEM_COLUMNS)
-        )
-          .where('_id', 'in', chunk)
-          .execute();
-        collect(rows);
+      let cursor: string | undefined;
+      while (true) {
+        let query = this.applyActiveListPartition(buildSelect(), filter, plan, partition)
+          .orderBy('_id', 'asc')
+          .limit(DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE);
+        if (cursor !== undefined) {
+          query = query.where('_id', '>', cursor);
+        }
+        const rows = await query.execute();
+        if (rows.length === 0) {
+          break;
+        }
+        onBatch(rows);
+        if (rows.length < DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE) {
+          break;
+        }
+        cursor = rows[rows.length - 1]!._id;
       }
-    };
-
-    if (filter.access.kind === 'ids' && filter.accessDatasetIds !== null) {
-      const targetIds =
-        parentIdSet !== null
-          ? filter.accessDatasetIds.filter((id) => parentIdSet.has(id))
-          : filter.accessDatasetIds;
-      if (targetIds.length === 0) return [];
-      await fetchByIdChunks(targetIds);
-      return Array.from(seen.values());
     }
-
-    if (filter.parentMode.kind === 'ids') {
-      await fetchByIdChunks(filter.parentMode.datasetIds);
-      return Array.from(seen.values());
-    }
-
-    if (filter.parentMode.kind === 'inFolders') {
-      if (filter.parentMode.includeRoot) {
-        const rootRows = await applyCommonRowFilters(
-          executor.selectFrom(DatasetTableName).select(LIST_ITEM_COLUMNS)
-        )
-          .where('parent_id', 'is', null)
-          .execute();
-        collect(rootRows);
-      }
-      for (const chunk of this.chunkBatch(
-        filter.parentMode.folderIds,
-        DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
-      )) {
-        const rows = await applyCommonRowFilters(
-          executor.selectFrom(DatasetTableName).select(LIST_ITEM_COLUMNS)
-        )
-          .where('parent_id', 'in', chunk)
-          .execute();
-        collect(rows);
-      }
-      return Array.from(seen.values());
-    }
-
-    if (filter.access.kind === 'teamOwnerWithoutApiDataset') {
-      const baseRows = await applyCommonRowFilters(
-        executor.selectFrom(DatasetTableName).select(LIST_ITEM_COLUMNS)
-      )
-        .where((eb) => {
-          const branches: Array<Expression<SqlBool>> = [
-            sql<SqlBool>`(${sql.ref('api_dataset_server_json')} IS NULL OR JSON_TYPE(${sql.ref('api_dataset_server_json')}) = 'NULL')`
-          ];
-          if (filter.ownerTmbId !== null) {
-            branches.push(eb('tmb_id', '=', filter.ownerTmbId));
-          }
-          return eb.or(branches);
-        })
-        .execute();
-      collect(baseRows);
-      if (filter.accessDatasetIds !== null && filter.accessDatasetIds.length > 0) {
-        await fetchByIdChunks(filter.accessDatasetIds);
-      }
-      return Array.from(seen.values());
-    }
-
-    if (filter.creatorTmbIds !== null && filter.creatorTmbIds.length > 0 && !pushCreatorInSql) {
-      for (const chunk of this.chunkBatch(
-        filter.creatorTmbIds,
-        DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
-      )) {
-        const rows = await applyCommonRowFilters(
-          executor.selectFrom(DatasetTableName).select(LIST_ITEM_COLUMNS)
-        )
-          .where('tmb_id', 'in', chunk)
-          .execute();
-        collect(rows);
-      }
-      return Array.from(seen.values());
-    }
-
-    const rows = await applyCommonRowFilters(
-      executor.selectFrom(DatasetTableName).select(LIST_ITEM_COLUMNS)
-    ).execute();
-    collect(rows);
-    return Array.from(seen.values());
   }
 
   private sortListItems<TRow extends Pick<DatasetSelectableRow, '_id' | 'update_time'>>(
@@ -1040,31 +1265,24 @@ export class OceanBaseDatasetRepository
     let cursor: { deleteTime: Date; id: string } | undefined;
     while (true) {
       let query = executor
-        .selectFrom(`${DatasetTableName} as d`)
-        .leftJoin(`${DatasetTableName} as p`, (join) =>
-          join
-            .onRef('p._id', '=', 'd.parent_id')
-            .onRef('p.team_id', '=', 'd.team_id')
-            .on('p.delete_time', 'is not', null)
-        )
-        .select(['d._id as _id', 'd.team_id as team_id', 'd.delete_time as delete_time'])
-        .where('d.delete_time', 'is not', null)
-        .where('p._id', 'is', null)
-        // 对齐 fg_ds_del_id (delete_time, _id) 列序，避免跨页回表全表扫描并保障同毫秒删除不重不漏。
-        .orderBy('d.delete_time', 'asc')
-        .orderBy('d._id', 'asc')
+        .selectFrom(DatasetTableName)
+        .select(['_id', 'team_id', 'parent_id', 'delete_time'])
+        // 使用 is_deleted 生成列等值定位 fg_ds_del_id (is_deleted, delete_time, _id)，确保首屏与续页均走索引范围扫描。
+        .where('is_deleted', '=', 1)
+        .orderBy('delete_time', 'asc')
+        .orderBy('_id', 'asc')
         .limit(DELETION_ROOT_BATCH_SIZE);
 
       if (cursor !== undefined) {
         const activeCursor = cursor;
         query = query
-          .where('d.delete_time', '>=', activeCursor.deleteTime)
+          .where('delete_time', '>=', activeCursor.deleteTime)
           .where((eb) =>
             eb.or([
-              eb('d.delete_time', '>', activeCursor.deleteTime),
+              eb('delete_time', '>', activeCursor.deleteTime),
               eb.and([
-                eb('d.delete_time', '=', activeCursor.deleteTime),
-                eb('d._id', '>', activeCursor.id)
+                eb('delete_time', '=', activeCursor.deleteTime),
+                eb('_id', '>', activeCursor.id)
               ])
             ])
           );
@@ -1074,14 +1292,39 @@ export class OceanBaseDatasetRepository
       if (rows.length === 0) {
         break;
       }
+      // 游标始终按本批实际扫描的最后一条原始行推进，避免整批均为已删子节点（吐出 0 条）时提前终止遍历。
       const lastRaw = rows[rows.length - 1]!;
       if (!(lastRaw.delete_time instanceof Date)) {
         break;
       }
       cursor = { deleteTime: lastRaw.delete_time, id: lastRaw._id };
 
+      const parentIds = Array.from(
+        new Set(
+          rows
+            .map((row) => row.parent_id)
+            .filter((parentId): parentId is string => parentId !== null)
+        )
+      );
+      const deletedParentTeamById = new Map<string, string>();
+      if (parentIds.length > 0) {
+        const parentRows = await executor
+          .selectFrom(DatasetTableName)
+          .select(['_id', 'team_id'])
+          .where('_id', 'in', parentIds)
+          // 故意使用 delete_time IS NOT NULL 而非 is_deleted = 1，防止 CBO 误选 fg_ds_del_id 而放弃 PRIMARY TABLE GET。
+          .where('delete_time', 'is not', null)
+          .execute();
+        for (const parentRow of parentRows) {
+          deletedParentTeamById.set(parentRow._id, parentRow.team_id);
+        }
+      }
+
+      const rootRows = rows.filter(
+        (row) => row.parent_id === null || deletedParentTeamById.get(row.parent_id) !== row.team_id
+      );
       const parsed = this.parseList(
-        rows.map((row) => ({ _id: row._id, teamId: row.team_id })),
+        rootRows.map((row) => ({ _id: row._id, teamId: row.team_id })),
         DatasetReadSchema.pick({ _id: true, teamId: true })
       );
       for (const row of parsed) {
@@ -2023,10 +2266,21 @@ export class OceanBaseDatasetRepository
     }
 
     if (this.needsBudgetedActiveListResolution(filter)) {
-      const matchedRows = this.sortListItems(
-        await this.collectBudgetedActiveListRows(executor, filter),
-        sort
+      const plan = this.planBudgetedActiveListPartitions(filter);
+      const matchedRows: Array<Pick<DatasetSelectableRow, (typeof LIST_ITEM_COLUMNS)[number]>> = [];
+      await this.forEachActiveListPartitionCursorBatch(
+        filter,
+        plan,
+        () => executor.selectFrom(DatasetTableName).select(LIST_ITEM_COLUMNS),
+        (batch) => {
+          for (const row of batch) {
+            if (this.matchesActiveListPlanSnapshot(filter, plan, row)) {
+              matchedRows.push(row);
+            }
+          }
+        }
       );
+      this.sortListItems(matchedRows, sort);
       return this.parseList(
         matchedRows.map((row) => this.mapListItemRow(row)),
         DatasetListItemReadSchema
@@ -2075,11 +2329,36 @@ export class OceanBaseDatasetRepository
     }
 
     if (this.needsBudgetedActiveListResolution(filter)) {
-      const matchedRows = await this.collectBudgetedActiveListRows(executor, filter);
-      return this.parseList(
-        matchedRows.map((row) => ({ _id: row._id, parentId: row.parent_id, type: row.type })),
-        DatasetParentLinkReadSchema
+      const plan = this.planBudgetedActiveListPartitions(filter);
+      // 仅投影链路窄列；绝不拉取 intro/avatar/chunk_settings_json 等宽列，仅在需内存复验时补最小列。
+      const selectCols: Array<keyof DatasetSelectableRow> = ['_id', 'parent_id', 'type'];
+      if (plan.needsAccessPostFilter || plan.needsCreatorPostFilter) {
+        selectCols.push('tmb_id');
+      }
+      if (plan.needsAccessPostFilter) {
+        selectCols.push('api_dataset_server_json');
+      }
+      const results: DatasetParentLinkDTO[] = [];
+      await this.forEachActiveListPartitionCursorBatch(
+        filter,
+        plan,
+        () => executor.selectFrom(DatasetTableName).select(selectCols),
+        (batch) => {
+          const matched =
+            plan.needsAccessPostFilter || plan.needsCreatorPostFilter || plan.needsParentPostFilter
+              ? batch.filter((row) => this.matchesActiveListPlanSnapshot(filter, plan, row))
+              : batch;
+          if (matched.length > 0) {
+            results.push(
+              ...this.parseList(
+                matched.map((row) => ({ _id: row._id, parentId: row.parent_id, type: row.type })),
+                DatasetParentLinkReadSchema
+              )
+            );
+          }
+        }
       );
+      return results;
     }
 
     const rows = await this.applyActiveListFilter(
@@ -2164,15 +2443,151 @@ export class OceanBaseDatasetRepository
     const safeLimit = Number.isFinite(limit) ? Math.trunc(limit) : 0;
 
     if (this.needsBudgetedActiveListResolution(filter)) {
-      const matchedRows = await this.collectBudgetedActiveListRows(executor, filter);
-      if (safeLimit <= 0 || matchedRows.length === 0) {
-        return { total: matchedRows.length, list: [] };
+      const plan = this.planBudgetedActiveListPartitions(filter);
+      const sortNeedsUpdateTime = sort !== 'createTimeAsc' && sort !== 'createTimeDesc';
+      const targetWindow = safeOffset + Math.max(0, safeLimit);
+      const compareEntry = (a: DatasetSortKeyRow, b: DatasetSortKeyRow) =>
+        compareDatasetListSortEntry(a, b, sort);
+      const recheckParent = filter.parentMode.kind !== 'any';
+
+      if (
+        plan.canExactCountInSql &&
+        (safeLimit <= 0 || targetWindow <= DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)
+      ) {
+        let total = 0;
+        for (const partition of plan.partitions) {
+          const countRow = await this.applyActiveListPartition(
+            executor.selectFrom(DatasetTableName).select(sql<string>`COUNT(*)`.as('cnt')),
+            filter,
+            plan,
+            partition
+          ).executeTakeFirst();
+          total += Number(countRow?.cnt ?? 0);
+        }
+        if (safeLimit <= 0 || total === 0) {
+          return { total, list: [] };
+        }
+
+        // 窗口 <= 500：每互斥分片直接 ORDER BY ... LIMIT targetWindow 并有界堆归并裁剪。
+        type FastDatasetRow = Pick<DatasetSelectableRow, (typeof LIST_ITEM_COLUMNS)[number]>;
+        const heap: Array<DatasetSortKeyRow & { row: FastDatasetRow }> = [];
+        for (const partition of plan.partitions) {
+          const rows = await this.applyListSort(
+            this.applyActiveListPartition(
+              executor.selectFrom(DatasetTableName).select(LIST_ITEM_COLUMNS),
+              filter,
+              plan,
+              partition
+            ),
+            sort
+          )
+            .limit(targetWindow)
+            .execute();
+          for (const row of rows) {
+            if (recheckParent && !this.matchesActiveListPlanSnapshot(filter, plan, row, true)) {
+              continue;
+            }
+            pushBoundedTopK(
+              heap,
+              {
+                _id: row._id,
+                _uMs: row.update_time?.getTime() ?? Number.NEGATIVE_INFINITY,
+                row
+              },
+              targetWindow,
+              compareEntry
+            );
+          }
+        }
+        heap.sort(compareEntry);
+        return {
+          total,
+          list: this.parseList(
+            heap.slice(safeOffset, targetWindow).map((entry) => this.mapListItemRow(entry.row)),
+            DatasetListItemReadSchema
+          )
+        };
       }
-      const sorted = this.sortListItems(matchedRows, sort);
+
+      // 多维超预算需内存复验或深分页窗口 > 500：游标窄列扫边计数边维护有界 top-K，再按最终页 ID 回查整行。
+      const scanCols: Array<keyof DatasetSelectableRow> = ['_id'];
+      if (sortNeedsUpdateTime) {
+        scanCols.push('update_time');
+      }
+      if (plan.needsAccessPostFilter || plan.needsCreatorPostFilter) {
+        scanCols.push('tmb_id');
+      }
+      if (plan.needsAccessPostFilter) {
+        scanCols.push('api_dataset_server_json');
+      }
+      if (plan.needsParentPostFilter || recheckParent) {
+        scanCols.push('parent_id');
+      }
+      let total = 0;
+      const keyHeap: DatasetSortKeyRow[] = [];
+      await this.forEachActiveListPartitionCursorBatch(
+        filter,
+        plan,
+        () => executor.selectFrom(DatasetTableName).select(scanCols),
+        (batch) => {
+          for (const row of batch) {
+            if (
+              (!plan.canExactCountInSql || recheckParent) &&
+              !this.matchesActiveListPlanSnapshot(filter, plan, row, recheckParent)
+            ) {
+              continue;
+            }
+            total += 1;
+            if (safeLimit > 0) {
+              pushBoundedTopK(
+                keyHeap,
+                {
+                  _id: row._id,
+                  _uMs:
+                    sortNeedsUpdateTime && row.update_time instanceof Date
+                      ? row.update_time.getTime()
+                      : Number.NEGATIVE_INFINITY
+                },
+                targetWindow,
+                compareEntry
+              );
+            }
+          }
+        }
+      );
+      if (safeLimit <= 0 || total === 0) {
+        return { total, list: [] };
+      }
+      keyHeap.sort(compareEntry);
+      const pageIds = keyHeap.slice(safeOffset, targetWindow).map((entry) => entry._id);
+      if (pageIds.length === 0) {
+        return { total, list: [] };
+      }
+
+      const fetchedRows: Array<Pick<DatasetSelectableRow, (typeof LIST_ITEM_COLUMNS)[number]>> = [];
+      for (const chunk of this.chunkBatch(pageIds, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)) {
+        const rows = await this.applyActiveListScalarPredicates(
+          executor.selectFrom(DatasetTableName).select(LIST_ITEM_COLUMNS),
+          filter,
+          {
+            includeAccessInSql: plan.pushAccessInSql,
+            includeCreatorsInSql: plan.pushCreatorsInSql,
+            includeParentScopeInSql: plan.pushParentScopeInSql
+          }
+        )
+          .where('_id', 'in', chunk)
+          .execute();
+        for (const row of rows) {
+          if (this.matchesActiveListPlanSnapshot(filter, plan, row, recheckParent)) {
+            fetchedRows.push(row);
+          }
+        }
+      }
+      this.sortListItems(fetchedRows, sort);
       return {
-        total: matchedRows.length,
+        total,
         list: this.parseList(
-          sorted.slice(safeOffset, safeOffset + safeLimit).map((row) => this.mapListItemRow(row)),
+          fetchedRows.map((row) => this.mapListItemRow(row)),
           DatasetListItemReadSchema
         )
       };

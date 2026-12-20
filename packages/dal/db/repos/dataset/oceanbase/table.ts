@@ -39,6 +39,7 @@ export type DatasetOceanBaseRow = {
   api_dataset_server_json: ColumnType<unknown, string | null, string | null>;
   api_dataset_permission_sync: Generated<number>;
   delete_time: Date | null;
+  is_deleted: Generated<number>;
   auto_sync: number | null;
   next_sync_at: Date | null;
   sync_all: number | null;
@@ -69,7 +70,7 @@ export type DatasetDatabase = {
  *
  * - 显式声明 `utf8mb4_bin` 保持与 MongoDB 一致的区分大小写等值比较与 24-hex 字典序；
  * - 无长度上限文本字段统一采用 `MEDIUMTEXT`，时间列统一采用毫秒精度 `DATETIME(3)`；
- * - 通过 `vector/agent/vlm_model_id_lower`、`has_model_issues`、`api_dataset_permission_sync` 生成列
+ * - 通过 `vector/agent/vlm_model_id_lower`、`has_model_issues`、`api_dataset_permission_sync`、`is_deleted` 生成列
  *   1:1 复刻大小写不敏感模型引用筛选与 Mongo 部分索引过滤能力；
  * - `ancestor_ids_json` 完整区分非文件夹 `NULL` 与根目录 `[]`，跨祖先反查走 `dataset_ancestors` ER 子表。
  */
@@ -109,6 +110,7 @@ export const DATASET_OCEANBASE_DDL = `CREATE TABLE IF NOT EXISTS \`datasets\` (
   \`api_dataset_server_json\` JSON NULL,
   \`api_dataset_permission_sync\` TINYINT(1) GENERATED ALWAYS AS (IF(JSON_TYPE(JSON_EXTRACT(\`api_dataset_server_json\`, '$.permissionSync')) = 'BOOLEAN' AND JSON_EXTRACT(\`api_dataset_server_json\`, '$.permissionSync') = true, 1, 0)) STORED,
   \`delete_time\` DATETIME(3) NULL,
+  \`is_deleted\` TINYINT(1) GENERATED ALWAYS AS (IF(\`delete_time\` IS NOT NULL, 1, 0)) STORED,
   \`auto_sync\` TINYINT(1) NULL,
   \`next_sync_at\` DATETIME(3) NULL,
   \`sync_all\` TINYINT(1) NULL DEFAULT 0,
@@ -125,7 +127,7 @@ export const DATASET_OCEANBASE_DDL = `CREATE TABLE IF NOT EXISTS \`datasets\` (
   KEY \`fg_ds_has_issues_id\` (\`has_model_issues\`, \`_id\`),
   KEY \`fg_ds_team_tmb\` (\`team_id\`, \`tmb_id\`, \`_id\`),
   KEY \`fg_ds_team_type_id\` (\`team_id\`, \`type\`, \`_id\`),
-  KEY \`fg_ds_del_id\` (\`delete_time\`, \`_id\`),
+  KEY \`fg_ds_del_id\` (\`is_deleted\`, \`delete_time\`, \`_id\`),
   KEY \`fg_ds_autosync\` (\`auto_sync\`, \`delete_time\`, \`_id\`),
   KEY \`fg_ds_vec_model_l\` (\`vector_model_id_lower\`, \`_id\`),
   KEY \`fg_ds_agent_model_l\` (\`agent_model_id_lower\`, \`_id\`),

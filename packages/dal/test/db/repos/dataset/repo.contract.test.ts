@@ -2048,9 +2048,11 @@ describe.each(obBackends)(
         }
       }
 
-      // 回归 Fix 1：同毫秒 deleteTime 跨页 iterateDeletionRoots 不重不漏且第 2 页仍走索引。
+      // 回归 Fix 1：首屏与续页均走 fg_ds_del_id 范围扫描（非全索引 MIN..MAX），父节点探测走 PRIMARY TABLE GET，
+      // 且同毫秒 deleteTime 跨页不重不漏（排除同团队已删子节点，保留孤儿已删子节点与跨团队已删子节点）。
       const sameDeleteTime = new Date('2026-12-01T00:00:00.123Z');
       const rootTeamId = createEntityId();
+      const crossTeamId = createEntityId();
       const rootIds: string[] = [];
       const sameMsRows: Array<Record<string, unknown>> = [];
       for (let i = 0; i < 105; i += 1) {
@@ -2068,13 +2070,40 @@ describe.each(obBackends)(
           update_time: sameDeleteTime
         });
       }
-      // 插入已标删子节点（父节点同样同毫秒已标删），不应被当作根吐出。
+      // 插入已标删同团队子节点（父节点同样同毫秒已标删），不应被当作根吐出。
+      const deletedChildId = createEntityId();
       sameMsRows.push({
-        _id: createEntityId(),
+        _id: deletedChildId,
         team_id: rootTeamId,
         tmb_id: tmbId,
         type: DatasetTypeEnum.dataset,
         name: 'del-child',
+        parent_id: rootIds[0]!,
+        delete_time: sameDeleteTime,
+        create_time: sameDeleteTime,
+        update_time: sameDeleteTime
+      });
+      // 插入孤儿已标删子节点（parent_id 指向不存在节点），仍应作为根吐出。
+      const orphanDeletedId = createEntityId();
+      sameMsRows.push({
+        _id: orphanDeletedId,
+        team_id: rootTeamId,
+        tmb_id: tmbId,
+        type: DatasetTypeEnum.dataset,
+        name: 'del-orphan-child',
+        parent_id: createEntityId(),
+        delete_time: sameDeleteTime,
+        create_time: sameDeleteTime,
+        update_time: sameDeleteTime
+      });
+      // 插入跨团队已标删子节点（parent_id 指向 rootTeamId 的已删父节点），不应被跨团队排除。
+      const crossTeamDeletedChildId = createEntityId();
+      sameMsRows.push({
+        _id: crossTeamDeletedChildId,
+        team_id: crossTeamId,
+        tmb_id: tmbId,
+        type: DatasetTypeEnum.dataset,
+        name: 'del-cross-team-child',
         parent_id: rootIds[0]!,
         delete_time: sameDeleteTime,
         create_time: sameDeleteTime,
@@ -2086,18 +2115,173 @@ describe.each(obBackends)(
         .execute();
       await sql.raw(`ANALYZE TABLE \`${DatasetTableName}\``).execute(executor);
       const delCaptured = await captureNonTx(() => Array.fromAsync(repo.iterateDeletionRoots()));
-      expect(delCaptured.length).toBeGreaterThanOrEqual(2);
       const delExplains = await explainQueries(delCaptured);
-      for (const explain of delExplains) {
-        expect(explain.plan, `iterateDeletionRoots paged: ${explain.sql}`).not.toContain(
+      const firstPageExplains = delExplains.filter(
+        (e) => e.sql.includes('`is_deleted`') && !e.sql.includes('`delete_time` >=')
+      );
+      const nextPageExplains = delExplains.filter(
+        (e) => e.sql.includes('`is_deleted`') && e.sql.includes('`delete_time` >=')
+      );
+      const parentProbeExplains = delExplains.filter(
+        (e) => e.sql.includes('`_id` in') && e.sql.includes('`delete_time` is not null')
+      );
+      expect(firstPageExplains.length).toBeGreaterThanOrEqual(1);
+      expect(nextPageExplains.length).toBeGreaterThanOrEqual(1);
+      expect(parentProbeExplains.length).toBeGreaterThanOrEqual(1);
+      for (const explain of firstPageExplains) {
+        expect(explain.plan, `iterateDeletionRoots first page: ${explain.sql}`).toContain(
+          'fg_ds_del_id'
+        );
+        expect(explain.plan, `iterateDeletionRoots first page: ${explain.sql}`).not.toContain(
+          'TABLE FULL SCAN'
+        );
+        expect(explain.plan, `iterateDeletionRoots first page: ${explain.sql}`).not.toMatch(
+          /range\(\s*MIN\s*,\s*MIN(?:\s*,\s*MIN)?\s*;\s*MAX\s*,\s*MAX(?:\s*,\s*MAX)?\s*\)/i
+        );
+      }
+      for (const explain of nextPageExplains) {
+        expect(explain.plan, `iterateDeletionRoots next page: ${explain.sql}`).toContain(
+          'fg_ds_del_id'
+        );
+        expect(explain.plan, `iterateDeletionRoots next page: ${explain.sql}`).not.toContain(
           'TABLE FULL SCAN'
         );
       }
-      const yieldedForTeam = (await Array.fromAsync(repo.iterateDeletionRoots()))
+      for (const explain of parentProbeExplains) {
+        expect(explain.plan, `iterateDeletionRoots parent probe: ${explain.sql}`).toContain(
+          'TABLE GET'
+        );
+        // OceanBase/SeekDB 主键点查在 EXPLAIN 中显示为 TABLE GET + range_key([datasets._id])（无二级索引回表）。
+        expect(explain.plan, `iterateDeletionRoots parent probe: ${explain.sql}`).toContain(
+          'range_key([datasets._id])'
+        );
+        expect(explain.plan, `iterateDeletionRoots parent probe: ${explain.sql}`).not.toContain(
+          'TABLE FULL SCAN'
+        );
+      }
+      const allYielded = await Array.fromAsync(repo.iterateDeletionRoots());
+      const yieldedForTeam = allYielded
         .filter((item) => item.teamId === rootTeamId)
         .map((item) => item._id);
-      expect(new Set(yieldedForTeam).size).toBe(rootIds.length);
-      expect(yieldedForTeam.sort()).toEqual([...rootIds].sort());
+      const expectedRootTeamIds = [...rootIds, orphanDeletedId].sort();
+      expect(new Set(yieldedForTeam).size).toBe(expectedRootTeamIds.length);
+      expect(yieldedForTeam).not.toContain(deletedChildId);
+      expect(yieldedForTeam.sort()).toEqual(expectedRootTeamIds);
+      const yieldedForCrossTeam = allYielded
+        .filter((item) => item.teamId === crossTeamId)
+        .map((item) => item._id);
+      expect(yieldedForCrossTeam).toEqual([crossTeamDeletedChildId]);
+
+      // 回归 Fix 3：teamOwnerWithoutApiDataset + 1,500 accessDatasetIds + 25 普通知识库：
+      // findActivePageForList({ offset: 0, limit: 1 }) 计数走 COUNT(*)、取页带 LIMIT，
+      // listActiveVisibleLinks 仅投影窄列（不含 intro/avatar/chunk_settings_json）。
+      const listBudgetTeam = createEntityId();
+      const ownerTmb = createEntityId();
+      const otherTmb = createEntityId();
+      const ordinaryRows: Array<{ _id: string; updateTime: Date }> = [];
+      for (let i = 0; i < 25; i += 1) {
+        const created = await repo.create({
+          data: {
+            teamId: listBudgetTeam,
+            tmbId: otherTmb,
+            name: `ordinary-${i}`,
+            intro: `intro-${i}`,
+            updateTime: new Date(`2026-10-01T00:00:${String(i).padStart(2, '0')}.000Z`)
+          }
+        });
+        ordinaryRows.push({ _id: created._id, updateTime: created.updateTime! });
+      }
+      const grantedApiDs = await repo.create({
+        data: {
+          teamId: listBudgetTeam,
+          tmbId: otherTmb,
+          name: 'granted-api-ds',
+          updateTime: new Date('2026-10-02T00:00:00.000Z'),
+          apiDatasetServer: { apiServer: { baseUrl: 'https://example.com', authorization: 'k' } }
+        }
+      });
+      // 未授权的他人 API 库，不应被返回。
+      await repo.create({
+        data: {
+          teamId: listBudgetTeam,
+          tmbId: otherTmb,
+          name: 'ungranted-api-ds',
+          updateTime: new Date('2026-10-03T00:00:00.000Z'),
+          apiDatasetServer: { apiServer: { baseUrl: 'https://example.com', authorization: 'k2' } }
+        }
+      });
+      const bigAccessIds = [
+        grantedApiDs._id,
+        ...Array.from({ length: 1499 }, () => createEntityId())
+      ];
+      const pageCaptured = await captureNonTx(() =>
+        repo.findActivePageForList({
+          teamId: listBudgetTeam,
+          access: {
+            kind: 'teamOwnerWithoutApiDataset',
+            ownerTmbId: ownerTmb,
+            datasetIds: bigAccessIds
+          },
+          parentScope: { kind: 'any' },
+          offset: 0,
+          limit: 1
+        })
+      );
+      const countSqls = pageCaptured.filter((q) => /\bcount\s*\(\s*\*\s*\)/i.test(q.sql));
+      const fetchSqls = pageCaptured.filter((q) => !/\bcount\s*\(\s*\*\s*\)/i.test(q.sql));
+      expect(countSqls.length).toBeGreaterThanOrEqual(4);
+      expect(fetchSqls.length).toBeGreaterThanOrEqual(4);
+      expect(
+        fetchSqls.every(
+          (q) =>
+            /\blimit\s+1\b/i.test(q.sql) ||
+            (/\blimit\s+\?/i.test(q.sql) && q.parameters[q.parameters.length - 1] === 1)
+        )
+      ).toBe(true);
+      const pageResult = await repo.findActivePageForList({
+        teamId: listBudgetTeam,
+        access: {
+          kind: 'teamOwnerWithoutApiDataset',
+          ownerTmbId: ownerTmb,
+          datasetIds: bigAccessIds
+        },
+        parentScope: { kind: 'any' },
+        offset: 0,
+        limit: 1
+      });
+      expect(pageResult.total).toBe(26);
+      expect(pageResult.list.map((r) => r._id)).toEqual([grantedApiDs._id]);
+
+      const linksCaptured = await captureNonTx(() =>
+        repo.listActiveVisibleLinks({
+          teamId: listBudgetTeam,
+          access: {
+            kind: 'teamOwnerWithoutApiDataset',
+            ownerTmbId: ownerTmb,
+            datasetIds: bigAccessIds
+          },
+          parentScope: { kind: 'any' }
+        })
+      );
+      expect(linksCaptured.length).toBeGreaterThanOrEqual(4);
+      for (const q of linksCaptured) {
+        const selectPart = q.sql.split(/\bfrom\b/i)[0] ?? '';
+        expect(selectPart).not.toContain('intro');
+        expect(selectPart).not.toContain('avatar');
+        expect(selectPart).not.toContain('chunk_settings_json');
+        expect(/\blimit\s+(?:500|\?)/i.test(q.sql)).toBe(true);
+      }
+      const linksResult = await repo.listActiveVisibleLinks({
+        teamId: listBudgetTeam,
+        access: {
+          kind: 'teamOwnerWithoutApiDataset',
+          ownerTmbId: ownerTmb,
+          datasetIds: bigAccessIds
+        },
+        parentScope: { kind: 'any' }
+      });
+      const expectedVisibleIds = [grantedApiDs._id, ...ordinaryRows.map((r) => r._id)].sort();
+      expect(linksResult.map((r) => r._id).sort()).toEqual(expectedVisibleIds);
     }, 120_000);
 
     it('matches Mongo limit semantics for findModelIssueScanPage (0=all, -1=1) and pages model iterators', async () => {
@@ -2201,51 +2385,57 @@ describe('OceanBaseDatasetRepository unit regressions (budgeted single-snapshot 
     }
     const mockOb = createMockOceanBaseKysely((query) => {
       if (query.sql.toLowerCase().includes('from `datasets`')) {
-        // 模拟候选读取与回表之间 staleId 已改名并迁出 targetParent。
-        return {
-          rows: [
-            {
-              _id: staleId,
-              parent_id: createEntityId(),
-              team_id: teamId,
-              tmb_id: createEntityId(),
-              avatar: '',
-              name: 'renamed-v2',
-              intro: '',
-              type: DatasetTypeEnum.dataset,
-              vector_model_id: null,
-              agent_model_id: null,
-              vlm_model_id: null,
-              vector_model: null,
-              agent_model: null,
-              vlm_model: null,
-              inherit_permission: 1,
-              create_time: new Date(),
-              update_time: new Date(),
-              api_dataset_server_json: null
-            },
-            {
-              _id: matchId,
-              parent_id: targetParent,
-              team_id: teamId,
-              tmb_id: createEntityId(),
-              avatar: '',
-              name: 'target-v1',
-              intro: '',
-              type: DatasetTypeEnum.dataset,
-              vector_model_id: null,
-              agent_model_id: null,
-              vlm_model_id: null,
-              vector_model: null,
-              agent_model: null,
-              vlm_model: null,
-              inherit_permission: 1,
-              create_time: new Date(),
-              update_time: new Date(),
-              api_dataset_server_json: null
-            }
-          ]
-        };
+        const hasMatchInChunk = query.parameters.includes(matchId);
+        if (/\bcount\s*\(\s*\*\s*\)/i.test(query.sql)) {
+          return { rows: [{ cnt: hasMatchInChunk ? '1' : '0' }] };
+        }
+        const rows = [];
+        if (query.parameters.includes(staleId)) {
+          // 模拟候选读取与回表之间 staleId 已改名并迁出 targetParent。
+          rows.push({
+            _id: staleId,
+            parent_id: createEntityId(),
+            team_id: teamId,
+            tmb_id: createEntityId(),
+            avatar: '',
+            name: 'renamed-v2',
+            intro: '',
+            type: DatasetTypeEnum.dataset,
+            vector_model_id: null,
+            agent_model_id: null,
+            vlm_model_id: null,
+            vector_model: null,
+            agent_model: null,
+            vlm_model: null,
+            inherit_permission: 1,
+            create_time: new Date(),
+            update_time: new Date(),
+            api_dataset_server_json: null
+          });
+        }
+        if (hasMatchInChunk) {
+          rows.push({
+            _id: matchId,
+            parent_id: targetParent,
+            team_id: teamId,
+            tmb_id: createEntityId(),
+            avatar: '',
+            name: 'target-v1',
+            intro: '',
+            type: DatasetTypeEnum.dataset,
+            vector_model_id: null,
+            agent_model_id: null,
+            vlm_model_id: null,
+            vector_model: null,
+            agent_model: null,
+            vlm_model: null,
+            inherit_permission: 1,
+            create_time: new Date(),
+            update_time: new Date(),
+            api_dataset_server_json: null
+          });
+        }
+        return { rows };
       }
       return { rows: [] };
     });

@@ -2905,6 +2905,140 @@ describe.each(obBackends)(
       });
       expect(sameOrRes.map((r) => r._id)).toEqual([budgetHit._id]);
 
+      // 回归 Fix 2（组合 AND）：700 个不同 requiredAllTagIds + 700 个 numericOrString eq AND
+      // 不触发 SeekDB 11049，单条 SQL 参数 <= 2000 且 EXISTS <= 16，仅命中全部 700 个值均匹配的第 1 条集合。
+      const comboTeam = createEntityId();
+      const comboDs = createEntityId();
+      const comboTagIds = Array.from({ length: 700 }, (_, i) => `combo-tag-${i}`);
+      const [comboHit] = await repo.createMany({
+        items: [
+          {
+            teamId: comboTeam,
+            tmbId,
+            datasetId: comboDs,
+            type: DatasetCollectionTypeEnum.file,
+            name: 'ComboHit',
+            nameSortKey: '0:combohit',
+            tags: comboTagIds.map((tagId, i) => ({ tagId, value: i }))
+          },
+          {
+            teamId: comboTeam,
+            tmbId,
+            datasetId: comboDs,
+            type: DatasetCollectionTypeEnum.file,
+            name: 'ComboMiss700',
+            nameSortKey: '0:combomiss700',
+            tags: comboTagIds.map((tagId, i) => ({ tagId, value: i === 699 ? -1 : i }))
+          }
+        ]
+      });
+      const comboFilters = comboTagIds.map((tagId, i) => ({
+        kind: 'numericOrString' as const,
+        tagId,
+        op: 'eq' as const,
+        value: i
+      }));
+      const capturedCombo = await captureNonTx(() =>
+        repo.listTagPrefilterCandidates({
+          teamId: comboTeam,
+          datasetId: comboDs,
+          requiredAllTagIds: comboTagIds,
+          andValueFilters: comboFilters
+        })
+      );
+      expect(capturedCombo.length).toBeGreaterThanOrEqual(1);
+      for (const q of capturedCombo) {
+        expect(q.parameters.length).toBeLessThanOrEqual(2000);
+        const existsCount = (q.sql.match(/\bexists\s*\(/gi) ?? []).length;
+        expect(existsCount).toBeLessThanOrEqual(16);
+      }
+      const comboRes = await repo.listTagPrefilterCandidates({
+        teamId: comboTeam,
+        datasetId: comboDs,
+        requiredAllTagIds: comboTagIds,
+        andValueFilters: comboFilters
+      });
+      expect(comboRes.map((r) => r._id)).toEqual([comboHit._id]);
+
+      // 回归 Fix 3：单父级 25+ 子集合 + 1,500 个 parentIds（无标签）：
+      // countByListFilter 全走 COUNT(*) 且不含 tags_json/raw_link；
+      // listPage({ offset: 0, limit: 5 }) 每条 SQL 带 LIMIT；
+      // listPermissionCandidates 仅投影 6 权限窄列且带 LIMIT。
+      const shardTeam = createEntityId();
+      const shardDs = createEntityId();
+      const hotParentId = createEntityId();
+      const childItems = Array.from({ length: 26 }, (_, i) => ({
+        teamId: shardTeam,
+        tmbId,
+        datasetId: shardDs,
+        parentId: hotParentId,
+        type: DatasetCollectionTypeEnum.file,
+        name: `Child-${String(i).padStart(2, '0')}`,
+        nameSortKey: `0:child-${String(i).padStart(2, '0')}`
+      }));
+      const createdChildren = await repo.createMany({ items: childItems });
+      const bigParentIds = [hotParentId, ...Array.from({ length: 1499 }, () => createEntityId())];
+      const shardFilter = {
+        teamId: shardTeam,
+        datasetId: shardDs,
+        parentScope: { kind: 'parents' as const, parentIds: bigParentIds }
+      };
+      const countCaptured = await captureNonTx(() =>
+        repo.countByListFilter({ filter: shardFilter })
+      );
+      expect(countCaptured.length).toBe(3);
+      for (const q of countCaptured) {
+        expect(q.sql).toMatch(/\bcount\s*\(\s*\*\s*\)/i);
+        expect(q.sql).not.toContain('tags_json');
+        expect(q.sql).not.toContain('raw_link');
+      }
+      expect(await repo.countByListFilter({ filter: shardFilter })).toBe(26);
+
+      const pageCaptured = await captureNonTx(() =>
+        repo.listPage({
+          filter: shardFilter,
+          sortBy: 'name',
+          sortOrder: 'asc',
+          offset: 0,
+          limit: 5
+        })
+      );
+      expect(pageCaptured.length).toBe(3);
+      for (const q of pageCaptured) {
+        expect(
+          /\blimit\s+5\b/i.test(q.sql) ||
+            (/\blimit\s+\?/i.test(q.sql) && q.parameters[q.parameters.length - 1] === 5)
+        ).toBe(true);
+      }
+      const shardPage = await repo.listPage({
+        filter: shardFilter,
+        sortBy: 'name',
+        sortOrder: 'asc',
+        offset: 0,
+        limit: 5
+      });
+      expect(shardPage.map((r) => r._id)).toEqual(createdChildren.slice(0, 5).map((r) => r._id));
+
+      const permCaptured = await captureNonTx(() =>
+        repo.listPermissionCandidates({ filter: shardFilter })
+      );
+      expect(permCaptured.length).toBe(3);
+      for (const q of permCaptured) {
+        const selectPart = q.sql.split(/\bfrom\b/i)[0] ?? '';
+        expect(selectPart).toContain('_id');
+        expect(selectPart).toContain('dataset_id');
+        expect(selectPart).toContain('tmb_id');
+        expect(selectPart).toContain('parent_id');
+        expect(selectPart).toContain('inherit_permission');
+        expect(selectPart).toContain('type');
+        expect(selectPart).not.toContain('tags_json');
+        expect(selectPart).not.toContain('raw_link');
+        expect(selectPart).not.toContain('`name`');
+        expect(/\blimit\s+(?:500|\?)/i.test(q.sql)).toBe(true);
+      }
+      const permRows = await repo.listPermissionCandidates({ filter: shardFilter });
+      expect(permRows.map((r) => r._id).sort()).toEqual(createdChildren.map((r) => r._id).sort());
+
       // 回归 Fix 5a：VARBINARY name_sort_key 严格区分尾空格，直查 / 分片 / 删除游标顺序一致。
       const spaceTeam = createEntityId();
       const spaceDs = createEntityId();
@@ -3173,9 +3307,10 @@ describe('OceanBaseDatasetCollectionRepository unit regressions (replay safety, 
     while (allowedIds.length < DEFAULT_OCEANBASE_MAX_BIND_PARAMS) {
       allowedIds.push(createEntityId());
     }
-    const { repo: listRepo, mockOb } = createMockRuntime(() => ({
-      rows: [
-        {
+    const { repo: listRepo, mockOb } = createMockRuntime((q) => {
+      const rows = [];
+      if (q.parameters.includes(mutatedId)) {
+        rows.push({
           _id: mutatedId,
           parent_id: null,
           tmb_id: createEntityId(),
@@ -3196,8 +3331,10 @@ describe('OceanBaseDatasetCollectionRepository unit regressions (replay safety, 
           external_file_id: null,
           api_file_id: null,
           sync_children: null
-        },
-        {
+        });
+      }
+      if (q.parameters.includes(validId)) {
+        rows.push({
           _id: validId,
           parent_id: null,
           tmb_id: createEntityId(),
@@ -3218,9 +3355,10 @@ describe('OceanBaseDatasetCollectionRepository unit regressions (replay safety, 
           external_file_id: null,
           api_file_id: null,
           sync_children: null
-        }
-      ]
-    }));
+        });
+      }
+      return { rows };
+    });
     const list = await listRepo.listPage({
       filter: {
         teamId,

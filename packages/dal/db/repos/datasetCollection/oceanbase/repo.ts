@@ -147,6 +147,8 @@ const MAX_LIST_LIMIT = 10_000;
 const DELETION_DATASET_BATCH_SIZE = 100;
 const PENDING_DELETION_LIMIT = 100;
 const ACTIVE_TRAINING_BATCH_SIZE = 500;
+// 单条 SQL 展开的相关 EXISTS 子查询硬上限，防止百级 AND 组合筛选在 SeekDB 触发 11049 查询内存超限。
+const MAX_TAG_PREFILTER_SQL_EXISTS = 16;
 
 const CHUNK_SETTING_FIELD_TO_COL = {
   trainingType: 'training_type',
@@ -357,12 +359,104 @@ const decodeSortKeyBuffer = (value: unknown): Buffer | null => {
   return null;
 };
 
-const BUDGETED_LIST_ROW_COLUMNS = [
-  ...LIST_ITEM_COLUMNS,
-  'name_sort_key',
+const PERMISSION_ITEM_COLUMNS = [
+  '_id',
   'dataset_id',
-  'inherit_permission'
+  'tmb_id',
+  'parent_id',
+  'inherit_permission',
+  'type'
 ] as const;
+
+type CollectionSortKeyRow = {
+  _id: string;
+  _sortKey: Buffer | null;
+  _cMs: number;
+  _uMs: number;
+};
+
+const compareCollectionSortEntry = (
+  a: CollectionSortKeyRow,
+  b: CollectionSortKeyRow,
+  sortBy: DatasetCollectionListSortBy,
+  dir: 'asc' | 'desc'
+): number => {
+  const mult = dir === 'desc' ? -1 : 1;
+  if (sortBy === 'name') {
+    if (a._sortKey === null && b._sortKey === null) {
+      return mult * compareOceanBaseUtf8(a._id, b._id);
+    }
+    if (a._sortKey === null) return -1 * mult;
+    if (b._sortKey === null) return 1 * mult;
+    // name_sort_key 已切换为 VARBINARY 精确字节序（无 PAD SPACE），与 Mongo 排序 1:1 等价。
+    const cmp = Buffer.compare(a._sortKey, b._sortKey);
+    return cmp !== 0 ? mult * cmp : mult * compareOceanBaseUtf8(a._id, b._id);
+  }
+  const aMs = sortBy === 'createTime' ? a._cMs : a._uMs;
+  const bMs = sortBy === 'createTime' ? b._cMs : b._uMs;
+  if (aMs !== bMs) {
+    return aMs < bMs ? -1 * mult : 1 * mult;
+  }
+  return mult * compareOceanBaseUtf8(a._id, b._id);
+};
+
+/** 维护容量为 `limit` 的有界最大堆（堆顶为当前 top-K 中最差项），保证跨分片归并内存严格有界。 */
+const pushBoundedTopK = <T>(
+  heap: T[],
+  item: T,
+  limit: number,
+  compare: (a: T, b: T) => number
+): void => {
+  if (limit <= 0) return;
+  if (heap.length < limit) {
+    heap.push(item);
+    let idx = heap.length - 1;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (compare(heap[idx]!, heap[parent]!) <= 0) break;
+      const tmp = heap[idx]!;
+      heap[idx] = heap[parent]!;
+      heap[parent] = tmp;
+      idx = parent;
+    }
+    return;
+  }
+  if (compare(item, heap[0]!) >= 0) return;
+  heap[0] = item;
+  let idx = 0;
+  while (true) {
+    const left = idx * 2 + 1;
+    const right = left + 1;
+    let worst = idx;
+    if (left < heap.length && compare(heap[left]!, heap[worst]!) > 0) {
+      worst = left;
+    }
+    if (right < heap.length && compare(heap[right]!, heap[worst]!) > 0) {
+      worst = right;
+    }
+    if (worst === idx) break;
+    const tmp = heap[idx]!;
+    heap[idx] = heap[worst]!;
+    heap[worst] = tmp;
+    idx = worst;
+  }
+};
+
+type ListPartition =
+  | { kind: 'ids'; ids: string[] }
+  | { kind: 'parents'; ids: string[] }
+  | { kind: 'all' };
+
+type BudgetedListPartitionPlan = {
+  partitions: ListPartition[];
+  pushParentsInSql: boolean;
+  pushTagsInSql: boolean;
+  needsParentPostFilter: boolean;
+  needsTagPostFilter: boolean;
+  canExactCountInSql: boolean;
+  tagFilters?: readonly { tagId: string; values: readonly (string | number)[] }[];
+  parentIdSet: Set<string> | null;
+};
 
 const matchesTagFiltersOnRow = (
   rawTags: unknown,
@@ -1053,10 +1147,14 @@ export class OceanBaseDatasetCollectionRepository
     };
   }
 
-  private applyListFilter<TOutput>(
+  private applyListScalarPredicates<TOutput>(
     base: SelectQueryBuilder<DatasetCollectionDatabase, 'dataset_collections', TOutput>,
     filter: ResolvedListFilter,
-    idWhitelistOverride?: readonly string[]
+    options: {
+      includeParentsInSql: boolean;
+      includeTagsInSql: boolean;
+      includeAllowedInSql: boolean;
+    }
   ): SelectQueryBuilder<DatasetCollectionDatabase, 'dataset_collections', TOutput> {
     let query = base
       .where('team_id', '=', filter.teamId)
@@ -1071,7 +1169,7 @@ export class OceanBaseDatasetCollectionRepository
       query = query.where('parent_id', 'is', null);
     } else if (filter.parentMode.kind === 'parent') {
       query = query.where('parent_id', '=', filter.parentMode.parentId);
-    } else if (filter.parentMode.kind === 'parents') {
+    } else if (options.includeParentsInSql && filter.parentMode.kind === 'parents') {
       query = query.where('parent_id', 'in', filter.parentMode.parentIds);
     }
 
@@ -1080,7 +1178,7 @@ export class OceanBaseDatasetCollectionRepository
       query = query.where(sqlLikeWithEscape(sql`LOWER(${sql.ref('name')})`, pattern));
     }
 
-    if (filter.tagFilters && filter.tagFilters.length > 0) {
+    if (options.includeTagsInSql && filter.tagFilters && filter.tagFilters.length > 0) {
       const conditions = filter.tagFilters.map((item) =>
         buildTagFilterItemExistsSql({
           teamId: filter.teamId,
@@ -1097,13 +1195,22 @@ export class OceanBaseDatasetCollectionRepository
             );
     }
 
-    if (idWhitelistOverride !== undefined) {
-      query = query.where('_id', 'in', [...idWhitelistOverride]);
-    } else if (filter.allowedCollectionIds !== undefined) {
+    if (options.includeAllowedInSql && filter.allowedCollectionIds !== undefined) {
       query = query.where('_id', 'in', filter.allowedCollectionIds);
     }
 
     return query;
+  }
+
+  private applyListFilter<TOutput>(
+    base: SelectQueryBuilder<DatasetCollectionDatabase, 'dataset_collections', TOutput>,
+    filter: ResolvedListFilter
+  ): SelectQueryBuilder<DatasetCollectionDatabase, 'dataset_collections', TOutput> {
+    return this.applyListScalarPredicates(base, filter, {
+      includeParentsInSql: true,
+      includeTagsInSql: true,
+      includeAllowedInSql: true
+    });
   }
 
   private resolvePausedScope(params: {
@@ -1144,160 +1251,171 @@ export class OceanBaseDatasetCollectionRepository
     return tagParams + parentParams + allowedParams > DEFAULT_OCEANBASE_MAX_BIND_PARAMS - 64;
   }
 
-  /** 参数超预算时，在单条行级 SELECT 内叠加可下推条件并在同一行快照上复验全部过滤条件，避免候选 ID 与回表间的数据撕裂。 */
-  private async collectBudgetedListRows(
-    executor: Kysely<DatasetCollectionDatabase>,
-    filter: ResolvedListFilter
-  ): Promise<
-    Array<Pick<DatasetCollectionSelectableRow, (typeof BUDGETED_LIST_ROW_COLUMNS)[number]>>
-  > {
-    type BudgetedCollectionRow = Pick<
-      DatasetCollectionSelectableRow,
-      (typeof BUDGETED_LIST_ROW_COLUMNS)[number]
-    >;
-
-    const allowedIdSet =
-      filter.allowedCollectionIds !== undefined ? new Set(filter.allowedCollectionIds) : null;
-    const parentIdSet =
-      filter.parentMode.kind === 'parents' ? new Set(filter.parentMode.parentIds) : null;
+  private planBudgetedListPartitions(filter: ResolvedListFilter): BudgetedListPartitionPlan {
+    const totalBudget = DEFAULT_OCEANBASE_MAX_BIND_PARAMS - 64;
+    const baseFixedParams = 5;
     const tagFilters =
       filter.tagFilters && filter.tagFilters.length > 0 ? filter.tagFilters : undefined;
-    const pushTagFiltersInSql =
-      tagFilters !== undefined && estimateTagFilterParams(tagFilters) <= 500;
-
-    const applyCommonSqlFilters = <TOutput>(
-      base: SelectQueryBuilder<DatasetCollectionDatabase, 'dataset_collections', TOutput>
-    ): SelectQueryBuilder<DatasetCollectionDatabase, 'dataset_collections', TOutput> => {
-      let query = base
-        .where('team_id', '=', filter.teamId)
-        .where('dataset_id', '=', filter.datasetId)
-        .where('delete_time', 'is', null);
-      if (filter.selectFolder) {
-        query = query.where('type', '=', DatasetCollectionTypeEnum.folder);
-      }
-      if (filter.parentMode.kind === 'root') {
-        query = query.where('parent_id', 'is', null);
-      } else if (filter.parentMode.kind === 'parent') {
-        query = query.where('parent_id', '=', filter.parentMode.parentId);
-      }
-      if (filter.nameContains) {
-        const pattern = `%${escapeOceanBaseLikePattern(filter.nameContains.toLowerCase())}%`;
-        query = query.where(sqlLikeWithEscape(sql`LOWER(${sql.ref('name')})`, pattern));
-      }
-      if (pushTagFiltersInSql && tagFilters !== undefined) {
-        const conditions = tagFilters.map((item) =>
-          buildTagFilterItemExistsSql({
-            teamId: filter.teamId,
-            datasetId: filter.datasetId,
-            tagId: item.tagId,
-            values: item.values
-          })
-        );
-        query =
-          conditions.length === 1
-            ? query.where(conditions[0]!)
-            : query.where(
-                (eb: ExpressionBuilder<DatasetCollectionDatabase, 'dataset_collections'>) =>
-                  eb.or(conditions)
-              );
-      }
-      return query;
-    };
-
-    const matchesRowSnapshot = (row: BudgetedCollectionRow): boolean => {
-      if (filter.selectFolder && row.type !== DatasetCollectionTypeEnum.folder) {
-        return false;
-      }
-      if (allowedIdSet !== null && !allowedIdSet.has(row._id)) {
-        return false;
-      }
-      if (filter.parentMode.kind === 'root') {
-        if (row.parent_id !== null) return false;
-      } else if (filter.parentMode.kind === 'parent') {
-        if (row.parent_id !== filter.parentMode.parentId) return false;
-      } else if (filter.parentMode.kind === 'parents') {
-        if (row.parent_id === null || parentIdSet === null || !parentIdSet.has(row.parent_id)) {
-          return false;
-        }
-      }
-      if (tagFilters !== undefined) {
-        return matchesTagFiltersOnRow(parseOptionalJson(row.tags_json), tagFilters);
-      }
-      return true;
-    };
-
-    const seen = new Map<string, BudgetedCollectionRow>();
-    const collect = (rows: BudgetedCollectionRow[]) => {
-      for (const row of rows) {
-        if (!seen.has(row._id) && matchesRowSnapshot(row)) {
-          seen.set(row._id, row);
-        }
-      }
-    };
-
-    const fetchByIdChunks = async (ids: readonly string[]) => {
-      for (const chunk of this.chunkBatch(ids, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)) {
-        const rows = await applyCommonSqlFilters(
-          executor.selectFrom(DatasetCollectionTableName).select(BUDGETED_LIST_ROW_COLUMNS)
-        )
-          .where('_id', 'in', chunk)
-          .execute();
-        collect(rows);
-      }
-    };
+    const tagParams = tagFilters !== undefined ? estimateTagFilterParams(tagFilters) : 0;
+    const parentIdSet =
+      filter.parentMode.kind === 'parents' ? new Set(filter.parentMode.parentIds) : null;
 
     if (filter.allowedCollectionIds !== undefined) {
-      await fetchByIdChunks(filter.allowedCollectionIds);
-      return Array.from(seen.values());
+      const partitions: ListPartition[] = this.chunkBatch(
+        filter.allowedCollectionIds,
+        DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
+      ).map((ids) => ({ kind: 'ids', ids }));
+      const maxPartitionParams = Math.min(
+        filter.allowedCollectionIds.length,
+        DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
+      );
+      const remaining = totalBudget - baseFixedParams - maxPartitionParams;
+      const pushParentsInSql =
+        filter.parentMode.kind !== 'parents' ||
+        (filter.parentMode.parentIds.length <= DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE &&
+          filter.parentMode.parentIds.length <= remaining);
+      const remainingAfterParents =
+        remaining -
+        (pushParentsInSql && filter.parentMode.kind === 'parents'
+          ? filter.parentMode.parentIds.length
+          : 0);
+      const pushTagsInSql =
+        tagFilters === undefined ||
+        (tagFilters.length <= MAX_TAG_PREFILTER_SQL_EXISTS &&
+          tagParams <= Math.min(500, remainingAfterParents));
+      const needsParentPostFilter = filter.parentMode.kind === 'parents' && !pushParentsInSql;
+      const needsTagPostFilter = tagFilters !== undefined && !pushTagsInSql;
+      return {
+        partitions,
+        pushParentsInSql,
+        pushTagsInSql,
+        needsParentPostFilter,
+        needsTagPostFilter,
+        canExactCountInSql: !needsParentPostFilter && !needsTagPostFilter,
+        tagFilters,
+        parentIdSet
+      };
     }
 
     if (filter.parentMode.kind === 'parents') {
-      for (const chunk of this.chunkBatch(
+      const partitions: ListPartition[] = this.chunkBatch(
         filter.parentMode.parentIds,
         DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
-      )) {
-        const rows = await applyCommonSqlFilters(
-          executor.selectFrom(DatasetCollectionTableName).select(BUDGETED_LIST_ROW_COLUMNS)
-        )
-          .where('parent_id', 'in', chunk)
+      ).map((ids) => ({ kind: 'parents', ids }));
+      const maxPartitionParams = Math.min(
+        filter.parentMode.parentIds.length,
+        DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
+      );
+      const remaining = totalBudget - baseFixedParams - maxPartitionParams;
+      const pushTagsInSql =
+        tagFilters === undefined ||
+        (tagFilters.length <= MAX_TAG_PREFILTER_SQL_EXISTS &&
+          tagParams <= Math.min(500, remaining));
+      const needsTagPostFilter = tagFilters !== undefined && !pushTagsInSql;
+      return {
+        partitions,
+        pushParentsInSql: false,
+        pushTagsInSql,
+        needsParentPostFilter: false,
+        needsTagPostFilter,
+        canExactCountInSql: !needsTagPostFilter,
+        tagFilters,
+        parentIdSet
+      };
+    }
+
+    // 仅 tagFilters 超预算：按 _id 游标有界分批扫主表并在窄列快照上内存复验，避免无界候选 Set 与宽行常驻。
+    return {
+      partitions: [{ kind: 'all' }],
+      pushParentsInSql: true,
+      pushTagsInSql: false,
+      needsParentPostFilter: false,
+      needsTagPostFilter: tagFilters !== undefined,
+      canExactCountInSql: tagFilters === undefined,
+      tagFilters,
+      parentIdSet
+    };
+  }
+
+  private applyListPartition<TOutput>(
+    base: SelectQueryBuilder<DatasetCollectionDatabase, 'dataset_collections', TOutput>,
+    filter: ResolvedListFilter,
+    plan: BudgetedListPartitionPlan,
+    partition: ListPartition
+  ): SelectQueryBuilder<DatasetCollectionDatabase, 'dataset_collections', TOutput> {
+    let query = this.applyListScalarPredicates(base, filter, {
+      includeParentsInSql: plan.pushParentsInSql,
+      includeTagsInSql: plan.pushTagsInSql,
+      includeAllowedInSql: false
+    });
+    if (partition.kind === 'ids') {
+      query = query.where('_id', 'in', partition.ids);
+    } else if (partition.kind === 'parents') {
+      query = query.where('parent_id', 'in', partition.ids);
+    }
+    return query;
+  }
+
+  private matchesListPlanSnapshot(
+    plan: BudgetedListPartitionPlan,
+    row: { parent_id?: string | null; tags_json?: unknown },
+    recheckTags = false
+  ): boolean {
+    if (plan.needsParentPostFilter) {
+      if (
+        row.parent_id === null ||
+        row.parent_id === undefined ||
+        plan.parentIdSet === null ||
+        !plan.parentIdSet.has(row.parent_id)
+      ) {
+        return false;
+      }
+    }
+    if ((plan.needsTagPostFilter || recheckTags) && plan.tagFilters !== undefined) {
+      return matchesTagFiltersOnRow(parseOptionalJson(row.tags_json), plan.tagFilters);
+    }
+    return true;
+  }
+
+  /** 按互斥分片 + `_id` 游标（LIMIT 500）分批读取，保障每条 SQL 有界且内存不随总行数膨胀。 */
+  private async forEachListPartitionCursorBatch<TRow extends { _id: string }>(
+    filter: ResolvedListFilter,
+    plan: BudgetedListPartitionPlan,
+    buildSelect: () => SelectQueryBuilder<DatasetCollectionDatabase, 'dataset_collections', TRow>,
+    onBatch: (rows: TRow[]) => void
+  ): Promise<void> {
+    for (const partition of plan.partitions) {
+      if (partition.kind === 'ids') {
+        // _id 为主键且每个分片 ≤ 500 条，单次带 LIMIT 500 查询即可覆盖整个分片。
+        const rows = await this.applyListPartition(buildSelect(), filter, plan, partition)
+          .orderBy('_id', 'asc')
+          .limit(DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)
           .execute();
-        collect(rows);
-      }
-      return Array.from(seen.values());
-    }
-
-    if (tagFilters !== undefined) {
-      const candidateIds = new Set<string>();
-      for (const item of tagFilters) {
-        for (const valChunk of this.chunkBatch(item.values, 200)) {
-          const rows = await executor
-            .selectFrom(DatasetCollectionTableName)
-            .select(['_id'])
-            .where('team_id', '=', filter.teamId)
-            .where('dataset_id', '=', filter.datasetId)
-            .where('delete_time', 'is', null)
-            .where(
-              buildTagFilterItemExistsSql({
-                teamId: filter.teamId,
-                datasetId: filter.datasetId,
-                tagId: item.tagId,
-                values: valChunk
-              })
-            )
-            .execute();
-          rows.forEach((r) => candidateIds.add(r._id));
+        if (rows.length > 0) {
+          onBatch(rows);
         }
+        continue;
       }
-      if (candidateIds.size === 0) return [];
-      await fetchByIdChunks(Array.from(candidateIds));
-      return Array.from(seen.values());
-    }
 
-    const rows = await applyCommonSqlFilters(
-      executor.selectFrom(DatasetCollectionTableName).select(BUDGETED_LIST_ROW_COLUMNS)
-    ).execute();
-    collect(rows);
-    return Array.from(seen.values());
+      let cursor: string | undefined;
+      while (true) {
+        let query = this.applyListPartition(buildSelect(), filter, plan, partition)
+          .orderBy('_id', 'asc')
+          .limit(DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE);
+        if (cursor !== undefined) {
+          query = query.where('_id', '>', cursor);
+        }
+        const rows = await query.execute();
+        if (rows.length === 0) {
+          break;
+        }
+        onBatch(rows);
+        if (rows.length < DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE) {
+          break;
+        }
+        cursor = rows[rows.length - 1]!._id;
+      }
+    }
   }
 
   /* ============ 1. 基础读取与增删 ============ */
@@ -4389,35 +4507,77 @@ export class OceanBaseDatasetCollectionRepository
     }
 
     const hasValueFilters = andValueFilters !== undefined && andValueFilters.length > 0;
+    // 合并顶层 requiredAllTagIds 与所有非 orGroup AND 叶子隐含的必选 tagId（100% 无损），
+    // 用单条 GROUP BY HAVING 承担核心预筛，仅占 1 个 EXISTS。
+    const mergedRequiredTagIds: string[] = [];
+    const mergedRequiredTagSet = new Set<string>();
+    const addMergedRequiredTag = (tagId: string) => {
+      if (!mergedRequiredTagSet.has(tagId)) {
+        mergedRequiredTagSet.add(tagId);
+        mergedRequiredTagIds.push(tagId);
+      }
+    };
+    for (const tagId of uniqueRequiredTagIds) {
+      addMergedRequiredTag(tagId);
+    }
+    if (andValueFilters !== undefined) {
+      for (const clause of andValueFilters) {
+        if (clause.kind !== 'orGroup') {
+          addMergedRequiredTag(clause.tagId);
+        }
+      }
+    }
+
+    const reserveForAnyTag = uniqueAnyTagIds.length > 0;
     const maxRequiredSql =
-      uniqueRequiredTagIds.length > 0
-        ? Math.min(uniqueRequiredTagIds.length, hasValueFilters ? 800 : totalBudget - 5)
+      mergedRequiredTagIds.length > 0
+        ? Math.min(
+            mergedRequiredTagIds.length,
+            reserveForAnyTag
+              ? Math.max(1, Math.floor((totalBudget - 8) / 2))
+              : hasValueFilters
+                ? 800
+                : totalBudget - 5
+          )
         : 0;
-    const pushedRequiredTagIds = uniqueRequiredTagIds.slice(0, maxRequiredSql);
-    const postFilterRequiredTagIds = uniqueRequiredTagIds.slice(maxRequiredSql);
+    const pushedRequiredTagIds = mergedRequiredTagIds.slice(0, maxRequiredSql);
+    const pushedRequiredTagSet = new Set(pushedRequiredTagIds);
+    const postFilterRequiredTagIds = uniqueRequiredTagIds.filter(
+      (tagId) => !pushedRequiredTagSet.has(tagId)
+    );
 
-    const anyTagChunkBudget = hasValueFilters
-      ? Math.min(800, Math.floor((totalBudget - 4) / 2))
-      : totalBudget - 4;
-    const anyTagChunks: Array<string[] | undefined> =
-      uniqueAnyTagIds.length > 0
-        ? chunkOceanBaseByParamBudget({
-            items: uniqueAnyTagIds,
-            estimateParams: () => 1,
-            maxParams: Math.max(1, anyTagChunkBudget)
-          })
-        : [undefined];
-    const maxTagChunkLen =
-      uniqueAnyTagIds.length > 0 ? Math.max(...anyTagChunks.map((chunk) => chunk?.length ?? 0)) : 0;
+    // 若必选标签集合已覆盖 anyTagIds 中任意一项，则无需再发射多余的 anyTag EXISTS。
+    const effectiveAnyTagIds =
+      uniqueAnyTagIds.length > 0 &&
+      !uniqueAnyTagIds.some((tagId) => pushedRequiredTagSet.has(tagId))
+        ? uniqueAnyTagIds
+        : [];
 
-    // 按完整 EXISTS 固定成本 + 绑定值精确记账，保证每条 SQL 参数数严格 ≤ totalBudget（< 2,000）。
+    // 按完整 EXISTS 固定成本 + 绑定值精确记账，保证每条 SQL 参数数严格 ≤ totalBudget（< 1,500）且 EXISTS ≤ MAX_TAG_PREFILTER_SQL_EXISTS。
     const requiredParamsCost =
       pushedRequiredTagIds.length === 0
         ? 0
         : pushedRequiredTagIds.length === 1
           ? 3
           : 3 + pushedRequiredTagIds.length;
+    const anyTagChunkBudget = hasValueFilters
+      ? Math.min(800, Math.max(1, totalBudget - 2 - requiredParamsCost - 2))
+      : Math.max(1, totalBudget - 4);
+    const anyTagChunks: Array<string[] | undefined> =
+      effectiveAnyTagIds.length > 0
+        ? chunkOceanBaseByParamBudget({
+            items: effectiveAnyTagIds,
+            estimateParams: () => 1,
+            maxParams: anyTagChunkBudget
+          })
+        : [undefined];
+    const maxTagChunkLen =
+      effectiveAnyTagIds.length > 0
+        ? Math.max(...anyTagChunks.map((chunk) => chunk?.length ?? 0))
+        : 0;
+
     let usedParams = 2 + requiredParamsCost + (maxTagChunkLen > 0 ? 2 + maxTagChunkLen : 0);
+    let usedExists = (pushedRequiredTagIds.length > 0 ? 1 : 0) + (maxTagChunkLen > 0 ? 1 : 0);
 
     type PlannedSqlClause =
       | { kind: 'leaf'; leaf: DatasetCollectionTagLeafPrefilter; maxArrayAllValues?: number }
@@ -4444,66 +4604,97 @@ export class OceanBaseDatasetCollectionRepository
 
       for (const clause of andValueFilters) {
         const remaining = totalBudget - usedParams;
+        const remainingExists = MAX_TAG_PREFILTER_SQL_EXISTS - usedExists;
         if (clause.kind === 'orGroup') {
           if (clause.branches.length === 0) continue;
           const nonEmptyBranches = clause.branches.filter(
             (leaf) => !(leaf.kind === 'arrayAll' && new Set(leaf.values).size === 0)
           );
           if (nonEmptyBranches.length === 0) return [];
-          const fullCost = nonEmptyBranches.reduce((sum, leaf) => sum + leafFullCost(leaf), 0);
-          if (fullCost <= remaining) {
-            plannedSqlClauses.push({ kind: 'orGroup', branches: nonEmptyBranches });
-            usedParams += fullCost;
-            continue;
+          if (nonEmptyBranches.length <= remainingExists) {
+            const fullCost = nonEmptyBranches.reduce((sum, leaf) => sum + leafFullCost(leaf), 0);
+            if (fullCost <= remaining) {
+              plannedSqlClauses.push({ kind: 'orGroup', branches: nonEmptyBranches });
+              usedParams += fullCost;
+              usedExists += nonEmptyBranches.length;
+              continue;
+            }
+            const minCost = nonEmptyBranches.reduce((sum, leaf) => sum + leafMinCost(leaf), 0);
+            const arrayAllBranches = nonEmptyBranches.filter((leaf) => leaf.kind === 'arrayAll');
+            if (arrayAllBranches.length > 0 && minCost <= remaining) {
+              const nonArrayCost = nonEmptyBranches.reduce(
+                (sum, leaf) => sum + (leaf.kind === 'arrayAll' ? 0 : leafFullCost(leaf)),
+                0
+              );
+              const cap = Math.max(
+                1,
+                Math.floor(
+                  (remaining - nonArrayCost - 4 * arrayAllBranches.length) /
+                    (2 * arrayAllBranches.length)
+                )
+              );
+              const actualCost = nonEmptyBranches.reduce((sum, leaf) => {
+                if (leaf.kind !== 'arrayAll') return sum + leafFullCost(leaf);
+                const k = Math.min(new Set(leaf.values).size, cap);
+                return sum + 4 + 2 * k;
+              }, 0);
+              plannedSqlClauses.push({
+                kind: 'orGroup',
+                branches: nonEmptyBranches,
+                maxArrayAllValues: cap
+              });
+              usedParams += actualCost;
+              usedExists += nonEmptyBranches.length;
+              clausesNeedingPostFilter.push(clause);
+              continue;
+            }
           }
-          const minCost = nonEmptyBranches.reduce((sum, leaf) => sum + leafMinCost(leaf), 0);
-          const arrayAllBranches = nonEmptyBranches.filter((leaf) => leaf.kind === 'arrayAll');
-          if (arrayAllBranches.length > 0 && minCost <= remaining) {
-            const nonArrayCost = nonEmptyBranches.reduce(
-              (sum, leaf) => sum + (leaf.kind === 'arrayAll' ? 0 : leafFullCost(leaf)),
-              0
-            );
-            const cap = Math.max(
-              1,
-              Math.floor(
-                (remaining - nonArrayCost - 4 * arrayAllBranches.length) /
-                  (2 * arrayAllBranches.length)
-              )
-            );
-            const actualCost = nonEmptyBranches.reduce((sum, leaf) => {
-              if (leaf.kind !== 'arrayAll') return sum + leafFullCost(leaf);
-              const k = Math.min(new Set(leaf.values).size, cap);
-              return sum + 4 + 2 * k;
-            }, 0);
-            plannedSqlClauses.push({
-              kind: 'orGroup',
-              branches: nonEmptyBranches,
-              maxArrayAllValues: cap
-            });
-            usedParams += actualCost;
-            clausesNeedingPostFilter.push(clause);
-            continue;
-          }
-          // OR 分支展开超预算时不拆丢分支，仅下推不漏项的 tag_id IN 预筛并保留完整内存精筛。
+          // OR 分支展开超 EXISTS 或参数预算时不拆丢分支，仅下推不漏项的 tag_id IN 预筛并保留完整内存精筛。
           const distinctTagIds = Array.from(new Set(nonEmptyBranches.map((leaf) => leaf.tagId)));
-          if (distinctTagIds.length > 0 && 2 + distinctTagIds.length <= remaining) {
+          const alreadyCoveredByRequired = distinctTagIds.some((tagId) =>
+            pushedRequiredTagSet.has(tagId)
+          );
+          if (
+            !alreadyCoveredByRequired &&
+            distinctTagIds.length > 0 &&
+            remainingExists >= 1 &&
+            2 + distinctTagIds.length <= remaining
+          ) {
             plannedSqlClauses.push({ kind: 'tagIdsPrefilter', tagIds: distinctTagIds });
             usedParams += 2 + distinctTagIds.length;
+            usedExists += 1;
           }
           clausesNeedingPostFilter.push(clause);
+          continue;
+        }
+
+        if (clause.kind === 'hasTag') {
+          if (pushedRequiredTagSet.has(clause.tagId)) {
+            continue;
+          }
+          const cost = leafFullCost(clause);
+          if (remainingExists >= 1 && cost <= remaining) {
+            plannedSqlClauses.push({ kind: 'leaf', leaf: clause });
+            usedParams += cost;
+            usedExists += 1;
+          } else {
+            clausesNeedingPostFilter.push(clause);
+          }
           continue;
         }
 
         if (clause.kind === 'arrayAll') {
           const uniqueCount = new Set(clause.values).size;
           const fullCost = 4 + 2 * uniqueCount;
-          if (fullCost <= remaining) {
+          if (remainingExists >= 1 && fullCost <= remaining) {
             plannedSqlClauses.push({ kind: 'leaf', leaf: clause });
             usedParams += fullCost;
-          } else if (remaining >= 6) {
+            usedExists += 1;
+          } else if (remainingExists >= 1 && remaining >= 6) {
             const cap = Math.floor((remaining - 4) / 2);
             plannedSqlClauses.push({ kind: 'leaf', leaf: clause, maxArrayAllValues: cap });
             usedParams += 4 + 2 * cap;
+            usedExists += 1;
             clausesNeedingPostFilter.push(clause);
           } else {
             clausesNeedingPostFilter.push(clause);
@@ -4512,9 +4703,10 @@ export class OceanBaseDatasetCollectionRepository
         }
 
         const cost = leafFullCost(clause);
-        if (cost <= remaining) {
+        if (remainingExists >= 1 && cost <= remaining) {
           plannedSqlClauses.push({ kind: 'leaf', leaf: clause });
           usedParams += cost;
+          usedExists += 1;
         } else {
           clausesNeedingPostFilter.push(clause);
         }
@@ -4595,7 +4787,8 @@ export class OceanBaseDatasetCollectionRepository
             HAVING COUNT(DISTINCT BINARY tv.tag_id) = ${pushedRequiredTagIds.length}
           )`
         );
-      } else if (anyTagChunk !== undefined && anyTagChunk.length > 0) {
+      }
+      if (anyTagChunk !== undefined && anyTagChunk.length > 0) {
         query = query.where(
           sql<SqlBool>`EXISTS (
             SELECT 1 FROM ${sql.table(DatasetCollectionTagValueTableName)} AS tv
@@ -4749,14 +4942,6 @@ export class OceanBaseDatasetCollectionRepository
       return [];
     }
 
-    const selectCols = [
-      '_id',
-      'dataset_id',
-      'tmb_id',
-      'parent_id',
-      'inherit_permission',
-      'type'
-    ] as const;
     const mapRows = (
       rows: Array<{
         _id: string;
@@ -4780,12 +4965,31 @@ export class OceanBaseDatasetCollectionRepository
       );
 
     if (this.needsListParamBudgeting(resolved)) {
-      const rows = await this.collectBudgetedListRows(executor, resolved);
-      return mapRows(rows);
+      const plan = this.planBudgetedListPartitions(resolved);
+      // 权限候选仅投影 6 权限列；仅当 tagFilters 无法下推 SQL 时才额外补读 tags_json 做行快照复验。
+      const selectCols = plan.needsTagPostFilter
+        ? ([...PERMISSION_ITEM_COLUMNS, 'tags_json'] as const)
+        : PERMISSION_ITEM_COLUMNS;
+      const results: DatasetCollectionPermissionItemDTO[] = [];
+      await this.forEachListPartitionCursorBatch(
+        resolved,
+        plan,
+        () => executor.selectFrom(DatasetCollectionTableName).select(selectCols),
+        (batch) => {
+          const matched =
+            plan.needsParentPostFilter || plan.needsTagPostFilter
+              ? batch.filter((row) => this.matchesListPlanSnapshot(plan, row))
+              : batch;
+          if (matched.length > 0) {
+            results.push(...mapRows(matched));
+          }
+        }
+      );
+      return results;
     }
 
     const rows = await this.applyListFilter(
-      executor.selectFrom(DatasetCollectionTableName).select(selectCols),
+      executor.selectFrom(DatasetCollectionTableName).select(PERMISSION_ITEM_COLUMNS),
       resolved
     ).execute();
     return mapRows(rows);
@@ -4818,6 +5022,8 @@ export class OceanBaseDatasetCollectionRepository
       maxLimit: MAX_LIST_LIMIT
     });
     const dir = sortOrder === 'desc' ? 'desc' : 'asc';
+    const sortCol =
+      sortBy === 'name' ? 'name_sort_key' : sortBy === 'createTime' ? 'create_time' : 'update_time';
 
     const mapItem = (row: {
       _id: string;
@@ -4866,41 +5072,144 @@ export class OceanBaseDatasetCollectionRepository
     });
 
     if (this.needsListParamBudgeting(resolved)) {
-      const rows = await this.collectBudgetedListRows(executor, resolved);
-      if (rows.length === 0) return [];
-      const allRows = rows.map((r) => ({
-        ...mapItem(r),
-        _sortKey: decodeSortKeyBuffer(r.name_sort_key),
-        _cMs: r.create_time?.getTime() ?? Number.NEGATIVE_INFINITY,
-        _uMs: r.update_time?.getTime() ?? Number.NEGATIVE_INFINITY
-      }));
-      const mult = dir === 'desc' ? -1 : 1;
-      allRows.sort((a, b) => {
-        if (sortBy === 'name') {
-          if (a._sortKey === null && b._sortKey === null) {
-            return mult * compareOceanBaseUtf8(a._id, b._id);
+      const plan = this.planBudgetedListPartitions(resolved);
+      const targetWindow = safeOffset + safeLimit;
+      const compareEntry = (a: CollectionSortKeyRow, b: CollectionSortKeyRow) =>
+        compareCollectionSortEntry(a, b, sortBy, dir);
+      const listCols =
+        sortBy === 'name' ? ([...LIST_ITEM_COLUMNS, 'name_sort_key'] as const) : LIST_ITEM_COLUMNS;
+
+      // 互斥可完全下推且窗口 <= 500：每分片直接 ORDER BY ... LIMIT targetWindow 并以有界堆归并裁剪。
+      if (plan.canExactCountInSql && targetWindow <= DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE) {
+        type FastListRow = Pick<
+          DatasetCollectionSelectableRow,
+          (typeof LIST_ITEM_COLUMNS)[number]
+        > & { name_sort_key?: unknown };
+        type FastHeapEntry = CollectionSortKeyRow & { row: FastListRow };
+        const heap: FastHeapEntry[] = [];
+        for (const partition of plan.partitions) {
+          const rows = (await this.applyListPartition(
+            executor.selectFrom(DatasetCollectionTableName).select(listCols),
+            resolved,
+            plan,
+            partition
+          )
+            .orderBy(sortCol, dir)
+            .orderBy('_id', dir)
+            .limit(targetWindow)
+            .execute()) as FastListRow[];
+          for (const row of rows) {
+            if (plan.tagFilters !== undefined && !this.matchesListPlanSnapshot(plan, row, true)) {
+              continue;
+            }
+            pushBoundedTopK(
+              heap,
+              {
+                _id: row._id,
+                _sortKey: sortBy === 'name' ? decodeSortKeyBuffer(row.name_sort_key) : null,
+                _cMs: row.create_time?.getTime() ?? Number.NEGATIVE_INFINITY,
+                _uMs: row.update_time?.getTime() ?? Number.NEGATIVE_INFINITY,
+                row
+              },
+              targetWindow,
+              compareEntry
+            );
           }
-          if (a._sortKey === null) return -1 * mult;
-          if (b._sortKey === null) return 1 * mult;
-          // name_sort_key 已切换为 VARBINARY 精确字节序（无 PAD SPACE），与 Mongo 排序 1:1 等价。
-          const cmp = Buffer.compare(a._sortKey, b._sortKey);
-          return cmp !== 0 ? mult * cmp : mult * compareOceanBaseUtf8(a._id, b._id);
         }
-        const aMs = sortBy === 'createTime' ? a._cMs : a._uMs;
-        const bMs = sortBy === 'createTime' ? b._cMs : b._uMs;
-        if (aMs !== bMs) {
-          return aMs < bMs ? -1 * mult : 1 * mult;
+        heap.sort(compareEntry);
+        return this.parseList(
+          heap.slice(safeOffset, targetWindow).map((entry) => mapItem(entry.row)),
+          DatasetCollectionListItemReadSchema
+        );
+      }
+
+      // 需内存复验或深分页窗口 > 500：先按 _id 游标窄列扫并维护有界 top-K，再按最终页 ID 回查整行。
+      const scanCols: Array<keyof DatasetCollectionSelectableRow> = ['_id', sortCol];
+      if (plan.needsParentPostFilter) {
+        scanCols.push('parent_id');
+      }
+      if (plan.tagFilters !== undefined) {
+        scanCols.push('tags_json');
+      }
+      const keyHeap: CollectionSortKeyRow[] = [];
+      await this.forEachListPartitionCursorBatch(
+        resolved,
+        plan,
+        () => executor.selectFrom(DatasetCollectionTableName).select(scanCols),
+        (batch) => {
+          for (const row of batch) {
+            if (
+              (plan.needsParentPostFilter || plan.tagFilters !== undefined) &&
+              !this.matchesListPlanSnapshot(plan, row, plan.tagFilters !== undefined)
+            ) {
+              continue;
+            }
+            pushBoundedTopK(
+              keyHeap,
+              {
+                _id: row._id,
+                _sortKey: sortBy === 'name' ? decodeSortKeyBuffer(row.name_sort_key) : null,
+                _cMs:
+                  sortBy === 'createTime' && row.create_time instanceof Date
+                    ? row.create_time.getTime()
+                    : Number.NEGATIVE_INFINITY,
+                _uMs:
+                  sortBy === 'updateTime' && row.update_time instanceof Date
+                    ? row.update_time.getTime()
+                    : Number.NEGATIVE_INFINITY
+              },
+              targetWindow,
+              compareEntry
+            );
+          }
         }
-        return mult * compareOceanBaseUtf8(a._id, b._id);
-      });
+      );
+      keyHeap.sort(compareEntry);
+      const pageIds = keyHeap.slice(safeOffset, targetWindow).map((entry) => entry._id);
+      if (pageIds.length === 0) {
+        return [];
+      }
+
+      type FetchedListRow = Pick<
+        DatasetCollectionSelectableRow,
+        (typeof LIST_ITEM_COLUMNS)[number]
+      > & { name_sort_key?: unknown };
+      const fetched: Array<CollectionSortKeyRow & { row: FetchedListRow }> = [];
+      for (const chunk of this.chunkBatch(pageIds, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)) {
+        const rows = (await this.applyListScalarPredicates(
+          executor.selectFrom(DatasetCollectionTableName).select(listCols),
+          resolved,
+          {
+            includeParentsInSql: plan.pushParentsInSql,
+            includeTagsInSql: plan.pushTagsInSql,
+            includeAllowedInSql: false
+          }
+        )
+          .where('_id', 'in', chunk)
+          .execute()) as FetchedListRow[];
+        for (const row of rows) {
+          if (
+            (plan.needsParentPostFilter || plan.tagFilters !== undefined) &&
+            !this.matchesListPlanSnapshot(plan, row, plan.tagFilters !== undefined)
+          ) {
+            continue;
+          }
+          fetched.push({
+            _id: row._id,
+            _sortKey: sortBy === 'name' ? decodeSortKeyBuffer(row.name_sort_key) : null,
+            _cMs: row.create_time?.getTime() ?? Number.NEGATIVE_INFINITY,
+            _uMs: row.update_time?.getTime() ?? Number.NEGATIVE_INFINITY,
+            row
+          });
+        }
+      }
+      fetched.sort(compareEntry);
       return this.parseList(
-        allRows.slice(safeOffset, safeOffset + safeLimit),
+        fetched.map((entry) => mapItem(entry.row)),
         DatasetCollectionListItemReadSchema
       );
     }
 
-    const sortCol =
-      sortBy === 'name' ? 'name_sort_key' : sortBy === 'createTime' ? 'create_time' : 'update_time';
     const rows = await this.applyListFilter(
       executor
         .selectFrom(DatasetCollectionTableName)
@@ -4926,8 +5235,42 @@ export class OceanBaseDatasetCollectionRepository
     }
 
     if (this.needsListParamBudgeting(resolved)) {
-      const rows = await this.collectBudgetedListRows(executor, resolved);
-      return rows.length;
+      const plan = this.planBudgetedListPartitions(resolved);
+      if (plan.canExactCountInSql) {
+        let total = 0;
+        for (const partition of plan.partitions) {
+          const row = await this.applyListPartition(
+            executor.selectFrom(DatasetCollectionTableName).select(sql<string>`COUNT(*)`.as('cnt')),
+            resolved,
+            plan,
+            partition
+          ).executeTakeFirst();
+          total += Number(row?.cnt ?? 0);
+        }
+        return total;
+      }
+
+      const selectCols: Array<keyof DatasetCollectionSelectableRow> = ['_id'];
+      if (plan.needsParentPostFilter) {
+        selectCols.push('parent_id');
+      }
+      if (plan.needsTagPostFilter) {
+        selectCols.push('tags_json');
+      }
+      let total = 0;
+      await this.forEachListPartitionCursorBatch(
+        resolved,
+        plan,
+        () => executor.selectFrom(DatasetCollectionTableName).select(selectCols),
+        (batch) => {
+          for (const row of batch) {
+            if (this.matchesListPlanSnapshot(plan, row)) {
+              total += 1;
+            }
+          }
+        }
+      );
+      return total;
     }
 
     const row = await this.applyListFilter(
