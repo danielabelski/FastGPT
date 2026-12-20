@@ -2150,18 +2150,19 @@ export class OceanBaseDatasetDataRepository
     return writeTx.run(async (exec) => {
       let deletedTotal = 0;
       for (const idChunk of this.chunkBatch(validIds, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)) {
-        await exec
-          .deleteFrom(DatasetDataIndexTableName)
-          .where('team_id', '=', normalizedTeamId)
-          .where('dataset_id', '=', normalizedDatasetId)
-          .where('dataset_data_id', 'in', idChunk)
-          .execute();
+        // 先删父表再删子表，与 lockParentAndIndexes 保持父→子锁序，防止 0 子行竞态留孤儿及 AB-BA 死锁。
         const res = await exec
           .deleteFrom(DatasetDataTableName)
           .where('team_id', '=', normalizedTeamId)
           .where('dataset_id', '=', normalizedDatasetId)
           .where('_id', 'in', idChunk)
           .executeTakeFirst();
+        await exec
+          .deleteFrom(DatasetDataIndexTableName)
+          .where('team_id', '=', normalizedTeamId)
+          .where('dataset_id', '=', normalizedDatasetId)
+          .where('dataset_data_id', 'in', idChunk)
+          .execute();
         deletedTotal += Number(res?.numDeletedRows ?? 0n);
       }
       return deletedTotal;
@@ -4300,14 +4301,15 @@ export class OceanBaseDatasetDataRepository
     if (normalizedId === null) return 0;
 
     return writeTx.run(async (exec) => {
-      await exec
-        .deleteFrom(DatasetDataIndexTableName)
-        .where('dataset_data_id', '=', normalizedId)
-        .execute();
+      // 先删父表再删子表，与 lockParentAndIndexes 保持父→子锁序，防止 0 子行竞态留孤儿及 AB-BA 死锁。
       const res = await exec
         .deleteFrom(DatasetDataTableName)
         .where('_id', '=', normalizedId)
         .executeTakeFirst();
+      await exec
+        .deleteFrom(DatasetDataIndexTableName)
+        .where('dataset_data_id', '=', normalizedId)
+        .execute();
       return Number(res?.numDeletedRows ?? 0n);
     });
   }
@@ -4341,13 +4343,7 @@ export class OceanBaseDatasetDataRepository
     return writeTx.run(async (exec) => {
       let deletedTotal = 0;
       for (const idChunk of this.chunkBatch(validIds, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)) {
-        await exec
-          .deleteFrom(DatasetDataIndexTableName)
-          .where('team_id', '=', normalizedTeamId)
-          .where('dataset_id', '=', normalizedDatasetId)
-          .where('collection_id', '=', normalizedCollectionId)
-          .where('dataset_data_id', 'in', idChunk)
-          .execute();
+        // 先删父表再删子表，与 lockParentAndIndexes 保持父→子锁序，防止 0 子行竞态留孤儿及 AB-BA 死锁。
         const res = await exec
           .deleteFrom(DatasetDataTableName)
           .where('team_id', '=', normalizedTeamId)
@@ -4355,6 +4351,13 @@ export class OceanBaseDatasetDataRepository
           .where('collection_id', '=', normalizedCollectionId)
           .where('_id', 'in', idChunk)
           .executeTakeFirst();
+        await exec
+          .deleteFrom(DatasetDataIndexTableName)
+          .where('team_id', '=', normalizedTeamId)
+          .where('dataset_id', '=', normalizedDatasetId)
+          .where('collection_id', '=', normalizedCollectionId)
+          .where('dataset_data_id', 'in', idChunk)
+          .execute();
         deletedTotal += Number(res?.numDeletedRows ?? 0n);
       }
       return deletedTotal;
@@ -4454,14 +4457,15 @@ export class OceanBaseDatasetDataRepository
             if (batch.length === 0) break;
 
             const batchIds = batch.map((row) => row._id);
-            await exec
-              .deleteFrom(DatasetDataIndexTableName)
-              .where('dataset_data_id', 'in', batchIds)
-              .execute();
+            // 先删父表再删子表，与 lockParentAndIndexes 保持父→子锁序，防止 0 子行竞态留孤儿及 AB-BA 死锁。
             const res = await exec
               .deleteFrom(DatasetDataTableName)
               .where('_id', 'in', batchIds)
               .executeTakeFirst();
+            await exec
+              .deleteFrom(DatasetDataIndexTableName)
+              .where('dataset_data_id', 'in', batchIds)
+              .execute();
             deletedTotal += Number(res?.numDeletedRows ?? 0n);
 
             if (batch.length < DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE) break;

@@ -213,7 +213,7 @@ it.skipIf(!redisUrl)('rebuilds changed indexes after a legacy synonym failure', 
   }
 });
 
-it('commits reconciliation on companion Mongo when synonym is disabled and fails closed before callback when enabled in mixed mode', async () => {
+it('fails closed before callback in mixed mode after OB-20 regardless of synonym flag, and commits in pure Mongo mode', async () => {
   const previousSynonymEnabled = serviceEnv.DATASET_SYNONYM_ENABLED;
   const origRunInTransaction = dalTransaction.runInTransaction;
   const mockOb = createMockOceanBaseKysely(() => ({ rows: [] }));
@@ -261,8 +261,30 @@ it('commits reconciliation on companion Mongo when synonym is disabled and fails
       usageId: training.usageId
     });
 
-    // 2. 关闭同义词：走伴生 Mongo 正常收尾清除训练状态
+    // 2. 关闭同义词：PR OB-20 后 DatasetDataRepoToken / DatasetQaTrainingRepoToken 已具备 OB 能力而 DatasetCollectionRepoToken 仍为 Mongo-only，同样在回调前 fail-closed
     Object.assign(serviceEnv, { DATASET_SYNONYM_ENABLED: false });
+    let callbackExecutedDisabled = false;
+    vi.spyOn(dalTransaction, 'runInTransaction').mockImplementationOnce((callback, options) =>
+      origRunInTransaction(async (tx) => {
+        callbackExecutedDisabled = true;
+        return callback(tx);
+      }, options)
+    );
+    await expect(reconcileDatasetTraining(scope.collectionId)).rejects.toThrow(
+      DbConfigurationError
+    );
+    expect(callbackExecutedDisabled).toBe(false);
+    expect(oceanBaseTxSpy).not.toHaveBeenCalled();
+    expect(
+      (await injectRepo(DatasetCollectionRepoToken).findById({ id: scope.collectionId }))?.training
+    ).toMatchObject({
+      status: 'active',
+      usageId: training.usageId
+    });
+
+    // 3. 纯 Mongo 模式下关闭同义词正常收尾清除训练状态
+    await closeDbRuntime();
+    configureDalRuntime({ dialect: 'mongo' });
     await reconcileDatasetTraining(scope.collectionId);
     expect(oceanBaseTxSpy).not.toHaveBeenCalled();
     expect(

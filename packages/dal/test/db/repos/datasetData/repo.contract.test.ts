@@ -2316,4 +2316,156 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
       { repos: [DatasetDataRepoToken] }
     );
   }, 120_000);
+
+  it('deletes parent dataset_datas before child dataset_data_indexes and avoids orphan rows under concurrent write/delete', async () => {
+    if (ctx.dialect !== 'oceanbase') {
+      return;
+    }
+    const obDb = getObDb();
+    const teamId = createEntityId();
+    const tmbId = createEntityId();
+    const datasetId = createEntityId();
+    const collectionId = createEntityId();
+
+    const makeIds = async (count: number) => {
+      const ids = Array.from({ length: count }, () => createEntityId());
+      await repo.createMany({
+        items: ids.map((_id, idx) => ({
+          _id,
+          teamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: `delete-order-${idx}`,
+          a: '',
+          chunkIndex: idx,
+          indexes: [
+            { type: DatasetDataIndexTypeEnum.default, dataId: `vec-${_id}`, text: `t-${idx}` }
+          ]
+        }))
+      });
+      return ids;
+    };
+
+    const assertParentDeletedBeforeChild = async (
+      run: (tx: Parameters<Parameters<typeof runInTransaction>[0]>[0]) => Promise<unknown>
+    ) => {
+      await runInTransaction(
+        async (tx) => {
+          const txExecutor = getOceanBaseExecutor<DatasetDataDatabase>({ tx }).getExecutor();
+          const spy = vi.spyOn(txExecutor, 'executeQuery');
+          const statements: string[] = [];
+          try {
+            await run(tx);
+            for (const call of spy.mock.calls) {
+              if (call[0] !== undefined) {
+                statements.push(call[0].sql.toLowerCase());
+              }
+            }
+          } finally {
+            spy.mockRestore();
+          }
+          const parentIdx = statements.findIndex((s) =>
+            s.includes(`delete from \`${DatasetDataTableName}\``)
+          );
+          const childIdx = statements.findIndex((s) =>
+            s.includes(`delete from \`${DatasetDataIndexTableName}\``)
+          );
+          expect(parentIdx).toBeGreaterThanOrEqual(0);
+          expect(childIdx).toBeGreaterThan(parentIdx);
+        },
+        { repos: [DatasetDataRepoToken] }
+      );
+    };
+
+    const [idSingle, idBatch, idIds, idScope] = await makeIds(4);
+    await assertParentDeletedBeforeChild((tx) => repo.deleteById({ id: idSingle!, tx }));
+    await assertParentDeletedBeforeChild((tx) =>
+      repo.deleteBatch({ teamId, datasetId, ids: [idBatch!], tx })
+    );
+    await assertParentDeletedBeforeChild((tx) =>
+      repo.deleteByIds({ teamId, datasetId, collectionId, ids: [idIds!], tx })
+    );
+    await assertParentDeletedBeforeChild((tx) =>
+      repo.deleteByScope({ scope: { teamId, datasetId, collectionId }, tx })
+    );
+    expect(idScope).toBeDefined();
+
+    // 真实并发竞态回归：父行初始 0 子行时，T1 锁父行后写入子行，T2 并发 deleteById 必须等待父锁并在提交后同步清零子表，零孤儿行。
+    const raceId = createEntityId();
+    await repo.createMany({
+      items: [
+        {
+          _id: raceId,
+          teamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: 'race-parent-no-indexes',
+          a: '',
+          chunkIndex: 0,
+          indexes: []
+        }
+      ]
+    });
+
+    let resolveT1Locked!: () => void;
+    const t1Locked = new Promise<void>((resolve) => {
+      resolveT1Locked = resolve;
+    });
+    let resolveT2Started!: () => void;
+    const t2Started = new Promise<void>((resolve) => {
+      resolveT2Started = resolve;
+    });
+
+    const t1 = runInTransaction(
+      async (tx) => {
+        const txDb = getOceanBaseExecutor<DatasetDataDatabase>({ tx });
+        await txDb
+          .selectFrom(DatasetDataTableName)
+          .select('_id')
+          .where('_id', '=', raceId)
+          .forUpdate()
+          .executeTakeFirstOrThrow();
+        resolveT1Locked();
+        await t2Started;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        await txDb
+          .insertInto(DatasetDataIndexTableName)
+          .values({
+            dataset_data_id: raceId,
+            seq: 0,
+            team_id: teamId,
+            dataset_id: datasetId,
+            collection_id: collectionId,
+            index_type: DatasetDataIndexTypeEnum.custom,
+            vector_id: `race-vec-${raceId}`,
+            index_text: 'concurrent child'
+          })
+          .execute();
+      },
+      { repos: [DatasetDataRepoToken] }
+    );
+
+    const t2 = (async () => {
+      await t1Locked;
+      resolveT2Started();
+      return repo.deleteById({ id: raceId });
+    })();
+
+    const [, deletedCount] = await Promise.all([t1, t2]);
+    expect(deletedCount).toBe(1);
+    const remainingParents = await obDb
+      .selectFrom(DatasetDataTableName)
+      .select('_id')
+      .where('_id', '=', raceId)
+      .execute();
+    const orphanChildren = await obDb
+      .selectFrom(DatasetDataIndexTableName)
+      .select('dataset_data_id')
+      .where('dataset_data_id', '=', raceId)
+      .execute();
+    expect(remainingParents).toHaveLength(0);
+    expect(orphanChildren).toHaveLength(0);
+  }, 60_000);
 });

@@ -240,14 +240,15 @@ export class OceanBaseVectorTaskRepository
     id,
     tx
   }: Parameters<VectorTaskRepository['claim']>[0]): Promise<VectorTask[]> {
-    const outerServerTime = tx !== undefined ? await this.getServerTime(tx) : undefined;
+    // 首行绑定并校验活跃运行时/事务方言与数据源，先于参数校验与服务端时钟读取 fail-closed。
+    const writeTx = this.prepareWriteTx(tx);
     if (id === undefined && tx === undefined) {
       throw new DbConfigurationError('Batch vector task claims require an active transaction');
     }
 
     if (id !== undefined) {
       const normalizedId = this.normalizeId(id);
-      return this.prepareWriteTx(undefined).run(async (exec, activeTx) => {
+      return writeTx.run(async (exec, activeTx) => {
         const now = await this.getServerTime(activeTx);
         const leaseToken = createEntityId();
         const nextExpiredTime = new Date(now.getTime() + LEASE);
@@ -272,7 +273,7 @@ export class OceanBaseVectorTaskRepository
     }
 
     const activeOuterTx = tx!;
-    const now = outerServerTime!;
+    const now = await this.getServerTime(activeOuterTx);
     const leaseToken = createEntityId();
     const nextExpiredTime = new Date(now.getTime() + LEASE);
 

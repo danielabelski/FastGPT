@@ -248,6 +248,17 @@ describe.each(
       await expect(
         repo.claim({ storeKey: scope.storeKey, tx: foreignManaged.session })
       ).rejects.toThrow(DbConfigurationError);
+      const assertOpenSpy = vi.spyOn(getDbRuntime(), 'assertOpen').mockImplementationOnce(() => {
+        throw new DbConfigurationError('DbRuntime is closed');
+      });
+      try {
+        await expect(repo.claim({ storeKey: scope.storeKey, id: 'not-an-id' })).rejects.toThrow(
+          DbConfigurationError
+        );
+        expect(assertOpenSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        assertOpenSpy.mockRestore();
+      }
     } finally {
       foreignManaged.dispose();
     }

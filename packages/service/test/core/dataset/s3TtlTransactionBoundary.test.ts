@@ -8,8 +8,17 @@ import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import { DatasetSynonymRepoToken } from '@fastgpt/dal/db/repos/datasetSynonym/repo';
 import { DatasetSynonymMappingRepoToken } from '@fastgpt/dal/db/repos/datasetSynonymMapping/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
-import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
-import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
+import { createMongoRuntimeDeps } from '@fastgpt/dal/db/mongo/runtime';
+import {
+  closeDbRuntime,
+  configureDbRuntime,
+  getConfiguredDbRuntime
+} from '@fastgpt/dal/db/runtime';
+import {
+  createMockOceanBaseKysely,
+  createOceanBaseTestHarness,
+  type OceanBaseTestHarness
+} from '@fastgpt/dal/testing';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { hashStr } from '@fastgpt/global/common/string/tools';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
@@ -72,7 +81,15 @@ const restoreMongoRuntime = async () => {
   configureDalRuntime({ dialect: 'mongo' });
 };
 
-const withHybridOceanBaseMongoRuntime = async (fn: () => Promise<void>) => {
+const defaultMockOceanBaseResponder: Parameters<typeof createMockOceanBaseKysely>[0] = (query) =>
+  query.sql.trimStart().toLowerCase().startsWith('select')
+    ? { rows: [] }
+    : { rows: [], numAffectedRows: BigInt(1) };
+
+const withHybridOceanBaseMongoRuntime = async (
+  fn: (ctx: { mockOb?: ReturnType<typeof createMockOceanBaseKysely> }) => Promise<void>,
+  mockResponder: Parameters<typeof createMockOceanBaseKysely>[0] = defaultMockOceanBaseResponder
+) => {
   await closeDbRuntime();
   try {
     if (sharedObUrl) {
@@ -81,15 +98,26 @@ const withHybridOceanBaseMongoRuntime = async (fn: () => Promise<void>) => {
         mainWriteUrl: sharedObUrl,
         requireLegacyMongo: true
       });
+      await fn({ mockOb: undefined });
     } else {
-      configureDalRuntime({
+      const fallbackMongoMainUrl = (process.env.MONGODB_URI ?? '').trim();
+      if (fallbackMongoMainUrl.length === 0) {
+        throw new DbConfigurationError('MONGODB_URI is required for hybrid test fallbackMongo');
+      }
+      const mockOb = createMockOceanBaseKysely(mockResponder);
+      const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
+      configureDbRuntime({
         dialect: 'oceanbase',
         mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_hybrid_boundary',
-        requireLegacyMongo: true,
-        transactionRunner: async ({ execute }) => execute({ engine: 'oceanbase-hybrid' })
+        oceanBaseExecutorResolver: () => mockOb.db,
+        transactionRunner: async ({ execute }) => execute(mockOb.db),
+        fallbackMongo: {
+          mainWriteUrl: fallbackMongoMainUrl,
+          ...mongoDeps
+        }
       });
+      await fn({ mockOb });
     }
-    await fn();
   } finally {
     await restoreMongoRuntime();
   }
@@ -395,7 +423,7 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
 
     const { calls: txCalls } = spyOnRunInTransaction();
 
-    await withHybridOceanBaseMongoRuntime(async () => {
+    await withHybridOceanBaseMongoRuntime(async ({ mockOb }) => {
       // PR OB-20 后 DatasetDataRepoToken 与 S3TtlRepoToken 均已支持 OceanBase，混合模式下纯文本与带图均在同一 OceanBase 事务内提交。
       const textIds = await createPendingDatasetData({
         scope,
@@ -404,9 +432,12 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       });
       expect(textIds).toHaveLength(1);
       expect(txCalls[0]?.repos).toEqual([DatasetDataRepoToken]);
-      expect(await injectRepo(DatasetDataRepoToken).findById({ id: textIds[0]! })).toMatchObject({
-        q: 'text-only chunk'
-      });
+      expect(txCalls[0]?.callbackRan).toBe(true);
+      if (sharedObUrl) {
+        expect(await injectRepo(DatasetDataRepoToken).findById({ id: textIds[0]! })).toMatchObject({
+          q: 'text-only chunk'
+        });
+      }
 
       const obImageKey = `dataset/${datasetId}/ob-pending-img.png`;
       await injectRepo(S3TtlRepoToken).create({
@@ -421,12 +452,28 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
       });
       expect(obImageIds).toHaveLength(1);
       expect(txCalls[1]?.repos).toEqual([DatasetDataRepoToken, S3TtlRepoToken]);
-      await expect(
-        injectRepo(S3TtlRepoToken).findPendingKeys({
-          bucketName: S3Buckets.private,
-          keys: [obImageKey]
-        })
-      ).resolves.toEqual([]);
+      expect(txCalls[1]?.callbackRan).toBe(true);
+      if (sharedObUrl) {
+        await expect(
+          injectRepo(S3TtlRepoToken).findPendingKeys({
+            bucketName: S3Buckets.private,
+            keys: [obImageKey]
+          })
+        ).resolves.toEqual([]);
+      } else {
+        expect(mockOb).toBeDefined();
+        expect(
+          mockOb!.queries.some(
+            (query) =>
+              query.sql.toLowerCase().includes('insert') && query.sql.includes('`dataset_datas`')
+          )
+        ).toBe(true);
+        expect(
+          mockOb!.queries.some(
+            (query) => query.sql.toLowerCase().includes('delete') && query.sql.includes('`s3_ttls`')
+          )
+        ).toBe(true);
+      }
       expect(await countDatasetDataDocs({ collectionId })).toBe(0);
     });
 
