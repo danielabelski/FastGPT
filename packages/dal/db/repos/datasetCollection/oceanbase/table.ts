@@ -14,7 +14,7 @@ export type DatasetCollectionOceanBaseRow = {
 
   type: string;
   name: string;
-  name_sort_key: string | null;
+  name_sort_key: ColumnType<Buffer | string | null, Buffer | null, Buffer | null>;
   tags_json: ColumnType<unknown, string | null, string | null>;
 
   create_time: Date | null;
@@ -113,7 +113,7 @@ export const DATASET_COLLECTION_OCEANBASE_DDL = `CREATE TABLE IF NOT EXISTS \`da
   \`dataset_id\` VARCHAR(24) NOT NULL,
   \`type\` VARCHAR(32) NOT NULL,
   \`name\` MEDIUMTEXT NOT NULL,
-  \`name_sort_key\` VARCHAR(512) NULL,
+  \`name_sort_key\` VARBINARY(2048) NULL,
   \`tags_json\` JSON NULL,
   \`create_time\` DATETIME(3) NULL,
   \`update_time\` DATETIME(3) NULL,

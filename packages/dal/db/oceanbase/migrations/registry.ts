@@ -530,7 +530,7 @@ export const coreOceanBaseDdlMigrations: readonly OceanBaseDdlMigration[] = [
   \`dataset_id\` VARCHAR(24) NOT NULL,
   \`type\` VARCHAR(32) NOT NULL,
   \`name\` MEDIUMTEXT NOT NULL,
-  \`name_sort_key\` VARCHAR(512) NULL,
+  \`name_sort_key\` VARBINARY(2048) NULL,
   \`tags_json\` JSON NULL,
   \`create_time\` DATETIME(3) NULL,
   \`update_time\` DATETIME(3) NULL,

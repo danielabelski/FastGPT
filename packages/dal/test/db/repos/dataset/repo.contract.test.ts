@@ -8,8 +8,10 @@ import { DbRecordCorruptedError } from '@fastgpt/dal/db/errors';
 import { MAX_MONGO_INSERT_CHUNK_SIZE } from '@fastgpt/dal/db/mongo/query';
 import {
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
+  DEFAULT_OCEANBASE_MAX_BIND_PARAMS,
   getOceanBaseExecutor
 } from '@fastgpt/dal/db/oceanbase/base';
+import { OceanBaseDatasetRepository } from '../../../../db/repos/dataset/oceanbase/repo';
 import { DatasetRepoToken } from '@fastgpt/dal/db/repos/dataset/repo';
 import type { DatasetRepository } from '@fastgpt/dal/db/repos/dataset/repo.type';
 import { coreMongoCollections } from '@fastgpt/dal/db/repos/registry';
@@ -18,6 +20,7 @@ import {
   assertLegacyMongoIndexUpgradeInPlace,
   captureAndExplainMongoQuery,
   createContractBackends,
+  createMockOceanBaseKysely,
   createMongoTestHarness,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
@@ -2044,6 +2047,240 @@ describe.each(obBackends)(
           expect(explain.plan, `${target.name}: ${explain.sql}`).not.toContain('TABLE FULL SCAN');
         }
       }
+
+      // 回归 Fix 1：同毫秒 deleteTime 跨页 iterateDeletionRoots 不重不漏且第 2 页仍走索引。
+      const sameDeleteTime = new Date('2026-12-01T00:00:00.123Z');
+      const rootTeamId = createEntityId();
+      const rootIds: string[] = [];
+      const sameMsRows: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < 105; i += 1) {
+        const rid = createEntityId();
+        rootIds.push(rid);
+        sameMsRows.push({
+          _id: rid,
+          team_id: rootTeamId,
+          tmb_id: tmbId,
+          type: DatasetTypeEnum.folder,
+          name: `del-root-${i}`,
+          parent_id: null,
+          delete_time: sameDeleteTime,
+          create_time: sameDeleteTime,
+          update_time: sameDeleteTime
+        });
+      }
+      // 插入已标删子节点（父节点同样同毫秒已标删），不应被当作根吐出。
+      sameMsRows.push({
+        _id: createEntityId(),
+        team_id: rootTeamId,
+        tmb_id: tmbId,
+        type: DatasetTypeEnum.dataset,
+        name: 'del-child',
+        parent_id: rootIds[0]!,
+        delete_time: sameDeleteTime,
+        create_time: sameDeleteTime,
+        update_time: sameDeleteTime
+      });
+      await executor
+        .insertInto(DatasetTableName)
+        .values(sameMsRows as any)
+        .execute();
+      await sql.raw(`ANALYZE TABLE \`${DatasetTableName}\``).execute(executor);
+      const delCaptured = await captureNonTx(() => Array.fromAsync(repo.iterateDeletionRoots()));
+      expect(delCaptured.length).toBeGreaterThanOrEqual(2);
+      const delExplains = await explainQueries(delCaptured);
+      for (const explain of delExplains) {
+        expect(explain.plan, `iterateDeletionRoots paged: ${explain.sql}`).not.toContain(
+          'TABLE FULL SCAN'
+        );
+      }
+      const yieldedForTeam = (await Array.fromAsync(repo.iterateDeletionRoots()))
+        .filter((item) => item.teamId === rootTeamId)
+        .map((item) => item._id);
+      expect(new Set(yieldedForTeam).size).toBe(rootIds.length);
+      expect(yieldedForTeam.sort()).toEqual([...rootIds].sort());
+    }, 120_000);
+
+    it('matches Mongo limit semantics for findModelIssueScanPage (0=all, -1=1) and pages model iterators', async () => {
+      const teamId = createEntityId();
+      const tmbId = createEntityId();
+      const modelId = `Model-Parity-${createEntityId()}`;
+      const d1 = await repo.create({
+        data: { teamId, tmbId, name: 'ds-1', agentModelId: modelId }
+      });
+      const d2 = await repo.create({
+        data: { teamId, tmbId, name: 'ds-2', agentModelId: modelId }
+      });
+
+      const pagePos = await repo.findModelIssueScanPage({
+        teamId,
+        modelIds: [modelId],
+        existingOnly: false,
+        limit: 2
+      });
+      expect(pagePos.map((r) => r._id).sort()).toEqual([d1._id, d2._id].sort());
+
+      const pageZero = await repo.findModelIssueScanPage({
+        teamId,
+        modelIds: [modelId],
+        existingOnly: false,
+        limit: 0
+      });
+      expect(pageZero.map((r) => r._id).sort()).toEqual([d1._id, d2._id].sort());
+
+      const pageNeg = await repo.findModelIssueScanPage({
+        teamId,
+        modelIds: [modelId],
+        existingOnly: false,
+        limit: -1
+      });
+      expect(pageNeg).toHaveLength(1);
+
+      // 验证单模型跨多页 iterateModelReferences / iterateModelReplacementRows 使用有界 LIMIT 分页且全量有序去重。
+      const executor = getOceanBaseExecutor();
+      const pagedTeamId = createEntityId();
+      const pagedModel = `model-paged-${createEntityId()}`;
+      const pagedIds: string[] = [];
+      const pagedRows: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < 205; i += 1) {
+        const id = createEntityId();
+        pagedIds.push(id);
+        pagedRows.push({
+          _id: id,
+          team_id: pagedTeamId,
+          tmb_id: tmbId,
+          type: DatasetTypeEnum.dataset,
+          name: `paged-${i}`,
+          agent_model_id: pagedModel,
+          delete_time: null
+        });
+      }
+      await executor
+        .insertInto(DatasetTableName)
+        .values(pagedRows as any)
+        .execute();
+      const capturedRefQueries: Array<{ sql: string; parameters: readonly unknown[] }> = [];
+      const { captureNonTx } = createOceanBaseExplainCapture({
+        executor,
+        repoToken: DatasetRepoToken
+      });
+      const refCaptured = await captureNonTx(() =>
+        Array.fromAsync(
+          repo.iterateModelReferences({ teamId: pagedTeamId, modelIds: [pagedModel] })
+        )
+      );
+      capturedRefQueries.push(...refCaptured);
+      expect(capturedRefQueries.length).toBeGreaterThanOrEqual(2);
+      expect(
+        capturedRefQueries.every(
+          (q) =>
+            /\blimit\s+200\b/i.test(q.sql) ||
+            (/\blimit\s+\?/i.test(q.sql) && q.parameters[q.parameters.length - 1] === 200)
+        )
+      ).toBe(true);
+      const refOut = await Array.fromAsync(
+        repo.iterateModelReferences({ teamId: pagedTeamId, modelIds: [pagedModel] })
+      );
+      expect(refOut.map((r) => r._id)).toEqual([...pagedIds].sort());
+      const repOut = await Array.fromAsync(
+        repo.iterateModelReplacementRows({ teamId: pagedTeamId, modelIds: [pagedModel] })
+      );
+      expect(repOut.map((r) => r._id)).toEqual([...pagedIds].sort());
     }, 120_000);
   }
 );
+
+describe('OceanBaseDatasetRepository unit regressions (budgeted single-snapshot reads)', () => {
+  it('enforces name/parent predicates on the final row fetch when accessDatasetIds exceeds param budget', async () => {
+    const teamId = createEntityId();
+    const targetParent = createEntityId();
+    const staleId = createEntityId();
+    const matchId = createEntityId();
+    const accessIds = [staleId, matchId];
+    while (accessIds.length < DEFAULT_OCEANBASE_MAX_BIND_PARAMS) {
+      accessIds.push(createEntityId());
+    }
+    const mockOb = createMockOceanBaseKysely((query) => {
+      if (query.sql.toLowerCase().includes('from `datasets`')) {
+        // 模拟候选读取与回表之间 staleId 已改名并迁出 targetParent。
+        return {
+          rows: [
+            {
+              _id: staleId,
+              parent_id: createEntityId(),
+              team_id: teamId,
+              tmb_id: createEntityId(),
+              avatar: '',
+              name: 'renamed-v2',
+              intro: '',
+              type: DatasetTypeEnum.dataset,
+              vector_model_id: null,
+              agent_model_id: null,
+              vlm_model_id: null,
+              vector_model: null,
+              agent_model: null,
+              vlm_model: null,
+              inherit_permission: 1,
+              create_time: new Date(),
+              update_time: new Date(),
+              api_dataset_server_json: null
+            },
+            {
+              _id: matchId,
+              parent_id: targetParent,
+              team_id: teamId,
+              tmb_id: createEntityId(),
+              avatar: '',
+              name: 'target-v1',
+              intro: '',
+              type: DatasetTypeEnum.dataset,
+              vector_model_id: null,
+              agent_model_id: null,
+              vlm_model_id: null,
+              vector_model: null,
+              agent_model: null,
+              vlm_model: null,
+              inherit_permission: 1,
+              create_time: new Date(),
+              update_time: new Date(),
+              api_dataset_server_json: null
+            }
+          ]
+        };
+      }
+      return { rows: [] };
+    });
+    const fakeRuntime = {
+      dialect: 'oceanbase' as const,
+      assertOpen: () => undefined,
+      getOceanBaseExecutorResolver: () => () => mockOb.db,
+      getTransactionRunner:
+        () =>
+        async ({ execute }: any) =>
+          execute(mockOb.db),
+      resolveEffectiveDatasource: (ds: any) => ds,
+      getLogger: () => ({
+        debug: () => undefined,
+        info: () => undefined,
+        warn: () => undefined,
+        error: () => undefined
+      })
+    };
+    const obRepo = new OceanBaseDatasetRepository(fakeRuntime as any);
+    const page = await obRepo.findActivePageForList({
+      teamId,
+      access: { kind: 'ids', datasetIds: accessIds },
+      parentScope: { kind: 'exact', parentId: targetParent },
+      searchKey: 'target',
+      offset: 0,
+      limit: 10
+    });
+    expect(page.total).toBe(1);
+    expect(page.list.map((r) => r._id)).toEqual([matchId]);
+    expect(
+      mockOb.queries.every((q) => q.parameters.length <= DEFAULT_OCEANBASE_MAX_BIND_PARAMS)
+    ).toBe(true);
+    expect(mockOb.queries.some((q) => q.sql.includes('parent_id') && /\blike\b/i.test(q.sql))).toBe(
+      true
+    );
+  });
+});

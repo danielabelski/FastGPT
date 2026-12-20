@@ -7,18 +7,7 @@ import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollect
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import { DatasetSynonymRepoToken } from '@fastgpt/dal/db/repos/datasetSynonym/repo';
 import { DatasetSynonymMappingRepoToken } from '@fastgpt/dal/db/repos/datasetSynonymMapping/repo';
-import { createMongoRuntimeDeps } from '@fastgpt/dal/db/mongo/runtime';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
-import {
-  closeDbRuntime,
-  configureDbRuntime,
-  getConfiguredDbRuntime
-} from '@fastgpt/dal/db/runtime';
-import {
-  createMockOceanBaseKysely,
-  createOceanBaseTestHarness,
-  type OceanBaseTestHarness
-} from '@fastgpt/dal/testing';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { hashStr } from '@fastgpt/global/common/string/tools';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
@@ -65,6 +54,7 @@ import { getModelTestDefaults } from '@test/modelCache';
 import { insertAppDoc } from '@test/utils/appFixture';
 import { countChatItemDocs } from '@test/utils/chatItemFixture';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
+import { createHybridOceanBaseRuntime } from '@test/utils/hybridOceanBaseRuntime';
 import { countDatasetDataDocs, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
 
 const boundaryTables = [
@@ -77,54 +67,11 @@ const boundaryTables = [
 const boundaryDdls = coreOceanBaseDdls.filter((ddl) =>
   boundaryTables.some((table) => ddl.includes(`\`${table}\``))
 );
-let sharedObHarness: OceanBaseTestHarness | undefined;
-let sharedObUrl: string | undefined;
-
-const restoreMongoRuntime = async () => {
-  await closeDbRuntime();
-  configureDalRuntime({ dialect: 'mongo' });
-};
-
-const defaultMockOceanBaseResponder: Parameters<typeof createMockOceanBaseKysely>[0] = (query) =>
-  query.sql.trimStart().toLowerCase().startsWith('select')
-    ? { rows: [] }
-    : { rows: [], numAffectedRows: BigInt(1) };
-
-const withHybridOceanBaseMongoRuntime = async (
-  fn: () => Promise<void>,
-  mockResponder: Parameters<typeof createMockOceanBaseKysely>[0] = defaultMockOceanBaseResponder
-) => {
-  await closeDbRuntime();
-  try {
-    if (sharedObUrl) {
-      configureDalRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: sharedObUrl,
-        requireLegacyMongo: true
-      });
-    } else {
-      const fallbackMongoMainUrl = (process.env.MONGODB_URI ?? '').trim();
-      if (fallbackMongoMainUrl.length === 0) {
-        throw new DbConfigurationError('MONGODB_URI is required for hybrid test fallbackMongo');
-      }
-      const mockOb = createMockOceanBaseKysely(mockResponder);
-      const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
-      configureDbRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_hybrid_boundary',
-        oceanBaseExecutorResolver: () => mockOb.db,
-        transactionRunner: async ({ execute }) => execute(mockOb.db),
-        fallbackMongo: {
-          mainWriteUrl: fallbackMongoMainUrl,
-          ...mongoDeps
-        }
-      });
-    }
-    await fn();
-  } finally {
-    await restoreMongoRuntime();
-  }
-};
+const hybridRuntime = createHybridOceanBaseRuntime({
+  tables: boundaryTables,
+  ddls: boundaryDdls
+});
+const withHybridOceanBaseMongoRuntime = hybridRuntime.withHybridRuntime;
 
 const createTestDataset = async () => {
   const { owner } = await getFakeUsers(1);
@@ -148,37 +95,14 @@ const createTestDataset = async () => {
 };
 
 describe('PR OB-2 S3-TTL production transaction boundary', () => {
-  beforeAll(async () => {
-    const obUri = process.env.FASTGPT_TEST_OCEANBASE_URI?.trim();
-    if (!obUri) return;
-    sharedObHarness = await createOceanBaseTestHarness({
-      uri: obUri,
-      tables: boundaryTables,
-      ddls: boundaryDdls
-    });
-    const row = await sharedObHarness.db
-      .selectNoFrom((eb) => eb.fn<string>('DATABASE', []).as('db'))
-      .executeTakeFirstOrThrow();
-    const parsedUrl = new URL(obUri);
-    parsedUrl.pathname = `/${row.db}`;
-    sharedObUrl = parsedUrl.toString();
-    await restoreMongoRuntime();
-  }, 60_000);
+  beforeAll(() => hybridRuntime.setup(), 60_000);
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    if (getConfiguredDbRuntime()?.dialect !== 'mongo') {
-      await restoreMongoRuntime();
-    }
+    await hybridRuntime.ensureMongoRuntime();
   });
 
-  afterAll(async () => {
-    await closeDbRuntime();
-    await sharedObHarness?.close();
-    sharedObHarness = undefined;
-    sharedObUrl = undefined;
-    configureDalRuntime({ dialect: 'mongo' });
-  }, 60_000);
+  afterAll(() => hybridRuntime.teardown(), 60_000);
 
   it('createCollections omits S3TtlRepoToken for folders and declares it for authorized S3 files', async () => {
     const { teamId, tmbId, datasetId } = await createTestDataset();

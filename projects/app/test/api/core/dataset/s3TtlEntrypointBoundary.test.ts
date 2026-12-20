@@ -18,8 +18,6 @@ import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollect
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
-import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
-import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { ModelTypeEnum } from '@fastgpt/global/core/ai/constants';
 import { EmbeddingModelDataSchema } from '@fastgpt/global/core/ai/model/schema';
@@ -42,9 +40,14 @@ import * as inlineImageEntity from '@fastgpt/service/core/dataset/data/inlineIma
 import { getFakeUsers } from '@test/datas/users';
 import { countAppDocs, findAppById } from '@test/utils/appFixture';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
+import {
+  createHybridOceanBaseRuntime,
+  defaultHybridMockOceanBaseResponder,
+  type HybridOceanBaseContext,
+  type MockOceanBaseResponder
+} from '@test/utils/hybridOceanBaseRuntime';
 import { findDatasetDataDocById, insertDatasetDataDocs } from '@test/utils/datasetDataFixture';
 import {
-  createHybridAuthReadOnlyMockExecutor,
   ensureHybridAuthDefaultGroup,
   HYBRID_AUTH_OCEANBASE_TABLES,
   selectCoreOceanBaseDdls
@@ -65,80 +68,57 @@ const s3TtlHybridTables = [
   ...HYBRID_AUTH_OCEANBASE_TABLES
 ] as const;
 const s3TtlHybridDdls = selectCoreOceanBaseDdls(s3TtlHybridTables);
-let sharedObHarness: OceanBaseTestHarness | undefined;
-let sharedObUrl: string | undefined;
-
-const restoreMongoRuntime = async () => {
-  await closeDbRuntime();
-  configureDalRuntime({ dialect: 'mongo' });
-};
-
+const hybridRuntime = createHybridOceanBaseRuntime({
+  tables: s3TtlHybridTables,
+  ddls: s3TtlHybridDdls
+});
 const withHybridOceanBaseMongoRuntime = async (
-  fn: () => Promise<void>,
-  options?: { authTeamId?: string }
+  fn: (ctx: HybridOceanBaseContext) => Promise<void>,
+  options?: { authTeamId?: string; mockResponder?: MockOceanBaseResponder }
 ) => {
   const authTeamId = options?.authTeamId;
   const mockDefaultGroup =
-    !sharedObUrl && authTeamId ? await ensureHybridAuthDefaultGroup(authTeamId) : undefined;
-  await closeDbRuntime();
-  try {
-    if (sharedObUrl) {
-      configureDalRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: sharedObUrl,
-        requireLegacyMongo: true
-      });
-      if (authTeamId) {
+    !hybridRuntime.isRealOceanBase() && authTeamId
+      ? await ensureHybridAuthDefaultGroup(authTeamId)
+      : undefined;
+  const fallbackResponder = options?.mockResponder ?? defaultHybridMockOceanBaseResponder;
+  await hybridRuntime.withHybridRuntime(
+    async (ctx) => {
+      if (ctx.isRealOceanBase && authTeamId) {
         await ensureHybridAuthDefaultGroup(authTeamId);
       }
-    } else {
-      const authReadMockOb = createHybridAuthReadOnlyMockExecutor(mockDefaultGroup);
-      configureDalRuntime({
-        dialect: 'oceanbase',
-        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_hybrid_boundary',
-        requireLegacyMongo: true,
-        oceanBaseExecutorResolver: () => authReadMockOb.db,
-        transactionRunner: async ({ execute }) => execute({ engine: 'oceanbase-hybrid' })
-      });
+      await fn(ctx);
+    },
+    (query) => {
+      if (
+        mockDefaultGroup &&
+        query.sql.trimStart().toLowerCase().startsWith('select') &&
+        query.sql.includes('`team_member_groups`')
+      ) {
+        return {
+          rows: [
+            {
+              _id: mockDefaultGroup._id,
+              team_id: mockDefaultGroup.teamId,
+              name: mockDefaultGroup.name
+            }
+          ]
+        };
+      }
+      return fallbackResponder(query);
     }
-    await fn();
-  } finally {
-    await restoreMongoRuntime();
-  }
+  );
 };
 
 describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
-  beforeAll(async () => {
-    const obUri = process.env.FASTGPT_TEST_OCEANBASE_URI?.trim();
-    if (!obUri) return;
-    sharedObHarness = await createOceanBaseTestHarness({
-      uri: obUri,
-      tables: [...s3TtlHybridTables],
-      ddls: s3TtlHybridDdls
-    });
-    const row = await sharedObHarness.db
-      .selectNoFrom((eb) => eb.fn<string>('DATABASE', []).as('db'))
-      .executeTakeFirstOrThrow();
-    const parsedUrl = new URL(obUri);
-    parsedUrl.pathname = `/${row.db}`;
-    sharedObUrl = parsedUrl.toString();
-    await restoreMongoRuntime();
-  }, 60_000);
+  beforeAll(() => hybridRuntime.setup(), 60_000);
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    if (getConfiguredDbRuntime()?.dialect !== 'mongo') {
-      await restoreMongoRuntime();
-    }
+    await hybridRuntime.ensureMongoRuntime();
   });
 
-  afterAll(async () => {
-    await closeDbRuntime();
-    await sharedObHarness?.close();
-    sharedObHarness = undefined;
-    sharedObUrl = undefined;
-    configureDalRuntime({ dialect: 'mongo' });
-  }, 60_000);
+  afterAll(() => hybridRuntime.teardown(), 60_000);
 
   it('dataset/create omits S3TtlRepoToken on non-S3 avatars and dataset/update statically declares Dataset/Collection/Permission/S3Ttl repos', async () => {
     const {
@@ -170,7 +150,7 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
     const createdDatasetId = String(seedMongoRes.data);
 
     await withHybridOceanBaseMongoRuntime(
-      async () => {
+      async (ctx) => {
         const staticStart = txCalls.length;
         const staticFail = await Call(datasetCreateHandler, {
           auth: owner,
@@ -182,11 +162,10 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           }
         });
         expect(staticFail.code).toBe(500);
-        const staticTx = txCalls
-          .slice(staticStart)
-          .find((c) => c.repos.includes(DatasetRepoToken));
+        const staticTx = txCalls.slice(staticStart).find((c) => c.repos.includes(DatasetRepoToken));
         expect(staticTx).toBeDefined();
         expect(staticTx!.callbackRan).toBe(false);
+        expect(staticTx!.error).toBeInstanceOf(DbConfigurationError);
         expect(staticTx!.repos).not.toContain(S3TtlRepoToken);
 
         const failCallIndex = txCalls.length;
@@ -205,28 +184,55 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           .find((c) => c.repos.includes(S3TtlRepoToken));
         expect(s3CreateTx).toBeDefined();
         expect(s3CreateTx!.callbackRan).toBe(false);
+        expect(s3CreateTx!.error).toBeInstanceOf(DbConfigurationError);
         expect(
           await connectionMongo.connection
             .collection('datasets')
             .countDocuments({ teamId: new Types.ObjectId(owner.teamId) })
         ).toBe(1);
 
+        // 在 OceanBase 侧准备同 ID 知识库种子，确保鉴权通过并真正触发混合事务方言守卫。
+        if (ctx.isRealOceanBase) {
+          await injectRepo(DatasetRepoToken).create({
+            data: {
+              _id: createdDatasetId,
+              teamId: String(owner.teamId),
+              tmbId: String(owner.tmbId),
+              name: 'static-dataset',
+              type: DatasetTypeEnum.dataset,
+              avatar: '/icon/logo.svg',
+              intro: ''
+            }
+          });
+        }
+
+        const updateWriteStart = ctx.mockQueries.length;
         const updateFailCallIndex = txCalls.length;
         const updateFail = await Call(datasetUpdateHandler, {
           auth: owner,
           body: { id: createdDatasetId, name: 'should-not-write' }
         });
         expect(updateFail.code).toBe(500);
-        // DatasetRepoToken 读回走 OB 时未命中种子行会在鉴权阶段返回 500；若进入事务则必须静态声明全部 4 个仓储。
         const updateTx = txCalls.slice(updateFailCallIndex);
-        if (updateTx.length > 0) {
-          expect(updateTx[0]?.repos).toEqual([
-            DatasetRepoToken,
-            DatasetCollectionRepoToken,
-            ResourcePermissionRepoToken,
-            S3TtlRepoToken
-          ]);
-          expect(updateTx[0]?.callbackRan).toBe(false);
+        expect(updateTx).toHaveLength(1);
+        expect(updateTx[0]!.repos).toEqual([
+          DatasetRepoToken,
+          DatasetCollectionRepoToken,
+          ResourcePermissionRepoToken,
+          S3TtlRepoToken
+        ]);
+        expect(updateTx[0]!.callbackRan).toBe(false);
+        expect(updateTx[0]!.error).toBeInstanceOf(DbConfigurationError);
+        if (ctx.isRealOceanBase) {
+          expect(
+            (await injectRepo(DatasetRepoToken).findById({ id: createdDatasetId }))?.name
+          ).toBe('static-dataset');
+        } else {
+          expect(
+            ctx.mockQueries
+              .slice(updateWriteStart)
+              .filter((q) => !q.sql.trimStart().toLowerCase().startsWith('select'))
+          ).toHaveLength(0);
         }
         expect(
           (
@@ -236,7 +242,60 @@ describe('symmetric app/dataset/training S3-TTL transaction boundary', () => {
           )?.name
         ).toBe('static-dataset');
       },
-      { authTeamId: String(owner.teamId) }
+      {
+        authTeamId: String(owner.teamId),
+        mockResponder: (query) => {
+          const sqlLower = query.sql.trimStart().toLowerCase();
+          if (
+            sqlLower.startsWith('select') &&
+            query.sql.includes('`datasets`') &&
+            !query.sql.includes('count(')
+          ) {
+            return {
+              rows: [
+                {
+                  _id: createdDatasetId,
+                  parent_id: null,
+                  ancestor_ids_json: null,
+                  user_id: null,
+                  team_id: String(owner.teamId),
+                  tmb_id: String(owner.tmbId),
+                  type: DatasetTypeEnum.dataset,
+                  avatar: '/icon/logo.svg',
+                  name: 'static-dataset',
+                  intro: '',
+                  create_time: new Date(),
+                  update_time: new Date(),
+                  vector_model: null,
+                  vector_model_id: null,
+                  agent_model: null,
+                  agent_model_id: null,
+                  vlm_model: null,
+                  vlm_model_id: null,
+                  website_config_json: null,
+                  website_rebuild_pending: null,
+                  chunk_settings_json: null,
+                  sangfor_file_parse_config_json: null,
+                  inherit_permission: 1,
+                  collection_permission_enabled: 0,
+                  vector_data_json: null,
+                  api_dataset_server_json: null,
+                  delete_time: null,
+                  auto_sync: null,
+                  sync_all: 0,
+                  external_read_url: null,
+                  default_permission: null,
+                  api_server_json: null,
+                  feishu_server_json: null,
+                  yuque_server_json: null,
+                  dingtalk_server_json: null
+                }
+              ]
+            };
+          }
+          return defaultHybridMockOceanBaseResponder(query);
+        }
+      }
     );
 
     const baseAvatarSource = getS3AvatarSource();

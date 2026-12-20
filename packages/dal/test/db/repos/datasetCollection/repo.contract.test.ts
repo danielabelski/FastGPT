@@ -13,8 +13,11 @@ import { DbRecordCorruptedError, DbUniqueConflictError } from '@fastgpt/dal/db/e
 import { MAX_MONGO_INSERT_CHUNK_SIZE } from '@fastgpt/dal/db/mongo/query';
 import {
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
+  DEFAULT_OCEANBASE_MAX_BIND_PARAMS,
   getOceanBaseExecutor
 } from '@fastgpt/dal/db/oceanbase/base';
+import { closeDbRuntime, configureDbRuntime } from '@fastgpt/dal/db/runtime';
+import { OceanBaseDatasetCollectionRepository } from '../../../../db/repos/datasetCollection/oceanbase/repo';
 import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollection/repo';
 import {
   DatasetCollectionTrainingWriteSchema,
@@ -26,6 +29,7 @@ import {
   assertLegacyMongoIndexUpgradeInPlace,
   captureAndExplainMongoQuery,
   createContractBackends,
+  createMockOceanBaseKysely,
   createMongoTestHarness,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
@@ -2527,7 +2531,7 @@ describe.each(obBackends)(
       );
       expect(partialDoc._id).toBeDefined();
 
-      // 5e. listPage 超预算归并比较器：双 NULL 时间戳、1970 年前时间与 PAD SPACE 尾随空格 name_sort_key
+      // 5e. listPage 超预算归并比较器：双 NULL 时间戳、1970 年前时间与 VARBINARY 精确字节序尾随空格 name_sort_key
       const mergeTeamId = createEntityId();
       const mergeDatasetId = createEntityId();
       const nullLowId = '000000000000000000000011';
@@ -2582,7 +2586,7 @@ describe.each(obBackends)(
         nullLowId,
         nullHighId,
         preEpochColId,
-        ...Array.from({ length: 1500 }, () => createEntityId())
+        ...Array.from({ length: 2000 }, () => createEntityId())
       ];
       expect(
         (
@@ -2628,7 +2632,7 @@ describe.each(obBackends)(
             limit: 10
           })
         ).map((r) => r._id)
-      ).toEqual([preEpochColId, nullLowId, nullHighId]);
+      ).toEqual([preEpochColId, nullHighId, nullLowId]);
       expect(
         (
           await repo.listPage({
@@ -2643,7 +2647,7 @@ describe.each(obBackends)(
             limit: 10
           })
         ).map((r) => r._id)
-      ).toEqual([nullHighId, nullLowId, preEpochColId]);
+      ).toEqual([nullLowId, nullHighId, preEpochColId]);
 
       // 6. 首行外方言事务拒绝（即使空数组或非法 ID）
       const fakeMongoTx = createManagedDbSession({
@@ -2680,7 +2684,7 @@ describe.each(obBackends)(
             dataset_id: noiseDatasetId,
             type: DatasetCollectionTypeEnum.file,
             name: `Noise-${t}-${i}`,
-            name_sort_key: `0:n:1:noise-${t}-${i}`,
+            name_sort_key: Buffer.from(`0:n:1:noise-${t}-${i}`, 'utf8'),
             tags_json: null,
             create_time: new Date(),
             update_time: new Date(),
@@ -2812,6 +2816,426 @@ describe.each(obBackends)(
           expect(explain.plan, `${target.name}: ${explain.sql}`).not.toContain('TABLE FULL SCAN');
         }
       }
+
+      // 回归 Fix 2：700 requiredAllTagIds / 700 anyTagIds + 700 numeric OR 分支 / 单标签 700 OR 分支均不超过参数预算且结果精确。
+      const budgetTeam = createEntityId();
+      const budgetDs = createEntityId();
+      const sharedNumTag = createEntityId();
+      const [budgetHit] = await repo.createMany({
+        items: [
+          {
+            teamId: budgetTeam,
+            tmbId,
+            datasetId: budgetDs,
+            type: DatasetCollectionTypeEnum.file,
+            name: 'BudgetHit',
+            nameSortKey: '0:budgethit',
+            tags: [{ tagId: sharedNumTag, value: 500 }]
+          },
+          {
+            teamId: budgetTeam,
+            tmbId,
+            datasetId: budgetDs,
+            type: DatasetCollectionTypeEnum.file,
+            name: 'BudgetMiss',
+            nameSortKey: '0:budgetmiss',
+            tags: [{ tagId: sharedNumTag, value: -1 }]
+          }
+        ]
+      });
+      const reqTags = Array.from({ length: 700 }, (_, i) => `req-${i}`);
+      const capturedReq = await captureNonTx(() =>
+        repo.listTagPrefilterCandidates({
+          teamId: budgetTeam,
+          datasetId: budgetDs,
+          requiredAllTagIds: reqTags
+        })
+      );
+      expect(capturedReq.every((q) => q.parameters.length <= 2000)).toBe(true);
+      expect(
+        await repo.listTagPrefilterCandidates({
+          teamId: budgetTeam,
+          datasetId: budgetDs,
+          requiredAllTagIds: reqTags
+        })
+      ).toEqual([]);
+
+      const any700 = [sharedNumTag, ...Array.from({ length: 699 }, (_, i) => `any-${i}`)];
+      const or700DifferentTags = any700.map((tagId, i) => ({
+        kind: 'numericOrString' as const,
+        tagId,
+        op: 'eq' as const,
+        value: i === 0 ? 500 : i
+      }));
+      const capturedAnyOr = await captureNonTx(() =>
+        repo.listTagPrefilterCandidates({
+          teamId: budgetTeam,
+          datasetId: budgetDs,
+          anyTagIds: any700,
+          andValueFilters: [{ kind: 'orGroup', branches: or700DifferentTags }]
+        })
+      );
+      expect(capturedAnyOr.every((q) => q.parameters.length <= 2000)).toBe(true);
+      const anyOrRes = await repo.listTagPrefilterCandidates({
+        teamId: budgetTeam,
+        datasetId: budgetDs,
+        anyTagIds: any700,
+        andValueFilters: [{ kind: 'orGroup', branches: or700DifferentTags }]
+      });
+      expect(anyOrRes.map((r) => r._id)).toEqual([budgetHit._id]);
+
+      const or700SameTag = Array.from({ length: 700 }, (_, i) => ({
+        kind: 'numericOrString' as const,
+        tagId: sharedNumTag,
+        op: 'eq' as const,
+        value: i
+      }));
+      const capturedSameOr = await captureNonTx(() =>
+        repo.listTagPrefilterCandidates({
+          teamId: budgetTeam,
+          datasetId: budgetDs,
+          andValueFilters: [{ kind: 'orGroup', branches: or700SameTag }]
+        })
+      );
+      expect(capturedSameOr.every((q) => q.parameters.length <= 2000)).toBe(true);
+      const sameOrRes = await repo.listTagPrefilterCandidates({
+        teamId: budgetTeam,
+        datasetId: budgetDs,
+        andValueFilters: [{ kind: 'orGroup', branches: or700SameTag }]
+      });
+      expect(sameOrRes.map((r) => r._id)).toEqual([budgetHit._id]);
+
+      // 回归 Fix 5a：VARBINARY name_sort_key 严格区分尾空格，直查 / 分片 / 删除游标顺序一致。
+      const spaceTeam = createEntityId();
+      const spaceDs = createEntityId();
+      const shortKey = `0:${'a'.repeat(118)}`; // 120 字节无尾空格
+      const spacedKey = `0:${'a'.repeat(118)} `; // 121 字节带尾空格
+      const smallerId = '650000000000000000000001';
+      const largerId = '650000000000000000000002';
+      await repo.createMany({
+        items: [
+          {
+            _id: smallerId,
+            teamId: spaceTeam,
+            tmbId,
+            datasetId: spaceDs,
+            type: DatasetCollectionTypeEnum.file,
+            name: `${'a'.repeat(119)} b`,
+            nameSortKey: spacedKey
+          },
+          {
+            _id: largerId,
+            teamId: spaceTeam,
+            tmbId,
+            datasetId: spaceDs,
+            type: DatasetCollectionTypeEnum.file,
+            name: 'a'.repeat(119),
+            nameSortKey: shortKey
+          }
+        ]
+      });
+      const directAsc = await repo.listPage({
+        filter: { teamId: spaceTeam, datasetId: spaceDs },
+        sortBy: 'name',
+        sortOrder: 'asc',
+        offset: 0,
+        limit: 10
+      });
+      expect(directAsc.map((r) => r._id)).toEqual([largerId, smallerId]);
+      const directDesc = await repo.listPage({
+        filter: { teamId: spaceTeam, datasetId: spaceDs },
+        sortBy: 'name',
+        sortOrder: 'desc',
+        offset: 0,
+        limit: 10
+      });
+      expect(directDesc.map((r) => r._id)).toEqual([smallerId, largerId]);
+      const paddedAllowedIds = [
+        smallerId,
+        largerId,
+        ...Array.from({ length: 2000 }, () => createEntityId())
+      ];
+      const shardedAsc = await repo.listPage({
+        filter: { teamId: spaceTeam, datasetId: spaceDs, allowedCollectionIds: paddedAllowedIds },
+        sortBy: 'name',
+        sortOrder: 'asc',
+        offset: 0,
+        limit: 10
+      });
+      expect(shardedAsc.map((r) => r._id)).toEqual([largerId, smallerId]);
+      const delBatches = await Array.fromAsync(
+        repo.iterateActiveDeletionBatches({ teamId: spaceTeam, datasetId: spaceDs })
+      );
+      expect(delBatches.flat().map((r) => r._id)).toEqual([largerId, smallerId]);
+
+      // 回归 Fix 6a：revokeActiveTrainingByDatasets / pauseTeamActiveParseTrainingRuns 标量与 JSON 同步递增 revision。
+      const trainTeam = createEntityId();
+      const trainDs = createEntityId();
+      const pausedAt = new Date('2026-12-01T12:00:00.500Z');
+      const [activeTrain] = await repo.createMany({
+        items: [
+          {
+            teamId: trainTeam,
+            tmbId,
+            datasetId: trainDs,
+            type: DatasetCollectionTypeEnum.file,
+            name: 'TrainActive',
+            nameSortKey: '0:trainactive',
+            training: {
+              status: 'active',
+              usageId: createEntityId(),
+              revision: 3,
+              runId: 'run-1',
+              runningItems: { 'item-a': TrainingModeEnum.chunk },
+              parse: { status: 'active' }
+            }
+          }
+        ]
+      });
+      await repo.revokeActiveTrainingByDatasets({ teamId: trainTeam, datasetIds: [trainDs] });
+      const afterRevoke = await repo.findById({ id: activeTrain._id, teamId: trainTeam });
+      expect(afterRevoke?.training?.revision).toBe(4);
+      expect(afterRevoke?.training?.runId).toBeUndefined();
+      expect(afterRevoke?.training?.runningItems).toBeUndefined();
+      expect(afterRevoke?.training?.parse?.status).toBe('active');
+      const rawRevokeRow = await executor
+        .selectFrom(DatasetCollectionTableName)
+        .select(['training_revision', 'training_json'])
+        .where('_id', '=', activeTrain._id)
+        .executeTakeFirstOrThrow();
+      expect(Number(rawRevokeRow.training_revision)).toBe(4);
+      const parsedRevokeJson =
+        typeof rawRevokeRow.training_json === 'string'
+          ? JSON.parse(rawRevokeRow.training_json)
+          : rawRevokeRow.training_json;
+      expect(parsedRevokeJson.revision).toBe(4);
+      expect(parsedRevokeJson.runId).toBeUndefined();
+
+      const pausedCount = await repo.pauseTeamActiveParseTrainingRuns({
+        teamId: trainTeam,
+        status: 'paused_unpaid',
+        pausedAt
+      });
+      expect(pausedCount).toBe(1);
+      const afterPause = await repo.findById({ id: activeTrain._id, teamId: trainTeam });
+      expect(afterPause?.training?.status).toBe('paused_unpaid');
+      expect(afterPause?.training?.pausedAt?.getTime()).toBe(pausedAt.getTime());
+      expect(afterPause?.training?.revision).toBe(5);
     }, 120_000);
   }
 );
+
+describe('OceanBaseDatasetCollectionRepository unit regressions (replay safety, snapshot filter, narrow read)', () => {
+  const createMockRuntime = (responder: Parameters<typeof createMockOceanBaseKysely>[0]) => {
+    const mockOb = createMockOceanBaseKysely(responder);
+    const runtime = {
+      dialect: 'oceanbase' as const,
+      assertOpen: () => undefined,
+      getOceanBaseExecutorResolver: () => () => mockOb.db,
+      getTransactionRunner:
+        () =>
+        async ({ execute }: any) =>
+          execute(mockOb.db),
+      resolveEffectiveDatasource: (ds: any) => ds,
+      getLogger: () => ({
+        debug: () => undefined,
+        info: () => undefined,
+        warn: () => undefined,
+        error: () => undefined
+      })
+    };
+    return { mockOb, repo: new OceanBaseDatasetCollectionRepository(runtime as any) };
+  };
+
+  it('throws DbRecordCorruptedError (not ZodError) on corrupted narrow reads and returns null/undefined on miss', async () => {
+    const { repo: missRepo } = createMockRuntime(() => ({ rows: [] }));
+    expect(await missRepo.findNameById({ id: createEntityId() })).toBeNull();
+    expect(
+      await missRepo.findDatasetIdById({ teamId: createEntityId(), collectionId: createEntityId() })
+    ).toBeUndefined();
+
+    const { repo: badRepo } = createMockRuntime((q) => {
+      if (q.sql.includes('`dataset_id`')) {
+        return { rows: [{ dataset_id: 'not-a-valid-entity-id' }] };
+      }
+      return { rows: [{ name: 12345 }] };
+    });
+    await expect(
+      badRepo.findDatasetIdById({ teamId: createEntityId(), collectionId: createEntityId() })
+    ).rejects.toBeInstanceOf(DbRecordCorruptedError);
+    await expect(badRepo.findNameById({ id: createEntityId() })).rejects.toBeInstanceOf(
+      DbRecordCorruptedError
+    );
+  });
+
+  it('does not leak rolled-back attempt results on 1213 deadlock retry', async () => {
+    const teamId = createEntityId();
+    const dsId = createEntityId();
+    const idA = createEntityId();
+    const idB = createEntityId();
+    const parentId = createEntityId();
+
+    let attempt = 0;
+    let updateCalls = 0;
+    const bulkMock = createMockOceanBaseKysely((q) => {
+      if (q.sql.trimStart().toLowerCase().startsWith('update')) {
+        updateCalls += 1;
+        if (attempt === 1 && updateCalls === 2) {
+          throw Object.assign(new Error('Deadlock found when trying to get lock'), {
+            errno: 1213
+          });
+        }
+        return { rows: [], numAffectedRows: 1n, numUpdatedRows: 1n };
+      }
+      return { rows: [] };
+    });
+    try {
+      await closeDbRuntime();
+      configureDbRuntime({
+        dialect: 'oceanbase',
+        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_retry_test',
+        oceanBaseExecutorResolver: () => bulkMock.db,
+        transactionRunner: async ({ execute }) => {
+          attempt += 1;
+          return execute(bulkMock.db);
+        }
+      });
+      const retryRepo = new OceanBaseDatasetCollectionRepository();
+      const bulkRes = await retryRepo.bulkUpdateParents({
+        teamId,
+        updates: [
+          { id: idA, parentId, apiFileParentId: null },
+          { id: idB, parentId, apiFileParentId: null }
+        ]
+      });
+      expect(attempt).toBe(2);
+      expect(bulkRes).toEqual({
+        successIds: [idA, idB],
+        failedIds: [],
+        matchedCount: 2
+      });
+    } finally {
+      await closeDbRuntime();
+    }
+
+    let migAttempt = 0;
+    let migUpdates = 0;
+    const migMock = createMockOceanBaseKysely((q) => {
+      const lower = q.sql.trimStart().toLowerCase();
+      if (lower.startsWith('select')) {
+        return { rows: [{ _id: idA, metadata_json: JSON.stringify({}) }] };
+      }
+      if (lower.startsWith('update')) {
+        migUpdates += 1;
+        if (migAttempt === 1 && migUpdates === 2) {
+          throw Object.assign(new Error('Deadlock found when trying to get lock'), {
+            errno: 1213
+          });
+        }
+        return { rows: [], numAffectedRows: 1n, numUpdatedRows: 1n };
+      }
+      return { rows: [] };
+    });
+    try {
+      await closeDbRuntime();
+      configureDbRuntime({
+        dialect: 'oceanbase',
+        mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_retry_test',
+        oceanBaseExecutorResolver: () => migMock.db,
+        transactionRunner: async ({ execute }) => {
+          migAttempt += 1;
+          return execute(migMock.db);
+        }
+      });
+      const migRetryRepo = new OceanBaseDatasetCollectionRepository();
+      const migRes = await migRetryRepo.applyLegacyApiFileFolderMigrations({
+        teamId,
+        datasetId: dsId,
+        migrations: [
+          { collectionId: idA, sourceId: 's1', directoryId: 'd1', oldParentId: null },
+          { collectionId: idB, sourceId: 's2', directoryId: 'd2', oldParentId: null }
+        ]
+      });
+      expect(migAttempt).toBe(2);
+      expect(migRes).toEqual({ matchedCount: 2 });
+    } finally {
+      await closeDbRuntime();
+    }
+  });
+
+  it('excludes mutated rows that no longer satisfy tagFilters on sharded listPage read', async () => {
+    const teamId = createEntityId();
+    const datasetId = createEntityId();
+    const tagId = createEntityId();
+    const mutatedId = createEntityId();
+    const validId = createEntityId();
+    const allowedIds = [mutatedId, validId];
+    while (allowedIds.length < DEFAULT_OCEANBASE_MAX_BIND_PARAMS) {
+      allowedIds.push(createEntityId());
+    }
+    const { repo: listRepo, mockOb } = createMockRuntime(() => ({
+      rows: [
+        {
+          _id: mutatedId,
+          parent_id: null,
+          tmb_id: createEntityId(),
+          dataset_id: datasetId,
+          name: 'v2-renamed',
+          name_sort_key: Buffer.from('0:v2', 'utf8'),
+          type: DatasetCollectionTypeEnum.file,
+          forbid: 0,
+          inherit_permission: 1,
+          create_time: new Date(),
+          update_time: new Date(),
+          training_type: null,
+          training_status: null,
+          training_parse_status: null,
+          file_id: null,
+          raw_link: null,
+          tags_json: JSON.stringify([{ tagId, value: 'B' }]),
+          external_file_id: null,
+          api_file_id: null,
+          sync_children: null
+        },
+        {
+          _id: validId,
+          parent_id: null,
+          tmb_id: createEntityId(),
+          dataset_id: datasetId,
+          name: 'v1-match',
+          name_sort_key: Buffer.from('0:v1', 'utf8'),
+          type: DatasetCollectionTypeEnum.file,
+          forbid: 0,
+          inherit_permission: 1,
+          create_time: new Date(),
+          update_time: new Date(),
+          training_type: null,
+          training_status: null,
+          training_parse_status: null,
+          file_id: null,
+          raw_link: null,
+          tags_json: JSON.stringify([{ tagId, value: 'A' }]),
+          external_file_id: null,
+          api_file_id: null,
+          sync_children: null
+        }
+      ]
+    }));
+    const list = await listRepo.listPage({
+      filter: {
+        teamId,
+        datasetId,
+        allowedCollectionIds: allowedIds,
+        tagFilters: [{ tagId, values: ['A'] }]
+      },
+      sortBy: 'name',
+      sortOrder: 'asc',
+      offset: 0,
+      limit: 10
+    });
+    expect(list.map((r) => r._id)).toEqual([validId]);
+    expect(
+      mockOb.queries.every((q) => q.parameters.length <= DEFAULT_OCEANBASE_MAX_BIND_PARAMS)
+    ).toBe(true);
+  });
+});
