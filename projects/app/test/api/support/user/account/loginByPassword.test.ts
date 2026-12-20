@@ -1152,14 +1152,12 @@ describe('loginByPassword API', () => {
         mockOb: ReturnType<typeof createMockOceanBaseKysely>;
         oceanBaseTxSpy: ReturnType<typeof vi.fn>;
         txCalls: ReturnType<typeof spyOnRunInTransaction>['calls'];
-      }) => Promise<void>,
-      options?: { beforeFirstMongoTx?: () => Promise<void> }
+      }) => Promise<void>
     ) => {
       const mockOb = createMockOceanBaseKysely(() => ({ rows: [] }));
       const oceanBaseTxSpy = vi.fn(async ({ execute }) => execute(mockOb.db));
       const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
       const { calls: txCalls, restore: restoreTxSpy } = spyOnRunInTransaction();
-      let ranBeforeFirstMongoTx = false;
       try {
         await closeDbRuntime();
         configureDbRuntime({
@@ -1170,13 +1168,7 @@ describe('loginByPassword API', () => {
           fallbackMongo: {
             mainWriteUrl: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/fastgpt',
             mongoModelBinder: mongoDeps.mongoModelBinder,
-            transactionRunner: async (params) => {
-              if (!ranBeforeFirstMongoTx && options?.beforeFirstMongoTx) {
-                ranBeforeFirstMongoTx = true;
-                await options.beforeFirstMongoTx();
-              }
-              return mongoDeps.transactionRunner(params);
-            }
+            transactionRunner: mongoDeps.transactionRunner
           }
         });
         await fn({ mockOb, oceanBaseTxSpy, txCalls });
@@ -1219,7 +1211,7 @@ describe('loginByPassword API', () => {
       return { user, team, tmb };
     };
 
-    it('allows normal password login with a usable team in hybrid mode without declaring fallback repos', async () => {
+    it('fails closed before callback in hybrid mode after OB-13 repos joined login tx and succeeds in pure Mongo without fallback repos', async () => {
       getTestInstanceConfig().proEnv.teamMode = 'multi';
       const { user, team } = await createFreshUserWithTeam('hybrid-normal-user');
 
@@ -1236,10 +1228,10 @@ describe('loginByPassword API', () => {
           }
         );
 
-        expect(res.error).toBeUndefined();
-        expect(res.code).toBe(200);
-        expect(res.data.user.team.teamId).toBe(String(team._id));
+        expect(res.code).toBe(500);
+        expect(res.error).toBeInstanceOf(DbConfigurationError);
         expect(txCalls).toHaveLength(1);
+        expect(txCalls[0]?.callbackRan).toBe(false);
         expect(txCalls[0]?.repos).toEqual(
           expect.arrayContaining([
             GroupMemberRepoToken,
@@ -1254,6 +1246,28 @@ describe('loginByPassword API', () => {
         expect(oceanBaseTxSpy).not.toHaveBeenCalled();
         expect(mockOb.queries).toHaveLength(0);
       });
+
+      const mongoTxSpy = spyOnRunInTransaction();
+      try {
+        const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
+          loginApi.default,
+          {
+            body: {
+              username: user.username,
+              password: 'testpassword',
+              code: '123456',
+              language: 'zh-CN'
+            }
+          }
+        );
+        expect(res.error).toBeUndefined();
+        expect(res.code).toBe(200);
+        expect(res.data.user.team.teamId).toBe(String(team._id));
+        expect(mongoTxSpy.calls).toHaveLength(1);
+        expect(mongoTxSpy.calls[0]?.repos).not.toContain(TeamSubscriptionRepoToken);
+      } finally {
+        mongoTxSpy.restore();
+      }
     });
 
     it('keeps preflight strictly read-only and leaves zero default groups after rolled-back login', async () => {
@@ -1343,38 +1357,38 @@ describe('loginByPassword API', () => {
         tokensUsedWithTx.add(token);
       };
 
+      const mongoTxSpy = spyOnRunInTransaction();
       try {
-        await withHybridRuntime(async ({ txCalls }) => {
-          const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
-            loginApi.default,
-            {
-              body: {
-                username: user.username,
-                password: 'testpassword',
-                code: '123456',
-                language: 'zh-CN'
-              }
+        const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
+          loginApi.default,
+          {
+            body: {
+              username: user.username,
+              password: 'testpassword',
+              code: '123456',
+              language: 'zh-CN'
             }
-          );
-
-          expect(res.error).toBeUndefined();
-          expect(res.code).toBe(200);
-          expect(txCalls).toHaveLength(1);
-
-          const declaredRepos = new Set(txCalls[0]?.repos ?? []);
-          for (const token of tokensUsedWithTx) {
-            expect(declaredRepos.has(token as (typeof txCalls)[number]['repos'][number])).toBe(
-              true
-            );
           }
-          expect(tokensUsedWithTx.has(GroupMemberRepoToken)).toBe(true);
-          expect(tokensUsedWithTx.has(MemberGroupRepoToken)).toBe(true);
-          expect(tokensUsedWithTx.has(OrgMemberRepoToken)).toBe(true);
-          expect(tokensUsedWithTx.has(OrgRepoToken)).toBe(true);
-          expect(tokensUsedWithTx.has(ResourcePermissionRepoToken)).toBe(true);
-          expect(declaredRepos.has(TeamSubscriptionRepoToken)).toBe(false);
-        });
+        );
+
+        expect(res.error).toBeUndefined();
+        expect(res.code).toBe(200);
+        expect(mongoTxSpy.calls).toHaveLength(1);
+
+        const declaredRepos = new Set(mongoTxSpy.calls[0]?.repos ?? []);
+        for (const token of tokensUsedWithTx) {
+          expect(
+            declaredRepos.has(token as (typeof mongoTxSpy.calls)[number]['repos'][number])
+          ).toBe(true);
+        }
+        expect(tokensUsedWithTx.has(GroupMemberRepoToken)).toBe(true);
+        expect(tokensUsedWithTx.has(MemberGroupRepoToken)).toBe(true);
+        expect(tokensUsedWithTx.has(OrgMemberRepoToken)).toBe(true);
+        expect(tokensUsedWithTx.has(OrgRepoToken)).toBe(true);
+        expect(tokensUsedWithTx.has(ResourcePermissionRepoToken)).toBe(true);
+        expect(declaredRepos.has(TeamSubscriptionRepoToken)).toBe(false);
       } finally {
+        mongoTxSpy.restore();
         repoTxObserver.active = undefined;
       }
     });
@@ -1446,77 +1460,86 @@ describe('loginByPassword API', () => {
       getTestInstanceConfig().proEnv.teamMode = 'multi';
       const { user, team } = await createFreshUserWithTeam('hybrid-toctou-user');
 
-      // 在预检完成、首个事务开启快照前删除团队，真实复现跨快照 TOCTOU 竞争。
-      let removedTeamBeforeTx = false;
-      // 混合模式：首轮不含建队仓储并在触发兜底前抛哨兵回滚，次轮升级声明并在回调前 fail-closed。
-      await withHybridRuntime(
-        async ({ mockOb, oceanBaseTxSpy, txCalls }) => {
-          const hybridRes = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
-            loginApi.default,
-            {
-              body: {
-                username: user.username,
-                password: 'testpassword',
-                code: '123456',
-                language: 'zh-CN'
-              }
+      // 混合模式：PR OB-13 合入后，首轮声明已含 OB-capable 与 Mongo-only 混用仓储，回调前直接 fail-closed。
+      await withHybridRuntime(async ({ mockOb, oceanBaseTxSpy, txCalls }) => {
+        const hybridRes = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
+          loginApi.default,
+          {
+            body: {
+              username: user.username,
+              password: 'testpassword',
+              code: '123456',
+              language: 'zh-CN'
             }
-          );
-          expect(hybridRes.code).toBe(500);
-          expect(hybridRes.error).toBeInstanceOf(DbConfigurationError);
-          expect(removedTeamBeforeTx).toBe(true);
-          expect(txCalls).toHaveLength(2);
-          expect(txCalls[0]?.repos).not.toContain(TeamSubscriptionRepoToken);
-          expect(txCalls[1]?.repos).toContain(TeamSubscriptionRepoToken);
-          expect(txCalls[1]?.callbackRan).toBe(false);
-          expect(oceanBaseTxSpy).not.toHaveBeenCalled();
-          expect(mockOb.queries).toHaveLength(0);
-        },
-        {
-          beforeFirstMongoTx: async () => {
-            removedTeamBeforeTx = true;
-            await connectionMongo.connection
-              .collection(TeamMemberCollectionName)
-              .deleteMany({ userId: new Types.ObjectId(user._id) });
-            await connectionMongo.connection
-              .collection('teams')
-              .deleteMany({ ownerId: new Types.ObjectId(user._id) });
-            await connectionMongo.connection
-              .collection('team_subscriptions')
-              .deleteMany({ teamId: new Types.ObjectId(team._id) });
           }
-        }
-      );
+        );
+        expect(hybridRes.code).toBe(500);
+        expect(hybridRes.error).toBeInstanceOf(DbConfigurationError);
+        expect(txCalls).toHaveLength(1);
+        expect(txCalls[0]?.repos).not.toContain(TeamSubscriptionRepoToken);
+        expect(txCalls[0]?.callbackRan).toBe(false);
+        expect(oceanBaseTxSpy).not.toHaveBeenCalled();
+        expect(mockOb.queries).toHaveLength(0);
+      });
 
-      // 此时验证材料未被消费且无团队/订阅残留；切回纯 Mongo 后可原子兜底建队并创建免费套餐。
+      // 此时验证材料未被消费且原团队未受影响；切回纯 Mongo 后在首个事务开启前删队，真实验证 TOCTOU 升级重试与原子建队。
       await expect(
         getTmpDataCollection().findOne({
           dataId: getDataId({ scene: 'login', type: 'password', key: user.username })
         })
       ).resolves.toMatchObject({ data: { preLoginCode: '123456' } });
-      await expect(
-        connectionMongo.connection
-          .collection('teams')
-          .countDocuments({ ownerId: new Types.ObjectId(user._id) })
-      ).resolves.toBe(0);
 
-      const mongoRes = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
-        loginApi.default,
-        {
-          body: {
-            username: user.username,
-            password: 'testpassword',
-            code: '123456',
-            language: 'zh-CN'
+      let removedTeamBeforeTx = false;
+      const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
+      const retryTxSpy = spyOnRunInTransaction();
+      try {
+        await closeDbRuntime();
+        configureDbRuntime({
+          dialect: 'mongo',
+          mainWriteUrl: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/fastgpt',
+          mongoModelBinder: mongoDeps.mongoModelBinder,
+          transactionRunner: async (params) => {
+            if (!removedTeamBeforeTx) {
+              removedTeamBeforeTx = true;
+              await connectionMongo.connection
+                .collection(TeamMemberCollectionName)
+                .deleteMany({ userId: new Types.ObjectId(user._id) });
+              await connectionMongo.connection
+                .collection('teams')
+                .deleteMany({ ownerId: new Types.ObjectId(user._id) });
+              await connectionMongo.connection
+                .collection('team_subscriptions')
+                .deleteMany({ teamId: new Types.ObjectId(team._id) });
+            }
+            return mongoDeps.transactionRunner(params);
           }
-        }
-      );
-      expect(mongoRes.code).toBe(200);
-      await expect(
-        connectionMongo.connection
-          .collection('team_subscriptions')
-          .countDocuments({ teamId: new Types.ObjectId(mongoRes.data.user.team.teamId) })
-      ).resolves.toBe(1);
+        });
+        const mongoRes = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
+          loginApi.default,
+          {
+            body: {
+              username: user.username,
+              password: 'testpassword',
+              code: '123456',
+              language: 'zh-CN'
+            }
+          }
+        );
+        expect(mongoRes.code).toBe(200);
+        expect(removedTeamBeforeTx).toBe(true);
+        expect(retryTxSpy.calls).toHaveLength(2);
+        expect(retryTxSpy.calls[0]?.repos).not.toContain(TeamSubscriptionRepoToken);
+        expect(retryTxSpy.calls[1]?.repos).toContain(TeamSubscriptionRepoToken);
+        await expect(
+          connectionMongo.connection
+            .collection('team_subscriptions')
+            .countDocuments({ teamId: new Types.ObjectId(mongoRes.data.user.team.teamId) })
+        ).resolves.toBe(1);
+      } finally {
+        retryTxSpy.restore();
+        await closeDbRuntime();
+        configureDalRuntime({ dialect: 'mongo' });
+      }
     });
 
     it('re-acquires user lock and fails closed in hybrid mode when findIdByUsername initially missed a newly created orphan user', async () => {
@@ -1552,6 +1575,7 @@ describe('loginByPassword API', () => {
       }) as typeof dalContainer.injectRepo);
 
       try {
+        // 混合模式：PR OB-13 合入后首轮即因混用 OB-capable 与 Mongo-only 仓储在回调前 fail-closed。
         await withHybridRuntime(async ({ mockOb, oceanBaseTxSpy, txCalls }) => {
           const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
             loginApi.default,
@@ -1566,14 +1590,42 @@ describe('loginByPassword API', () => {
           );
           expect(res.code).toBe(500);
           expect(res.error).toBeInstanceOf(DbConfigurationError);
-          expect(findIdCalls).toBe(2);
-          expect(txCalls).toHaveLength(2);
+          expect(findIdCalls).toBe(1);
+          expect(txCalls).toHaveLength(1);
           expect(txCalls[0]?.repos).not.toContain(TeamSubscriptionRepoToken);
-          expect(txCalls[1]?.repos).toContain(TeamSubscriptionRepoToken);
-          expect(txCalls[1]?.callbackRan).toBe(false);
+          expect(txCalls[0]?.callbackRan).toBe(false);
           expect(oceanBaseTxSpy).not.toHaveBeenCalled();
           expect(mockOb.queries).toHaveLength(0);
         });
+
+        // 纯 Mongo 模式：首次未命中后回滚补查 userId（findIdCalls=2）并在用户锁内升级完整建队仓储原子重试成功。
+        findIdCalls = 0;
+        const mongoTxSpy = spyOnRunInTransaction();
+        try {
+          const res = await Call<LoginByPasswordBodyType, Record<string, never>, any>(
+            loginApi.default,
+            {
+              body: {
+                username: orphanUser.username,
+                password: 'testpassword',
+                code: '123456',
+                language: 'zh-CN'
+              }
+            }
+          );
+          expect(res.code).toBe(200);
+          expect(findIdCalls).toBe(2);
+          expect(mongoTxSpy.calls).toHaveLength(2);
+          expect(mongoTxSpy.calls[0]?.repos).not.toContain(TeamSubscriptionRepoToken);
+          expect(mongoTxSpy.calls[1]?.repos).toContain(TeamSubscriptionRepoToken);
+          await expect(
+            connectionMongo.connection
+              .collection('team_subscriptions')
+              .countDocuments({ teamId: new Types.ObjectId(res.data.user.team.teamId) })
+          ).resolves.toBe(1);
+        } finally {
+          mongoTxSpy.restore();
+        }
       } finally {
         injectSpy.mockRestore();
       }

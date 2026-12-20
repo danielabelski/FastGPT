@@ -631,12 +631,12 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
       datasource: 'main',
       nativeTx: {}
     });
-    const lazyFactory = vi.fn(() => rows);
+    const txLazyFactory = vi.fn(() => rows);
     try {
       await expect(
-        repo.insertItems({ rows: lazyFactory, tx: foreignManaged.session })
+        repo.insertItems({ rows: txLazyFactory, tx: foreignManaged.session })
       ).rejects.toThrow(DbConfigurationError);
-      expect(lazyFactory).not.toHaveBeenCalled();
+      expect(txLazyFactory).not.toHaveBeenCalled();
     } finally {
       foreignManaged.dispose('aborted');
     }
@@ -646,8 +646,8 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
     const singleMock = createMockOceanBaseKysely(() => ({ rows: [], numAffectedRows: 1n }));
     resolveSpy.mockReturnValue(() => singleMock.db);
     try {
-      await repo.insertItems({ rows: lazyFactory });
-      expect(lazyFactory).toHaveBeenCalledTimes(1);
+      await repo.insertItems({ rows: txLazyFactory });
+      expect(txLazyFactory).toHaveBeenCalledTimes(1);
       expect(resolveSpy).toHaveBeenCalledTimes(1);
       expect(singleMock.queries).toHaveLength(1);
     } finally {

@@ -381,6 +381,7 @@ describe('login verification service', () => {
     const oceanBaseTxSpy = vi.fn(async ({ execute }) => execute(mockOb.db));
     const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
     const { calls: txCalls, restore: restoreTxSpy } = spyOnRunInTransaction();
+    let normalPair: Awaited<ReturnType<typeof seedChallengeAndCode>>;
 
     try {
       await closeDbRuntime();
@@ -396,17 +397,18 @@ describe('login verification service', () => {
         }
       });
 
-      // 1. 已有可用团队的用户在混合模式下正常通过二次验证且不含 TeamSubscriptionRepoToken。
-      const normalPair = await seedChallengeAndCode(String(normalUser._id), normalUser.username);
-      await expect(
-        consumeLoginVerification(normalPair, async ({ allowFallbackTeam }) => {
-          expect(allowFallbackTeam).toBe(false);
-          return 'normal-ok';
-        })
-      ).resolves.toBe('normal-ok');
+      // 1. PR OB-13 将群组/组织/注销仓储接入 OceanBase 后，混合模式下常规二次验证也因混用 OB 与 Mongo-only 仓储而在回调前 fail-closed。
+      normalPair = await seedChallengeAndCode(String(normalUser._id), normalUser.username);
+      const normalHandler = vi.fn(async () => 'unreachable-normal');
+      await expect(consumeLoginVerification(normalPair, normalHandler)).rejects.toThrow(
+        DbConfigurationError
+      );
+      expect(normalHandler).not.toHaveBeenCalled();
+      expect(txCalls[0]?.callbackRan).toBe(false);
       expect(txCalls[0]?.repos).not.toContain(TeamSubscriptionRepoToken);
       expect(oceanBaseTxSpy).not.toHaveBeenCalled();
       expect(mockOb.queries).toHaveLength(0);
+      await expect(getTmpDataCollection().countDocuments({})).resolves.toBe(2);
 
       // 2. 无可用团队的非 root 多团队用户在混合模式下进入回调前 fail-closed，材料未消费、零 SQL。
       const orphanPair = await seedChallengeAndCode(String(orphanUser._id), orphanUser.username);
@@ -419,11 +421,28 @@ describe('login verification service', () => {
       expect(txCalls[1]?.repos).toContain(TeamSubscriptionRepoToken);
       expect(oceanBaseTxSpy).not.toHaveBeenCalled();
       expect(mockOb.queries).toHaveLength(0);
+      await expect(getTmpDataCollection().countDocuments({})).resolves.toBe(4);
+    } finally {
+      restoreTxSpy();
+      await closeDbRuntime();
+      configureDalRuntime({ dialect: 'mongo' });
+    }
+
+    // 3. 纯 Mongo 模式下常规二次验证不含 TeamSubscriptionRepoToken；TOCTOU 触发哨兵回滚后升级完整建队仓储重试一次成功。
+    const mongoTxSpy = spyOnRunInTransaction();
+    try {
+      await expect(
+        consumeLoginVerification(normalPair, async ({ allowFallbackTeam }) => {
+          expect(allowFallbackTeam).toBe(false);
+          return 'normal-ok';
+        })
+      ).resolves.toBe('normal-ok');
+      expect(mongoTxSpy.calls).toHaveLength(1);
+      expect(mongoTxSpy.calls[0]?.repos).not.toContain(TeamSubscriptionRepoToken);
       await expect(getTmpDataCollection().countDocuments({})).resolves.toBe(2);
 
-      // 3. TOCTOU 复核：首轮预检有团队但回调内触发哨兵错误，回滚后升级完整建队仓储重试并在回调前拒绝。
       const toctouPair = await seedChallengeAndCode(String(normalUser._id), normalUser.username);
-      const toctouStart = txCalls.length;
+      const toctouStart = mongoTxSpy.calls.length;
       const toctouAttempts: boolean[] = [];
       await expect(
         consumeLoginVerification(toctouPair, async ({ allowFallbackTeam }) => {
@@ -431,20 +450,16 @@ describe('login verification service', () => {
           if (!allowFallbackTeam) {
             throw new PasswordLoginFallbackTeamRequiredError();
           }
-          return 'unreachable-retry';
+          return 'toctou-ok';
         })
-      ).rejects.toThrow(DbConfigurationError);
-      expect(toctouAttempts).toEqual([false]);
-      expect(txCalls.slice(toctouStart)).toHaveLength(2);
-      expect(txCalls[toctouStart]?.repos).not.toContain(TeamSubscriptionRepoToken);
-      expect(txCalls[toctouStart + 1]?.repos).toContain(TeamSubscriptionRepoToken);
-      expect(txCalls[toctouStart + 1]?.callbackRan).toBe(false);
-      expect(mockOb.queries).toHaveLength(0);
-      await expect(getTmpDataCollection().countDocuments({})).resolves.toBe(4);
+      ).resolves.toBe('toctou-ok');
+      expect(toctouAttempts).toEqual([false, true]);
+      expect(mongoTxSpy.calls.slice(toctouStart)).toHaveLength(2);
+      expect(mongoTxSpy.calls[toctouStart]?.repos).not.toContain(TeamSubscriptionRepoToken);
+      expect(mongoTxSpy.calls[toctouStart + 1]?.repos).toContain(TeamSubscriptionRepoToken);
+      await expect(getTmpDataCollection().countDocuments({})).resolves.toBe(2);
     } finally {
-      restoreTxSpy();
-      await closeDbRuntime();
-      configureDalRuntime({ dialect: 'mongo' });
+      mongoTxSpy.restore();
     }
   });
 });

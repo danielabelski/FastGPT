@@ -13,6 +13,7 @@ import {
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
   DEFAULT_OCEANBASE_MAX_BIND_PARAMS,
   OceanBaseRepositoryBase,
+  parseOceanBaseTinyIntBoolean,
   sqlBitmaskClear,
   sqlBitmaskHasAny,
   sqlBitmaskOr
@@ -437,11 +438,8 @@ export class OceanBaseTeamSubscriptionRepository
         mask,
         NULL_MASK_BITS.maxUploadFileCount
       ),
-      canHideShareBrandOverride:
-        row.can_hide_share_brand_override === null
-          ? undefined
-          : Boolean(row.can_hide_share_brand_override),
-      enableSandbox: row.enable_sandbox === null ? undefined : Boolean(row.enable_sandbox),
+      canHideShareBrandOverride: parseOceanBaseTinyIntBoolean(row.can_hide_share_brand_override),
+      enableSandbox: parseOceanBaseTinyIntBoolean(row.enable_sandbox),
       totalPoints: mapMaskedNumber(row.total_points, mask, NULL_MASK_BITS.totalPoints),
       surplusPoints: mapMaskedNumber(row.surplus_points, mask, NULL_MASK_BITS.surplusPoints),
       currentExtraDatasetSize: row.current_extra_dataset_size

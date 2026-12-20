@@ -38,6 +38,7 @@ import { getS3AvatarSource } from '@fastgpt/service/common/s3/sources/avatar';
 import * as vectorController from '@fastgpt/service/common/vectorDB/controller';
 import { buildDatasetCollectionNameSortKey } from '@fastgpt/service/core/dataset/collection/sortKey';
 import * as inlineImageEntity from '@fastgpt/service/core/dataset/data/inlineImages/entity';
+import * as subUtils from '@fastgpt/service/support/wallet/sub/utils';
 import { getFakeUsers } from '@test/datas/users';
 import { countAppDocs, findAppById } from '@test/utils/appFixture';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';

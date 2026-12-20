@@ -25,6 +25,7 @@ import type {
 import { CommonErrEnum } from '@fastgpt/global/common/error/code/common';
 import { S3PrivateBucket } from '@fastgpt/service/common/s3/buckets/private';
 import * as teamLimit from '@fastgpt/service/support/permission/teamLimit';
+import * as subUtils from '@fastgpt/service/support/wallet/sub/utils';
 import type { parseHeaderCertRet } from '@test/mocks/request';
 import { getFakeUsers } from '@test/datas/users';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';

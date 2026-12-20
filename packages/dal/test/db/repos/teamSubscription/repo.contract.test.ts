@@ -1519,6 +1519,51 @@ describe.each(
     }
   });
 
+  it('rejects corrupted non-boolean TINYINT(1)/numeric values on enableSandbox and canHideShareBrandOverride with DbRecordCorruptedError', async () => {
+    const teamId = createEntityId();
+    const startTime = new Date(Date.now() - 3600 * 1000);
+    const future = new Date(Date.now() + 7 * 24 * 3600 * 1000);
+    const badSandboxId = createEntityId();
+    const badBrandOverrideId = createEntityId();
+
+    const insertCorrupted = (id: string, field: 'enableSandbox' | 'canHideShareBrandOverride') =>
+      ctx.insertRawRow(
+        ctx.dialect === 'mongo'
+          ? {
+              table: TeamSubscriptionCollectionName,
+              row: {
+                _id: new Types.ObjectId(id),
+                teamId: new Types.ObjectId(teamId),
+                type: SubTypeEnum.extraPoints,
+                startTime,
+                expiredTime: future,
+                totalPoints: 10,
+                surplusPoints: 10,
+                [field]: 2
+              }
+            }
+          : {
+              table: TeamSubscriptionTableName,
+              row: {
+                _id: id,
+                team_id: teamId,
+                type: SubTypeEnum.extraPoints,
+                start_time: startTime,
+                expired_time: future,
+                total_points: 10,
+                surplus_points: 10,
+                [field === 'enableSandbox' ? 'enable_sandbox' : 'can_hide_share_brand_override']: 2
+              }
+            }
+      );
+
+    await insertCorrupted(badSandboxId, 'enableSandbox');
+    await insertCorrupted(badBrandOverrideId, 'canHideShareBrandOverride');
+
+    await expect(repo.findById({ id: badSandboxId })).rejects.toThrow(DbRecordCorruptedError);
+    await expect(repo.findById({ id: badBrandOverrideId })).rejects.toThrow(DbRecordCorruptedError);
+  });
+
   it('commits and rolls back atomically in runInTransaction and enforces line-1 session validation across all methods', async () => {
     const teamId = createEntityId();
     const now = new Date();

@@ -126,7 +126,7 @@ describe('login verification verify API hybrid boundary', () => {
     getTestInstanceConfig().proEnv.teamMode = 'multi';
   });
 
-  it('allows normal 2FA verify with a usable team in hybrid mode without fallback repos', async () => {
+  it('fails closed before callback in hybrid mode after OB-13 repos joined login tx and succeeds in pure Mongo without fallback repos', async () => {
     const userRepo = injectRepo(UserRepoToken);
     const user = await userRepo.create({
       data: {
@@ -163,11 +163,13 @@ describe('login verification verify API hybrid boundary', () => {
         .countDocuments({ teamId: new Types.ObjectId(team._id) })
     ).resolves.toBe(0);
 
+    // PR OB-13 已将群组/组织/注销仓储接入 OceanBase，混合模式会在回调前 fail-closed 且不消费验证材料。
     await withHybridRuntime(async ({ mockOb, oceanBaseTxSpy, txCalls }) => {
       const res = await Call(verifyApi, { body });
-      expect(res.error).toBeUndefined();
-      expect(res.code).toBe(200);
+      expect(res.code).toBe(500);
+      expect(res.error).toBeInstanceOf(DbConfigurationError);
       expect(txCalls).toHaveLength(1);
+      expect(txCalls[0]?.callbackRan).toBe(false);
       expect(txCalls[0]?.repos).toEqual(
         expect.arrayContaining([
           GroupMemberRepoToken,
@@ -182,6 +184,18 @@ describe('login verification verify API hybrid boundary', () => {
       expect(oceanBaseTxSpy).not.toHaveBeenCalled();
       expect(mockOb.queries).toHaveLength(0);
     });
+
+    // 切回纯 Mongo 后复用未被消费的 Challenge/验证码应正常完成二次验证，且仍不含 TeamSubscriptionRepoToken。
+    const mongoTxSpy = spyOnRunInTransaction();
+    try {
+      const mongoRes = await Call(verifyApi, { body });
+      expect(mongoRes.error).toBeUndefined();
+      expect(mongoRes.code).toBe(200);
+      expect(mongoTxSpy.calls).toHaveLength(1);
+      expect(mongoTxSpy.calls[0]?.repos).not.toContain(TeamSubscriptionRepoToken);
+    } finally {
+      mongoTxSpy.restore();
+    }
   });
 
   it('fails closed before callback in hybrid mode for orphan multi-team users on 2FA verify', async () => {

@@ -62,9 +62,6 @@ const TEAM_SUB_COUPON_NULL_MASK_BITS = {
 
 type CreateTeamSubCouponSubWriteOutput = z.output<typeof CreateTeamSubCouponSubWriteSchema>;
 
-const parseJsonValue = (raw: unknown): unknown =>
-  raw === null || raw === undefined ? undefined : parseOceanBaseJsonColumn(raw);
-
 const buildSubDoc = (sub: CreateTeamSubCouponSubWriteOutput) => ({
   type: sub.type,
   durationDay: sub.durationDay,
@@ -100,7 +97,7 @@ export class OceanBaseTeamSubCouponRepository
       paidAmount: row.paid_amount,
       transactionId: row.transaction_id,
       description: row.description,
-      subscriptions: parseJsonValue(row.subscriptions_json),
+      subscriptions: parseOceanBaseJsonColumn(row.subscriptions_json),
       createdAt: row.created_at,
       redeemedAt: row.redeemed_at,
       redeemedTeamId: row.redeemed_team_id,
@@ -150,7 +147,7 @@ export class OceanBaseTeamSubCouponRepository
     return this.parseList(
       rows.map((row) => ({
         key: row.coupon_key,
-        subscriptions: parseJsonValue(row.subscriptions_json),
+        subscriptions: parseOceanBaseJsonColumn(row.subscriptions_json),
         expiredAt: row.expired_at
       })),
       TeamSubCouponActiveListItemReadSchema
