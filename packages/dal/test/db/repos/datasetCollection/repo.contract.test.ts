@@ -3156,6 +3156,219 @@ describe.each(obBackends)(
       expect(afterPause?.training?.pausedAt?.getTime()).toBe(pausedAt.getTime());
       expect(afterPause?.training?.revision).toBe(5);
     }, 120_000);
+
+    it('re-validates parent scope on deep-pagination final fetch and survives NO_BACKSLASH_ESCAPES writes', async () => {
+      const executor = getOceanBaseExecutor();
+      const teamId = createEntityId();
+      const tmbId = createEntityId();
+      const datasetId = createEntityId();
+      const parentId = createEntityId();
+      const outsideParentId = createEntityId();
+      const targetId = createEntityId();
+
+      // 1. parents 分片深分页：501 行 + 1,500 个 parentIds；回表前将第 501 条移出子树并改名，不得返回。
+      const rows = Array.from({ length: 500 }, (_, i) => ({
+        _id: createEntityId(),
+        team_id: teamId,
+        tmb_id: tmbId,
+        dataset_id: datasetId,
+        parent_id: parentId,
+        type: DatasetCollectionTypeEnum.file,
+        name: `p-${String(i).padStart(3, '0')}`,
+        name_sort_key: Buffer.from(`0:p-${String(i).padStart(3, '0')}`, 'utf8'),
+        delete_time: null
+      }));
+      rows.push({
+        _id: targetId,
+        team_id: teamId,
+        tmb_id: tmbId,
+        dataset_id: datasetId,
+        parent_id: parentId,
+        type: DatasetCollectionTypeEnum.file,
+        name: 'p-999-target',
+        name_sort_key: Buffer.from('0:p-999-target', 'utf8'),
+        delete_time: null
+      });
+      await executor
+        .insertInto(DatasetCollectionTableName)
+        .values(rows as any)
+        .execute();
+
+      let mutated = false;
+      const baseExecutor = executor.getExecutor();
+      const origExecuteQuery = baseExecutor.executeQuery.bind(baseExecutor);
+      const executeSpy = vi
+        .spyOn(baseExecutor, 'executeQuery')
+        .mockImplementation(async (compiledQuery, queryId) => {
+          if (
+            !mutated &&
+            compiledQuery.sql.includes('`raw_link`') &&
+            compiledQuery.sql.includes('`_id` in') &&
+            compiledQuery.parameters.includes(targetId)
+          ) {
+            mutated = true;
+            await executor
+              .updateTable(DatasetCollectionTableName)
+              .set({ parent_id: outsideParentId, name: 'moved' })
+              .where('_id', '=', targetId)
+              .execute();
+          }
+          return origExecuteQuery(compiledQuery, queryId);
+        });
+      const bigParentIds = [parentId, ...Array.from({ length: 1499 }, () => createEntityId())];
+      let page;
+      try {
+        page = await repo.listPage({
+          filter: {
+            teamId,
+            datasetId,
+            parentScope: { kind: 'parents', parentIds: bigParentIds }
+          },
+          sortBy: 'name',
+          sortOrder: 'asc',
+          offset: 500,
+          limit: 1
+        });
+      } finally {
+        executeSpy.mockRestore();
+      }
+      expect(mutated).toBe(true);
+      expect(page).toEqual([]);
+
+      // 2. NO_BACKSLASH_ESCAPES 同会话写/读/标签哈希/训练 CAS 闭环（零 ERROR 3140 与零反斜杠翻倍）。
+      const escTeamId = createEntityId();
+      const escDatasetId = createEntityId();
+      const escTagId = createEntityId();
+      const escName = 'col\\a%b_c!d';
+      const escExtId = 'ext\\dir\\file';
+      const escApiId = 'api\\dir\\file';
+      const escTagVal = 'tag\\val"q';
+      const escRunId = 'run\\1';
+      const escParseRunId = 'parse\\1';
+      await executor.connection().execute(async (conn) => {
+        const [{ mode: originalMode }] = (
+          await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(conn)
+        ).rows;
+        await sql
+          .raw(`SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')`)
+          .execute(conn);
+        try {
+          const singleRuntime = {
+            dialect: 'oceanbase' as const,
+            assertOpen: () => undefined,
+            getOceanBaseExecutorResolver:
+              () =>
+              ({ nativeTx }: any) =>
+                nativeTx ?? conn,
+            getTransactionRunner:
+              () =>
+              async ({ execute }: any) =>
+                execute(conn),
+            resolveEffectiveDatasource: (ds: any) => ds,
+            getLogger: () => ({
+              debug: () => undefined,
+              info: () => undefined,
+              warn: () => undefined,
+              error: () => undefined
+            })
+          };
+          const escRepo = new OceanBaseDatasetCollectionRepository(singleRuntime as any);
+          const managedTx = createManagedDbSession({
+            dialect: 'oceanbase',
+            datasource: 'main',
+            nativeTx: conn
+          });
+          try {
+            const tx = managedTx.session;
+            const [created] = await escRepo.createMany({
+              items: [
+                {
+                  teamId: escTeamId,
+                  tmbId,
+                  datasetId: escDatasetId,
+                  type: DatasetCollectionTypeEnum.file,
+                  name: escName,
+                  nameSortKey: '0:col',
+                  externalFileId: escExtId,
+                  apiFileId: escApiId,
+                  tags: [{ tagId: escTagId, value: escTagVal }],
+                  metadata: { note: 'meta\\with"quotes', apiFileSourceId: 'src\\file' },
+                  training: {
+                    status: 'active',
+                    usageId: createEntityId(),
+                    revision: 1,
+                    runId: escRunId,
+                    parse: { status: 'active', parseRunId: escParseRunId }
+                  }
+                }
+              ],
+              tx
+            });
+            const reloaded = await escRepo.findById({ id: created._id, teamId: escTeamId, tx });
+            expect(reloaded?.name).toBe(escName);
+            expect(reloaded?.externalFileId).toBe(escExtId);
+            expect(reloaded?.apiFileId).toBe(escApiId);
+            expect(reloaded?.tags).toEqual([{ tagId: escTagId, value: escTagVal }]);
+            expect(reloaded?.metadata).toEqual({
+              note: 'meta\\with"quotes',
+              apiFileSourceId: 'src\\file'
+            });
+            expect(
+              await escRepo.findIdByExternalFileId({
+                datasetId: escDatasetId,
+                externalFileId: escExtId,
+                tx
+              })
+            ).toBe(created._id);
+            expect(
+              await escRepo.findIdByApiFileId({
+                teamId: escTeamId,
+                datasetId: escDatasetId,
+                apiFileId: escApiId,
+                tx
+              })
+            ).toBe(created._id);
+            const tagHits = await escRepo.listByTagOptionValues({
+              teamId: escTeamId,
+              datasetId: escDatasetId,
+              tagId: escTagId,
+              optionValues: [escTagVal],
+              tx
+            });
+            expect(tagHits.map((r) => r._id)).toEqual([created._id]);
+            const likeHits = await escRepo.listPage({
+              filter: { teamId: escTeamId, datasetId: escDatasetId, nameContains: escName },
+              sortBy: 'name',
+              sortOrder: 'asc',
+              offset: 0,
+              limit: 10,
+              tx
+            });
+            expect(likeHits.map((r) => r._id)).toEqual([created._id]);
+            const recorded = await escRepo.markTrainingItemRunning({
+              collectionId: created._id,
+              runId: escRunId,
+              itemId: 'item-1',
+              stage: TrainingModeEnum.chunk,
+              tx
+            });
+            expect(recorded).toBe(true);
+            const failedParse = await escRepo.failTrainingParse({
+              collectionId: created._id,
+              runId: escRunId,
+              expectedParseRunId: escParseRunId,
+              errorMsg: 'err\\msg',
+              tx
+            });
+            expect(failedParse).toBe(true);
+          } finally {
+            managedTx.dispose('committed');
+          }
+        } finally {
+          await sql`SET SESSION sql_mode = ${originalMode}`.execute(conn);
+        }
+      });
+    }, 120_000);
   }
 );
 

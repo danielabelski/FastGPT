@@ -3,6 +3,7 @@ import {
   sql,
   type ExpressionBuilder,
   type Kysely,
+  type RawBuilder,
   type SelectQueryBuilder,
   type SqlBool
 } from 'kysely';
@@ -36,7 +37,11 @@ import {
   parseOceanBaseIntegerColumn,
   parseOceanBaseJsonColumn,
   parseOceanBaseTinyIntBoolean,
-  sqlLikeWithEscape
+  pushBoundedTopK,
+  sqlLikeWithEscape,
+  sqlOceanBaseBinary,
+  sqlOceanBaseJson,
+  sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import {
   clampQueryLimit,
@@ -400,48 +405,6 @@ const compareCollectionSortEntry = (
   return mult * compareOceanBaseUtf8(a._id, b._id);
 };
 
-/** 维护容量为 `limit` 的有界最大堆（堆顶为当前 top-K 中最差项），保证跨分片归并内存严格有界。 */
-const pushBoundedTopK = <T>(
-  heap: T[],
-  item: T,
-  limit: number,
-  compare: (a: T, b: T) => number
-): void => {
-  if (limit <= 0) return;
-  if (heap.length < limit) {
-    heap.push(item);
-    let idx = heap.length - 1;
-    while (idx > 0) {
-      const parent = (idx - 1) >> 1;
-      if (compare(heap[idx]!, heap[parent]!) <= 0) break;
-      const tmp = heap[idx]!;
-      heap[idx] = heap[parent]!;
-      heap[parent] = tmp;
-      idx = parent;
-    }
-    return;
-  }
-  if (compare(item, heap[0]!) >= 0) return;
-  heap[0] = item;
-  let idx = 0;
-  while (true) {
-    const left = idx * 2 + 1;
-    const right = left + 1;
-    let worst = idx;
-    if (left < heap.length && compare(heap[left]!, heap[worst]!) > 0) {
-      worst = left;
-    }
-    if (right < heap.length && compare(heap[right]!, heap[worst]!) > 0) {
-      worst = right;
-    }
-    if (worst === idx) break;
-    const tmp = heap[idx]!;
-    heap[idx] = heap[worst]!;
-    heap[worst] = tmp;
-    idx = worst;
-  }
-};
-
 type ListPartition =
   | { kind: 'ids'; ids: string[] }
   | { kind: 'parents'; ids: string[] }
@@ -579,9 +542,23 @@ const buildTrainingObject = (row: {
   return obj;
 };
 
+type TrainingColumnSet = {
+  training_status: string | null;
+  training_paused_at: Date | null;
+  training_revision: number | null;
+  training_run_id: RawBuilder<string> | null;
+  training_usage_id: string | null;
+  training_parse_status: string | null;
+  training_parse_run_id: RawBuilder<string> | null;
+  training_parse_clear_before_promote: number | null;
+  training_parse_next_promote_seq: number | null;
+  training_parse_raw_text_s3_key: string | null;
+  training_json: RawBuilder<string> | null;
+};
+
 const serializeTrainingColumns = (
   training: Record<string, unknown> | undefined
-): Record<string, unknown> => {
+): TrainingColumnSet => {
   if (training === undefined) {
     return {
       training_status: null,
@@ -613,10 +590,12 @@ const serializeTrainingColumns = (
     training_status: typeof training.status === 'string' ? training.status : null,
     training_paused_at: pausedAt && !Number.isNaN(pausedAt.getTime()) ? pausedAt : null,
     training_revision: typeof training.revision === 'number' ? training.revision : null,
-    training_run_id: typeof training.runId === 'string' ? training.runId : null,
+    training_run_id:
+      typeof training.runId === 'string' ? sqlOceanBaseUtf8Bin(training.runId) : null,
     training_usage_id: typeof training.usageId === 'string' ? training.usageId : null,
     training_parse_status: parse && typeof parse.status === 'string' ? parse.status : null,
-    training_parse_run_id: parse && typeof parse.parseRunId === 'string' ? parse.parseRunId : null,
+    training_parse_run_id:
+      parse && typeof parse.parseRunId === 'string' ? sqlOceanBaseUtf8Bin(parse.parseRunId) : null,
     training_parse_clear_before_promote:
       parse && typeof parse.clearBeforePromote === 'boolean'
         ? parse.clearBeforePromote
@@ -627,7 +606,7 @@ const serializeTrainingColumns = (
       parse && typeof parse.nextPromoteSeq === 'number' ? parse.nextPromoteSeq : null,
     training_parse_raw_text_s3_key:
       parse && typeof parse.rawTextS3Key === 'string' ? parse.rawTextS3Key : null,
-    training_json: JSON.stringify(jsonCopy)
+    training_json: sqlOceanBaseJson(jsonCopy)
   };
 };
 
@@ -660,9 +639,9 @@ const buildTagValueRows = ({
   entry_seq: number;
   tag_id: string;
   value_type: string;
-  str_value: string | null;
+  str_value: RawBuilder<string> | null;
   num_value: number | null;
-  raw_value_json: string | null;
+  raw_value_json: RawBuilder<string> | null;
 }> => {
   if (!tags || tags.length === 0) {
     return [];
@@ -675,9 +654,9 @@ const buildTagValueRows = ({
     entry_seq: number;
     tag_id: string;
     value_type: string;
-    str_value: string | null;
+    str_value: RawBuilder<string> | null;
     num_value: number | null;
-    raw_value_json: string | null;
+    raw_value_json: RawBuilder<string> | null;
   }> = [];
 
   for (let entrySeq = 0; entrySeq < tags.length; entrySeq += 1) {
@@ -717,7 +696,7 @@ const buildTagValueRows = ({
             entry_seq: entrySeq,
             tag_id: tagId,
             value_type: 'string',
-            str_value: el,
+            str_value: sqlOceanBaseUtf8Bin(el),
             num_value: null,
             raw_value_json: null
           });
@@ -745,7 +724,7 @@ const buildTagValueRows = ({
             value_type: 'other',
             str_value: null,
             num_value: null,
-            raw_value_json: JSON.stringify(el)
+            raw_value_json: sqlOceanBaseJson(el)
           });
         }
       }
@@ -760,7 +739,7 @@ const buildTagValueRows = ({
         entry_seq: entrySeq,
         tag_id: tagId,
         value_type: 'string',
-        str_value: val,
+        str_value: sqlOceanBaseUtf8Bin(val),
         num_value: null,
         raw_value_json: null
       });
@@ -788,7 +767,7 @@ const buildTagValueRows = ({
         value_type: 'other',
         str_value: null,
         num_value: null,
-        raw_value_json: JSON.stringify(val)
+        raw_value_json: sqlOceanBaseJson(val)
       });
     }
   }
@@ -838,7 +817,7 @@ const buildTagLeafExistsSql = ({
         AND tv.tag_id = ${leaf.tagId}
         AND tv.value_type = 'string'
         AND tv.value_hash IN (${sql.join(hashes)})
-        AND BINARY tv.str_value IN (${sql.join(sqlValues.map((v) => sql`BINARY ${v}`))})
+        AND CAST(tv.str_value AS BINARY) IN (${sql.join(sqlValues.map(sqlOceanBaseBinary))})
       GROUP BY tv.entry_seq
       HAVING COUNT(DISTINCT BINARY tv.str_value) = ${sqlValues.length}
     )`;
@@ -889,7 +868,7 @@ const buildTagFilterItemExistsSql = ({
   if (strValues.length > 0) {
     const hashes = strValues.map(hashUtf8Sha256);
     branches.push(
-      sql<SqlBool>`(tv.value_type = 'string' AND tv.value_hash IN (${sql.join(hashes)}) AND BINARY tv.str_value IN (${sql.join(strValues.map((v) => sql`BINARY ${v}`))}))`
+      sql<SqlBool>`(tv.value_type = 'string' AND tv.value_hash IN (${sql.join(hashes)}) AND CAST(tv.str_value AS BINARY) IN (${sql.join(strValues.map(sqlOceanBaseBinary))}))`
     );
   }
   if (numValues.length > 0) {
@@ -957,7 +936,7 @@ const buildParseCollectionUpdateSet = (
   const out: Record<string, unknown> = {};
   if (!update) return out;
   if (update.name !== undefined) {
-    out.name = update.name;
+    out.name = sqlOceanBaseUtf8Bin(update.name);
     out.name_sort_key = encodeSortKeyBuffer(update.nameSortKey);
   }
   if (update.rawTextLength !== undefined) {
@@ -1359,9 +1338,15 @@ export class OceanBaseDatasetCollectionRepository
   private matchesListPlanSnapshot(
     plan: BudgetedListPartitionPlan,
     row: { parent_id?: string | null; tags_json?: unknown },
-    recheckTags = false
+    options?: {
+      recheckTags?: boolean;
+      finalFetch?: boolean;
+    }
   ): boolean {
-    if (plan.needsParentPostFilter) {
+    const checkParents =
+      plan.needsParentPostFilter ||
+      (options?.finalFetch === true && !plan.pushParentsInSql && plan.parentIdSet !== null);
+    if (checkParents) {
       if (
         row.parent_id === null ||
         row.parent_id === undefined ||
@@ -1371,7 +1356,10 @@ export class OceanBaseDatasetCollectionRepository
         return false;
       }
     }
-    if ((plan.needsTagPostFilter || recheckTags) && plan.tagFilters !== undefined) {
+    if (
+      (plan.needsTagPostFilter || options?.recheckTags === true) &&
+      plan.tagFilters !== undefined
+    ) {
       return matchesTagFiltersOnRow(parseOptionalJson(row.tags_json), plan.tagFilters);
     }
     return true;
@@ -1509,7 +1497,9 @@ export class OceanBaseDatasetCollectionRepository
       .where('dataset_id', '=', normalizedDatasetId)
       .where('delete_time', 'is', null)
       .where('external_file_id_hash', '=', hash)
-      .where(sql<SqlBool>`BINARY ${sql.ref('external_file_id')} = BINARY ${externalFileId}`)
+      .where(
+        sql<SqlBool>`CAST(${sql.ref('external_file_id')} AS BINARY) = ${sqlOceanBaseBinary(externalFileId)}`
+      )
       .limit(1)
       .executeTakeFirst();
     return this.parseNullable(row, DatasetCollectionIdReadSchema)?._id ?? null;
@@ -1541,7 +1531,9 @@ export class OceanBaseDatasetCollectionRepository
       .where('dataset_id', '=', normalizedDatasetId)
       .where('delete_time', 'is', null)
       .where('api_file_id_hash', '=', hash)
-      .where(sql<SqlBool>`BINARY ${sql.ref('api_file_id')} = BINARY ${apiFileId}`)
+      .where(
+        sql<SqlBool>`CAST(${sql.ref('api_file_id')} AS BINARY) = ${sqlOceanBaseBinary(apiFileId)}`
+      )
       .limit(1)
       .executeTakeFirst();
     return this.parseNullable(row, DatasetCollectionIdReadSchema)?._id ?? null;
@@ -1722,21 +1714,30 @@ export class OceanBaseDatasetCollectionRepository
         tmb_id: tmbId,
         dataset_id: datasetId,
         type: parsed.type,
-        name: parsed.name,
+        name: sqlOceanBaseUtf8Bin(parsed.name),
         name_sort_key: encodeSortKeyBuffer(parsed.nameSortKey),
-        tags_json: JSON.stringify(tags),
+        tags_json: sqlOceanBaseJson(tags),
         create_time: parsed.createTime ?? now,
         update_time: parsed.updateTime ?? now,
         file_id: parsed.fileId ?? null,
-        chunk_image_prefix_id: parsed.chunkImagePrefixId ?? null,
+        chunk_image_prefix_id:
+          parsed.chunkImagePrefixId !== undefined && parsed.chunkImagePrefixId !== null
+            ? sqlOceanBaseUtf8Bin(parsed.chunkImagePrefixId)
+            : null,
         raw_link: parsed.rawLink ?? null,
-        api_file_id: parsed.apiFileId ?? null,
-        external_file_id: parsed.externalFileId ?? null,
+        api_file_id:
+          parsed.apiFileId !== undefined && parsed.apiFileId !== null
+            ? sqlOceanBaseUtf8Bin(parsed.apiFileId)
+            : null,
+        external_file_id:
+          parsed.externalFileId !== undefined && parsed.externalFileId !== null
+            ? sqlOceanBaseUtf8Bin(parsed.externalFileId)
+            : null,
         external_file_url: parsed.externalFileUrl ?? null,
         raw_text_length: parsed.rawTextLength ?? null,
         hash_raw_text: parsed.hashRawText ?? null,
         parse_incomplete: toNullableTinyInt(parsed.parseIncomplete),
-        metadata_json: JSON.stringify(metadata),
+        metadata_json: sqlOceanBaseJson(metadata),
         delete_time: null,
         forbid: toNullableTinyInt(parsed.forbid),
         inherit_permission:
@@ -1744,23 +1745,7 @@ export class OceanBaseDatasetCollectionRepository
         custom_pdf_parse: toNullableTinyInt(parsed.customPdfParse),
         api_file_parent_id: parsed.apiFileParentId ?? null,
         sync_children: toNullableTinyInt(parsed.syncChildren),
-        training_status: trainingCols.training_status as string | null,
-        training_paused_at: trainingCols.training_paused_at as Date | null,
-        training_revision: trainingCols.training_revision as number | null,
-        training_run_id: trainingCols.training_run_id as string | null,
-        training_usage_id: trainingCols.training_usage_id as string | null,
-        training_parse_status: trainingCols.training_parse_status as string | null,
-        training_parse_run_id: trainingCols.training_parse_run_id as string | null,
-        training_parse_clear_before_promote: trainingCols.training_parse_clear_before_promote as
-          | number
-          | null,
-        training_parse_next_promote_seq: trainingCols.training_parse_next_promote_seq as
-          | number
-          | null,
-        training_parse_raw_text_s3_key: trainingCols.training_parse_raw_text_s3_key as
-          | string
-          | null,
-        training_json: trainingCols.training_json as string | null,
+        ...trainingCols,
         training_type: parsed.trainingType ?? null,
         chunk_trigger_type: parsed.chunkTriggerType ?? null,
         chunk_trigger_min_size: parsed.chunkTriggerMinSize ?? null,
@@ -1779,13 +1764,34 @@ export class OceanBaseDatasetCollectionRepository
         qa_prompt: parsed.qaPrompt ?? null
       };
 
+      const returnRow = {
+        ...dbRow,
+        name: parsed.name,
+        tags_json: tags,
+        chunk_image_prefix_id: parsed.chunkImagePrefixId ?? null,
+        api_file_id: parsed.apiFileId ?? null,
+        external_file_id: parsed.externalFileId ?? null,
+        metadata_json: metadata,
+        training_run_id:
+          parsed.training && typeof parsed.training.runId === 'string'
+            ? parsed.training.runId
+            : null,
+        training_parse_run_id:
+          parsed.training &&
+          isPlainRecord(parsed.training.parse) &&
+          typeof parsed.training.parse.parseRunId === 'string'
+            ? parsed.training.parse.parseRunId
+            : null,
+        training_json: parsed.training ?? null
+      };
+
       const tagRows = buildTagValueRows({
         teamId,
         datasetId,
         collectionId: id,
         tags
       });
-      return { dbRow, tagRows };
+      return { dbRow, returnRow, tagRows };
     });
 
     const allTagRows = preparedRows.flatMap((entry) => entry.tagRows);
@@ -1804,7 +1810,7 @@ export class OceanBaseDatasetCollectionRepository
           tx: activeTx
         });
       }
-      return preparedRows.map((entry) => this.parseRow(this.mapFullRow(entry.dbRow)));
+      return preparedRows.map((entry) => this.parseRow(this.mapFullRow(entry.returnRow)));
     });
   }
 
@@ -3134,14 +3140,14 @@ export class OceanBaseDatasetCollectionRepository
 
     const updateSet: Record<string, unknown> = {};
     if (name !== undefined) {
-      updateSet.name = name;
+      updateSet.name = sqlOceanBaseUtf8Bin(name);
       updateSet.name_sort_key = encodeSortKeyBuffer(nameSortKey);
     }
     if (updateTime !== undefined) {
       updateSet.update_time = PersistedDateSchema.parse(updateTime);
     }
     if (tags !== undefined) {
-      updateSet.tags_json = JSON.stringify(tags);
+      updateSet.tags_json = sqlOceanBaseJson(tags);
     }
     if (forbid !== undefined) {
       updateSet.forbid = forbid ? 1 : 0;
@@ -3229,7 +3235,7 @@ export class OceanBaseDatasetCollectionRepository
         let query = activeExecutor
           .updateTable(DatasetCollectionTableName)
           .set({
-            name: item.name,
+            name: sqlOceanBaseUtf8Bin(item.name),
             name_sort_key: encodeSortKeyBuffer(item.nameSortKey)
           })
           .where('_id', '=', item.colId)
@@ -3239,7 +3245,9 @@ export class OceanBaseDatasetCollectionRepository
         if (item.apiFileId !== undefined) {
           query = query
             .where('api_file_id_hash', '=', hashUtf8Sha256(item.apiFileId))
-            .where(sql<SqlBool>`BINARY ${sql.ref('api_file_id')} = BINARY ${item.apiFileId}`);
+            .where(
+              sql<SqlBool>`CAST(${sql.ref('api_file_id')} AS BINARY) = ${sqlOceanBaseBinary(item.apiFileId)}`
+            );
         }
         const res = await query.limit(1).executeTakeFirst();
         modifiedCount += Number(res.numChangedRows ?? 0n);
@@ -3482,7 +3490,7 @@ export class OceanBaseDatasetCollectionRepository
       .where('dataset_id', '=', normalizedDatasetId)
       .where('delete_time', 'is', null)
       .where(
-        sql<SqlBool>`BINARY ${sql.ref('chunk_image_prefix_id')} = BINARY ${chunkImagePrefixId}`
+        sql<SqlBool>`CAST(${sql.ref('chunk_image_prefix_id')} AS BINARY) = ${sqlOceanBaseBinary(chunkImagePrefixId)}`
       )
       .limit(1)
       .executeTakeFirst();
@@ -3971,11 +3979,11 @@ export class OceanBaseDatasetCollectionRepository
           eb.or([
             eb.and([
               eb('api_file_id_hash', 'in', hashes),
-              sql<SqlBool>`BINARY ${sql.ref('api_file_id')} IN (${sql.join(chunk.map((v) => sql`BINARY ${v}`))})`
+              sql<SqlBool>`CAST(${sql.ref('api_file_id')} AS BINARY) IN (${sql.join(chunk.map(sqlOceanBaseBinary))})`
             ]),
             eb.and([
               eb('api_file_source_id_hash', 'in', hashes),
-              sql<SqlBool>`BINARY JSON_UNQUOTE(JSON_EXTRACT(${sql.ref('metadata_json')}, '$.apiFileSourceId')) IN (${sql.join(chunk.map((v) => sql`BINARY ${v}`))})`
+              sql<SqlBool>`CAST(JSON_UNQUOTE(JSON_EXTRACT(${sql.ref('metadata_json')}, '$.apiFileSourceId')) AS BINARY) IN (${sql.join(chunk.map(sqlOceanBaseBinary))})`
             ])
           ])
         )
@@ -4031,7 +4039,7 @@ export class OceanBaseDatasetCollectionRepository
         .where('delete_time', 'is', null)
         .where('api_file_id_hash', 'in', hashes)
         .where(
-          sql<SqlBool>`BINARY ${sql.ref('api_file_id')} IN (${sql.join(chunk.map((v) => sql`BINARY ${v}`))})`
+          sql<SqlBool>`CAST(${sql.ref('api_file_id')} AS BINARY) IN (${sql.join(chunk.map(sqlOceanBaseBinary))})`
         )
         .execute();
       results.push(...this.parseList(rows, DatasetCollectionIdReadSchema).map((r) => r._id));
@@ -4081,7 +4089,9 @@ export class OceanBaseDatasetCollectionRepository
           .where('delete_time', 'is', null)
           .where('type', '=', DatasetCollectionTypeEnum.folder)
           .where('api_file_id_hash', '=', hashUtf8Sha256(item.sourceId))
-          .where(sql<SqlBool>`BINARY ${sql.ref('api_file_id')} = BINARY ${item.sourceId}`)
+          .where(
+            sql<SqlBool>`CAST(${sql.ref('api_file_id')} AS BINARY) = ${sqlOceanBaseBinary(item.sourceId)}`
+          )
           .where('api_file_source_id_hash', 'is', null)
           .where(
             sql<SqlBool>`JSON_EXTRACT(${sql.ref('metadata_json')}, '$.apiFileSourceId') IS NULL`
@@ -4109,8 +4119,8 @@ export class OceanBaseDatasetCollectionRepository
         await activeExecutor
           .updateTable(DatasetCollectionTableName)
           .set({
-            api_file_id: item.directoryId,
-            metadata_json: JSON.stringify(nextMeta)
+            api_file_id: sqlOceanBaseUtf8Bin(item.directoryId),
+            metadata_json: sqlOceanBaseJson(nextMeta)
           })
           .where('_id', '=', item.colId)
           .limit(1)
@@ -5099,21 +5109,24 @@ export class OceanBaseDatasetCollectionRepository
             .limit(targetWindow)
             .execute()) as FastListRow[];
           for (const row of rows) {
-            if (plan.tagFilters !== undefined && !this.matchesListPlanSnapshot(plan, row, true)) {
+            if (
+              plan.tagFilters !== undefined &&
+              !this.matchesListPlanSnapshot(plan, row, { recheckTags: true })
+            ) {
               continue;
             }
-            pushBoundedTopK(
+            pushBoundedTopK({
               heap,
-              {
+              item: {
                 _id: row._id,
                 _sortKey: sortBy === 'name' ? decodeSortKeyBuffer(row.name_sort_key) : null,
                 _cMs: row.create_time?.getTime() ?? Number.NEGATIVE_INFINITY,
                 _uMs: row.update_time?.getTime() ?? Number.NEGATIVE_INFINITY,
                 row
               },
-              targetWindow,
-              compareEntry
-            );
+              limit: targetWindow,
+              compare: compareEntry
+            });
           }
         }
         heap.sort(compareEntry);
@@ -5140,13 +5153,15 @@ export class OceanBaseDatasetCollectionRepository
           for (const row of batch) {
             if (
               (plan.needsParentPostFilter || plan.tagFilters !== undefined) &&
-              !this.matchesListPlanSnapshot(plan, row, plan.tagFilters !== undefined)
+              !this.matchesListPlanSnapshot(plan, row, {
+                recheckTags: plan.tagFilters !== undefined
+              })
             ) {
               continue;
             }
-            pushBoundedTopK(
-              keyHeap,
-              {
+            pushBoundedTopK({
+              heap: keyHeap,
+              item: {
                 _id: row._id,
                 _sortKey: sortBy === 'name' ? decodeSortKeyBuffer(row.name_sort_key) : null,
                 _cMs:
@@ -5158,9 +5173,9 @@ export class OceanBaseDatasetCollectionRepository
                     ? row.update_time.getTime()
                     : Number.NEGATIVE_INFINITY
               },
-              targetWindow,
-              compareEntry
-            );
+              limit: targetWindow,
+              compare: compareEntry
+            });
           }
         }
       );
@@ -5188,9 +5203,12 @@ export class OceanBaseDatasetCollectionRepository
           .where('_id', 'in', chunk)
           .execute()) as FetchedListRow[];
         for (const row of rows) {
+          // 最终按 ID 回表不携带 parents 分片谓词，需复验所有未下推到最终 SQL 的可变作用域条件。
           if (
-            (plan.needsParentPostFilter || plan.tagFilters !== undefined) &&
-            !this.matchesListPlanSnapshot(plan, row, plan.tagFilters !== undefined)
+            !this.matchesListPlanSnapshot(plan, row, {
+              recheckTags: plan.tagFilters !== undefined,
+              finalFetch: true
+            })
           ) {
             continue;
           }
@@ -5514,7 +5532,7 @@ export class OceanBaseDatasetCollectionRepository
               AND tv.tag_id IN (${sql.join(tagCandidates)})
               AND tv.value_type = 'string'
               AND tv.value_hash IN (${sql.join(hashes)})
-              AND BINARY tv.str_value IN (${sql.join(chunk.map((v) => sql`BINARY ${v}`))})
+              AND CAST(tv.str_value AS BINARY) IN (${sql.join(chunk.map(sqlOceanBaseBinary))})
           )`
         )
         .execute();
@@ -5592,7 +5610,7 @@ export class OceanBaseDatasetCollectionRepository
           if (nextTags.length !== parsedTags.length) {
             await activeExecutor
               .updateTable(DatasetCollectionTableName)
-              .set({ tags_json: JSON.stringify(nextTags) })
+              .set({ tags_json: sqlOceanBaseJson(nextTags) })
               .where('_id', '=', row._id)
               .limit(1)
               .executeTakeFirst();
@@ -5644,7 +5662,7 @@ export class OceanBaseDatasetCollectionRepository
       }
       await activeExecutor
         .updateTable(DatasetCollectionTableName)
-        .set({ tags_json: JSON.stringify([...tags]) })
+        .set({ tags_json: sqlOceanBaseJson([...tags]) })
         .where('_id', '=', normalizedId)
         .limit(1)
         .executeTakeFirst();
@@ -5697,7 +5715,7 @@ export class OceanBaseDatasetCollectionRepository
         }
         await activeExecutor
           .updateTable(DatasetCollectionTableName)
-          .set({ tags_json: JSON.stringify(item.tags) })
+          .set({ tags_json: sqlOceanBaseJson(item.tags) })
           .where('_id', '=', item.colId)
           .limit(1)
           .executeTakeFirst();
@@ -5999,7 +6017,9 @@ export class OceanBaseDatasetCollectionRepository
       .where('_id', '=', normalizedColId)
       .where('delete_time', 'is', null)
       .where('training_status', '=', 'active')
-      .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`)
+      .where(
+        sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+      )
       .limit(1)
       .executeTakeFirst();
     if (!row) {
@@ -6110,7 +6130,20 @@ export class OceanBaseDatasetCollectionRepository
       return this.parseNullable(
         this.mapFullRow({
           ...existing,
-          ...(serialized as Partial<typeof existing>)
+          training_status: serialized.training_status,
+          training_paused_at: serialized.training_paused_at,
+          training_revision: serialized.training_revision,
+          training_run_id: typeof nextTraining.runId === 'string' ? nextTraining.runId : null,
+          training_usage_id: serialized.training_usage_id,
+          training_parse_status: serialized.training_parse_status,
+          training_parse_run_id:
+            isPlainRecord(nextTraining.parse) && typeof nextTraining.parse.parseRunId === 'string'
+              ? nextTraining.parse.parseRunId
+              : null,
+          training_parse_clear_before_promote: serialized.training_parse_clear_before_promote,
+          training_parse_next_promote_seq: serialized.training_parse_next_promote_seq,
+          training_parse_raw_text_s3_key: serialized.training_parse_raw_text_s3_key,
+          training_json: nextTraining
         })
       );
     });
@@ -6150,7 +6183,9 @@ export class OceanBaseDatasetCollectionRepository
       .where('_id', '=', normalizedColId)
       .where('delete_time', 'is', null)
       .where('training_status', '=', 'active')
-      .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`);
+      .where(
+        sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+      );
     if (normalizedTeamId !== undefined) query = query.where('team_id', '=', normalizedTeamId);
     if (normalizedDatasetId !== undefined)
       query = query.where('dataset_id', '=', normalizedDatasetId);
@@ -6193,7 +6228,9 @@ export class OceanBaseDatasetCollectionRepository
       .where('_id', '=', normalizedColId)
       .where('delete_time', 'is', null)
       .where('training_status', '=', 'active')
-      .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`);
+      .where(
+        sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+      );
     if (normalizedTeamId !== undefined) query = query.where('team_id', '=', normalizedTeamId);
     if (normalizedDatasetId !== undefined)
       query = query.where('dataset_id', '=', normalizedDatasetId);
@@ -6227,7 +6264,9 @@ export class OceanBaseDatasetCollectionRepository
         .where('_id', '=', normalizedColId)
         .where('delete_time', 'is', null)
         .where('training_status', '=', 'active')
-        .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`)
+        .where(
+          sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+        )
         .forUpdate()
         .limit(1)
         .executeTakeFirst();
@@ -6240,7 +6279,7 @@ export class OceanBaseDatasetCollectionRepository
       training.runningItems = runningItems;
       await activeExecutor
         .updateTable(DatasetCollectionTableName)
-        .set({ training_json: JSON.stringify(training) })
+        .set({ training_json: sqlOceanBaseJson(training) })
         .where('_id', '=', normalizedColId)
         .limit(1)
         .executeTakeFirst();
@@ -6271,7 +6310,9 @@ export class OceanBaseDatasetCollectionRepository
         .where('_id', '=', normalizedColId)
         .where('delete_time', 'is', null)
         .where('training_status', '=', 'active')
-        .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`)
+        .where(
+          sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+        )
         .forUpdate()
         .limit(1)
         .executeTakeFirst();
@@ -6321,12 +6362,14 @@ export class OceanBaseDatasetCollectionRepository
         .where('_id', '=', normalizedColId)
         .where('delete_time', 'is', null)
         .where('training_status', '=', 'active')
-        .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`)
+        .where(
+          sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+        )
         .where('training_parse_status', '=', 'active');
       query =
         expectedParseRunId !== undefined
           ? query.where(
-              sql<SqlBool>`BINARY ${sql.ref('training_parse_run_id')} = BINARY ${expectedParseRunId}`
+              sql<SqlBool>`CAST(${sql.ref('training_parse_run_id')} AS BINARY) = ${sqlOceanBaseBinary(expectedParseRunId)}`
             )
           : query.where('training_parse_run_id', 'is', null);
       const existing = await query.forUpdate().limit(1).executeTakeFirst();
@@ -6381,7 +6424,9 @@ export class OceanBaseDatasetCollectionRepository
         .where('_id', '=', normalizedColId)
         .where('delete_time', 'is', null)
         .where('training_status', '=', 'active')
-        .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`)
+        .where(
+          sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+        )
         .where('training_parse_status', '=', 'active')
         .where('training_parse_run_id', 'is', null);
       if (stagedCount === 0) {
@@ -6416,7 +6461,7 @@ export class OceanBaseDatasetCollectionRepository
           updateSet.custom_pdf_parse = settings.customPdfParse ? 1 : 0;
         }
         if (settings.metadata !== undefined) {
-          updateSet.metadata_json = JSON.stringify(settings.metadata);
+          updateSet.metadata_json = sqlOceanBaseJson(settings.metadata);
         }
         for (const [key, col] of Object.entries(CHUNK_SETTING_FIELD_TO_COL)) {
           const val = settings[key as keyof typeof settings];
@@ -6465,9 +6510,13 @@ export class OceanBaseDatasetCollectionRepository
       .where('_id', '=', normalizedColId)
       .where('delete_time', 'is', null)
       .where('training_status', '=', 'active')
-      .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`)
+      .where(
+        sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+      )
       .where('training_parse_status', '=', 'active')
-      .where(sql<SqlBool>`BINARY ${sql.ref('training_parse_run_id')} = BINARY ${parseRunId}`)
+      .where(
+        sql<SqlBool>`CAST(${sql.ref('training_parse_run_id')} AS BINARY) = ${sqlOceanBaseBinary(parseRunId)}`
+      )
       .limit(1)
       .executeTakeFirst();
     return (res.numUpdatedRows ?? 0n) > 0n;
@@ -6500,9 +6549,13 @@ export class OceanBaseDatasetCollectionRepository
         .where('_id', '=', normalizedColId)
         .where('delete_time', 'is', null)
         .where('training_status', '=', 'active')
-        .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`)
+        .where(
+          sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+        )
         .where('training_parse_status', '=', 'active')
-        .where(sql<SqlBool>`BINARY ${sql.ref('training_parse_run_id')} = BINARY ${parseRunId}`)
+        .where(
+          sql<SqlBool>`CAST(${sql.ref('training_parse_run_id')} AS BINARY) = ${sqlOceanBaseBinary(parseRunId)}`
+        )
         .where('training_parse_clear_before_promote', '=', 1)
         .forUpdate()
         .limit(1)
@@ -6577,9 +6630,13 @@ export class OceanBaseDatasetCollectionRepository
         .where('_id', '=', normalizedColId)
         .where('delete_time', 'is', null)
         .where('training_status', '=', 'active')
-        .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`)
+        .where(
+          sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+        )
         .where('training_parse_status', '=', 'active')
-        .where(sql<SqlBool>`BINARY ${sql.ref('training_parse_run_id')} = BINARY ${parseRunId}`)
+        .where(
+          sql<SqlBool>`CAST(${sql.ref('training_parse_run_id')} AS BINARY) = ${sqlOceanBaseBinary(parseRunId)}`
+        )
         .where(
           sql<SqlBool>`(training_parse_clear_before_promote IS NULL OR training_parse_clear_before_promote != 1)`
         );
@@ -6638,14 +6695,14 @@ export class OceanBaseDatasetCollectionRepository
         const branches = [
           eb.and([
             eb('training_parse_status', '=', 'active'),
-            sql<SqlBool>`BINARY ${sql.ref('training_parse_run_id')} = BINARY ${parseRunId}`
+            sql<SqlBool>`CAST(${sql.ref('training_parse_run_id')} AS BINARY) = ${sqlOceanBaseBinary(parseRunId)}`
           ])
         ];
         if (trainingRunId) {
           branches.push(
             eb.and([
               eb('training_status', '=', 'active'),
-              sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${trainingRunId}`,
+              sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(trainingRunId)}`,
               eb('training_parse_status', '=', 'active'),
               eb('training_parse_run_id', 'is', null)
             ])
@@ -6690,12 +6747,14 @@ export class OceanBaseDatasetCollectionRepository
         .where('_id', '=', normalizedColId)
         .where('delete_time', 'is', null)
         .where('training_status', '=', 'active')
-        .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`)
+        .where(
+          sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+        )
         .where('training_parse_status', '=', 'active');
       if (expectedParseRunId !== undefined) {
         query = query
           .where(
-            sql<SqlBool>`BINARY ${sql.ref('training_parse_run_id')} = BINARY ${expectedParseRunId}`
+            sql<SqlBool>`CAST(${sql.ref('training_parse_run_id')} AS BINARY) = ${sqlOceanBaseBinary(expectedParseRunId)}`
           )
           .where(
             sql<SqlBool>`(training_parse_clear_before_promote IS NULL OR training_parse_clear_before_promote != 1)`
@@ -7243,7 +7302,9 @@ export class OceanBaseDatasetCollectionRepository
         .where('team_id', '=', normalizedTeamId)
         .where('delete_time', 'is', null)
         .where('training_status', '=', 'active')
-        .where(sql<SqlBool>`BINARY ${sql.ref('training_run_id')} = BINARY ${runId}`)
+        .where(
+          sql<SqlBool>`CAST(${sql.ref('training_run_id')} AS BINARY) = ${sqlOceanBaseBinary(runId)}`
+        )
         .forUpdate()
         .limit(1)
         .executeTakeFirst();

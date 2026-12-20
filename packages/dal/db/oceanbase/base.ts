@@ -48,6 +48,19 @@ export const sqlOceanBaseUtf8Bin = (value: string): RawBuilder<string> =>
 export const sqlOceanBaseBinary = (value: string): RawBuilder<Buffer> =>
   sql<Buffer>`CAST(${Buffer.from(value, 'utf8')} AS BINARY)`;
 
+/**
+ * 将 JS 值序列化为 JSON 并按 UTF-8 字节绑定（`CAST(CONVERT(Buffer USING utf8mb4) AS JSON)`），
+ * 避免 `mysql2` 文本协议在 `NO_BACKSLASH_ESCAPES` 会话下把 `\"` 序列化为无效 JSON 触发 `ERROR 3140`。
+ * 若 `JSON.stringify(value)` 返回 `undefined`（如顶层 `undefined`/函数/Symbol），fail-closed 抛 `RangeError`。
+ */
+export const sqlOceanBaseJson = (value: unknown): RawBuilder<string> => {
+  const jsonText = JSON.stringify(value);
+  if (jsonText === undefined) {
+    throw new RangeError('OceanBase JSON value must be JSON-serializable (got undefined result)');
+  }
+  return sql<string>`CAST(CONVERT(${Buffer.from(jsonText, 'utf8')} USING utf8mb4) AS JSON)`;
+};
+
 export const assertValidOceanBaseChunkSize = (chunkSize: number): void => {
   if (
     !Number.isInteger(chunkSize) ||
@@ -649,6 +662,59 @@ export const chunkOceanBaseByParamBudget = <T>({
     batches.push(currentBatch);
   }
   return batches;
+};
+
+/**
+ * 维护容量为 `limit` 的有界最大堆（堆顶为当前 top-K 中最差项），保证跨分片归并内存严格有界。
+ * `compare(a, b) < 0` 表示 `a` 优于 `b`；`limit` 须为非负整数，否则 fail-closed 抛 `RangeError`。
+ */
+export const pushBoundedTopK = <T>({
+  heap,
+  item,
+  limit,
+  compare
+}: {
+  heap: T[];
+  item: T;
+  limit: number;
+  compare: (a: T, b: T) => number;
+}): void => {
+  if (!Number.isInteger(limit) || limit < 0) {
+    throw new RangeError(`pushBoundedTopK limit must be a non-negative integer, got ${limit}`);
+  }
+  if (limit === 0) return;
+  if (heap.length < limit) {
+    heap.push(item);
+    let idx = heap.length - 1;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (compare(heap[idx]!, heap[parent]!) <= 0) break;
+      const tmp = heap[idx]!;
+      heap[idx] = heap[parent]!;
+      heap[parent] = tmp;
+      idx = parent;
+    }
+    return;
+  }
+  if (compare(item, heap[0]!) >= 0) return;
+  heap[0] = item;
+  let idx = 0;
+  while (true) {
+    const left = idx * 2 + 1;
+    const right = left + 1;
+    let worst = idx;
+    if (left < heap.length && compare(heap[left]!, heap[worst]!) > 0) {
+      worst = left;
+    }
+    if (right < heap.length && compare(heap[right]!, heap[worst]!) > 0) {
+      worst = right;
+    }
+    if (worst === idx) break;
+    const tmp = heap[idx]!;
+    heap[idx] = heap[worst]!;
+    heap[worst] = tmp;
+    idx = worst;
+  }
 };
 
 const OCEANBASE_UTC_DATETIME_RE =

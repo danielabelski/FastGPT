@@ -1,6 +1,6 @@
 import { sql } from 'kysely';
 import { Types } from 'mongoose';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { ChunkSettingModeEnum, DatasetTypeEnum } from '@fastgpt/global/core/dataset/constants';
 import { injectRepo } from '@fastgpt/dal/db/container';
@@ -2369,6 +2369,247 @@ describe.each(obBackends)(
         repo.iterateModelReplacementRows({ teamId: pagedTeamId, modelIds: [pagedModel] })
       );
       expect(repOut.map((r) => r._id)).toEqual([...pagedIds].sort());
+    }, 120_000);
+
+    it('re-validates access and creator scopes on deep-pagination final fetch and survives NO_BACKSLASH_ESCAPES writes', async () => {
+      const executor = getOceanBaseExecutor();
+      const runWithInterleavedUpdate = async <T>(
+        shouldMutate: (compiled: { sql: string; parameters: readonly unknown[] }) => boolean,
+        mutate: () => Promise<void>,
+        run: () => Promise<T>
+      ): Promise<{ result: T; didMutate: boolean }> => {
+        let mutated = false;
+        const baseExecutor = executor.getExecutor();
+        const origExecuteQuery = baseExecutor.executeQuery.bind(baseExecutor);
+        const spy = vi
+          .spyOn(baseExecutor, 'executeQuery')
+          .mockImplementation(async (compiledQuery, queryId) => {
+            if (!mutated && shouldMutate(compiledQuery)) {
+              mutated = true;
+              await mutate();
+            }
+            return origExecuteQuery(compiledQuery, queryId);
+          });
+        try {
+          const result = await run();
+          return { result, didMutate: mutated };
+        } finally {
+          spy.mockRestore();
+        }
+      };
+
+      const ownerTmbId = createEntityId();
+      const otherTmbId = createEntityId();
+      const baseTimeMs = Date.parse('2026-12-01T00:00:00.000Z');
+
+      // 1. access 分片深分页：501 行 + 1,500 授权 ID，第 501 条为本人非授权 API 库；
+      // 回表前并发换主并改名，不得返回已脱离访问范围的新行。
+      const accessTeamId = createEntityId();
+      const accessTargetId = createEntityId();
+      const accessRows = Array.from({ length: 500 }, (_, i) => ({
+        _id: createEntityId(),
+        team_id: accessTeamId,
+        tmb_id: ownerTmbId,
+        type: DatasetTypeEnum.dataset,
+        name: `acc-${i}`,
+        update_time: new Date(baseTimeMs + (600 - i) * 1000),
+        api_dataset_server_json: null,
+        delete_time: null
+      }));
+      accessRows.push({
+        _id: accessTargetId,
+        team_id: accessTeamId,
+        tmb_id: ownerTmbId,
+        type: DatasetTypeEnum.apiDataset,
+        name: 'orig-api',
+        update_time: new Date(baseTimeMs),
+        api_dataset_server_json: JSON.stringify({ baseUrl: 'https://example.com' }) as any,
+        delete_time: null
+      });
+      await executor
+        .insertInto(DatasetTableName)
+        .values(accessRows as any)
+        .execute();
+      const grantedIds = Array.from({ length: 1500 }, () => createEntityId());
+      const accessCase = await runWithInterleavedUpdate(
+        (compiled) =>
+          compiled.sql.includes('`avatar`') &&
+          compiled.sql.includes('`_id` in') &&
+          compiled.parameters.includes(accessTargetId),
+        async () => {
+          await executor
+            .updateTable(DatasetTableName)
+            .set({ tmb_id: otherTmbId, name: 'transferred' })
+            .where('_id', '=', accessTargetId)
+            .execute();
+        },
+        () =>
+          repo.findActivePageForList({
+            teamId: accessTeamId,
+            access: {
+              kind: 'teamOwnerWithoutApiDataset',
+              ownerTmbId,
+              datasetIds: grantedIds
+            },
+            parentScope: { kind: 'any' },
+            sort: 'updateTimeDesc',
+            offset: 500,
+            limit: 1
+          })
+      );
+      expect(accessCase.didMutate).toBe(true);
+      expect(accessCase.result.list).toEqual([]);
+
+      // 2. creators 分片深分页：501 行 + 1,500 creatorTmbIds；回表前变更创建者，不得返回新行。
+      const creatorTeamId = createEntityId();
+      const creatorTargetId = createEntityId();
+      const creatorRows = Array.from({ length: 500 }, (_, i) => ({
+        _id: createEntityId(),
+        team_id: creatorTeamId,
+        tmb_id: ownerTmbId,
+        type: DatasetTypeEnum.dataset,
+        name: `crt-${i}`,
+        update_time: new Date(baseTimeMs + (600 - i) * 1000),
+        delete_time: null
+      }));
+      creatorRows.push({
+        _id: creatorTargetId,
+        team_id: creatorTeamId,
+        tmb_id: ownerTmbId,
+        type: DatasetTypeEnum.dataset,
+        name: 'orig-creator',
+        update_time: new Date(baseTimeMs),
+        delete_time: null
+      });
+      await executor
+        .insertInto(DatasetTableName)
+        .values(creatorRows as any)
+        .execute();
+      const creatorIds = [ownerTmbId, ...Array.from({ length: 1499 }, () => createEntityId())];
+      const creatorCase = await runWithInterleavedUpdate(
+        (compiled) =>
+          compiled.sql.includes('`avatar`') &&
+          compiled.sql.includes('`_id` in') &&
+          compiled.parameters.includes(creatorTargetId),
+        async () => {
+          await executor
+            .updateTable(DatasetTableName)
+            .set({ tmb_id: otherTmbId, name: 'creator-changed' })
+            .where('_id', '=', creatorTargetId)
+            .execute();
+        },
+        () =>
+          repo.findActivePageForList({
+            teamId: creatorTeamId,
+            access: { kind: 'all' },
+            parentScope: { kind: 'any' },
+            creatorTmbIds: creatorIds,
+            sort: 'updateTimeDesc',
+            offset: 500,
+            limit: 1
+          })
+      );
+      expect(creatorCase.didMutate).toBe(true);
+      expect(creatorCase.result.list).toEqual([]);
+
+      // 3. NO_BACKSLASH_ESCAPES 同会话写/读/JSON_OVERLAPS/CAS 闭环（零 ERROR 3140 与零反斜杠翻倍）。
+      const escTeamId = createEntityId();
+      const escModelId = `model\\slash\\${createEntityId()}`;
+      const escName = 'ds\\a%b_c!d"e';
+      const escIntro = 'intro\\with"quotes';
+      await executor.connection().execute(async (conn) => {
+        const [{ mode: originalMode }] = (
+          await sql<{ mode: string }>`SELECT @@SESSION.sql_mode AS mode`.execute(conn)
+        ).rows;
+        await sql
+          .raw(`SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')`)
+          .execute(conn);
+        try {
+          const singleRuntime = {
+            dialect: 'oceanbase' as const,
+            assertOpen: () => undefined,
+            getOceanBaseExecutorResolver:
+              () =>
+              ({ nativeTx }: any) =>
+                nativeTx ?? conn,
+            getTransactionRunner:
+              () =>
+              async ({ execute }: any) =>
+                execute(conn),
+            resolveEffectiveDatasource: (ds: any) => ds,
+            getLogger: () => ({
+              debug: () => undefined,
+              info: () => undefined,
+              warn: () => undefined,
+              error: () => undefined
+            })
+          };
+          const escRepo = new OceanBaseDatasetRepository(singleRuntime as any);
+          const managedTx = createManagedDbSession({
+            dialect: 'oceanbase',
+            datasource: 'main',
+            nativeTx: conn
+          });
+          try {
+            const tx = managedTx.session;
+            const created = await escRepo.create({
+              data: {
+                teamId: escTeamId,
+                tmbId: ownerTmbId,
+                name: escName,
+                intro: escIntro,
+                agentModelId: escModelId,
+                modelIssues: [{ modelId: escModelId, slot: 'agent', status: 'invalid' }],
+                chunkSettings: { imageIndex: true }
+              },
+              tx
+            });
+            const reloaded = await escRepo.findById({ id: created._id, teamId: escTeamId, tx });
+            expect(reloaded?.name).toBe(escName);
+            expect(reloaded?.intro).toBe(escIntro);
+            expect(reloaded?.agentModelId).toBe(escModelId);
+            const likePage = await escRepo.findActivePageForList({
+              teamId: escTeamId,
+              access: { kind: 'all' },
+              parentScope: { kind: 'any' },
+              searchKey: 'ds\\a%b_c!d',
+              offset: 0,
+              limit: 10,
+              tx
+            });
+            expect(likePage.list.map((r) => r._id)).toEqual([created._id]);
+            const issueRows = await escRepo.findModelIssueScanPage({
+              teamId: escTeamId,
+              modelIds: [escModelId],
+              existingOnly: true,
+              limit: 10
+            });
+            expect(issueRows.map((r) => r._id)).toEqual([created._id]);
+            expect(issueRows[0]?.modelIssues).toEqual([
+              { modelId: escModelId, slot: 'agent', status: 'invalid' }
+            ]);
+            const nextModelId = `model\\next\\${createEntityId()}`;
+            const swapped = await escRepo.updateLanguageModelReferences({
+              teamId: escTeamId,
+              datasetId: created._id,
+              expected: {
+                agentModelId: { kind: 'string', value: escModelId },
+                vlmModelId: { kind: 'missing' }
+              },
+              next: { agentModelId: nextModelId },
+              tx
+            });
+            expect(swapped).toBe(true);
+            expect(
+              (await escRepo.findById({ id: created._id, teamId: escTeamId, tx }))?.agentModelId
+            ).toBe(nextModelId);
+          } finally {
+            managedTx.dispose('committed');
+          }
+        } finally {
+          await sql`SET SESSION sql_mode = ${originalMode}`.execute(conn);
+        }
+      });
     }, 120_000);
   }
 );

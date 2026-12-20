@@ -24,6 +24,7 @@ import {
   parseOceanBaseJsonColumn,
   parseOceanBaseTinyIntBoolean,
   parseOceanBaseUtcDate,
+  pushBoundedTopK,
   queryOceanBaseServerTime,
   sqlBitmaskClear,
   sqlBitmaskHasAll,
@@ -33,6 +34,7 @@ import {
   sqlCaseInsensitiveContains,
   sqlLikeWithEscape,
   sqlOceanBaseBinary,
+  sqlOceanBaseJson,
   sqlOceanBaseUtf8Bin
 } from '@fastgpt/dal/db/oceanbase/base';
 import { closeDbRuntime, configureDbRuntime, DbRuntime } from '@fastgpt/dal/db/runtime';
@@ -425,6 +427,49 @@ describe('@fastgpt/dal/db/oceanbase/base Kysely primitives (L0)', () => {
     const binaryCompiled = sqlOceanBaseBinary('a\\b ').compile(codecMock.db);
     expect(binaryCompiled.sql).toBe('CAST(? AS BINARY)');
     expect(binaryCompiled.parameters).toEqual([Buffer.from('a\\b ', 'utf8')]);
+
+    const jsonPayload = { key: 'a\\b"c', emoji: '😀' };
+    const jsonCompiled = sqlOceanBaseJson(jsonPayload).compile(codecMock.db);
+    expect(jsonCompiled.sql).toBe('CAST(CONVERT(? USING utf8mb4) AS JSON)');
+    expect(jsonCompiled.parameters).toEqual([Buffer.from(JSON.stringify(jsonPayload), 'utf8')]);
+    expect(() => sqlOceanBaseJson(undefined)).toThrow(RangeError);
+    expect(() => sqlOceanBaseJson(() => undefined)).toThrow(RangeError);
+
+    // pushBoundedTopK 容量、替换、同值与非法 limit 边界
+    const cmpAsc = (a: { score: number; id: string }, b: { score: number; id: string }) =>
+      a.score !== b.score ? a.score - b.score : compareOceanBaseUtf8(a.id, b.id);
+    for (const invalidLimit of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        pushBoundedTopK({
+          heap: [],
+          item: { score: 1, id: 'a' },
+          limit: invalidLimit,
+          compare: cmpAsc
+        })
+      ).toThrow(RangeError);
+    }
+    const zeroHeap: Array<{ score: number; id: string }> = [];
+    pushBoundedTopK({ heap: zeroHeap, item: { score: 1, id: 'a' }, limit: 0, compare: cmpAsc });
+    expect(zeroHeap).toEqual([]);
+
+    const topHeap: Array<{ score: number; id: string }> = [];
+    for (const item of [
+      { score: 5, id: 'e' },
+      { score: 2, id: 'b' },
+      { score: 4, id: 'd' },
+      { score: 2, id: 'a' },
+      { score: 3, id: 'c' },
+      { score: 2, id: 'a' }, // 与当前边界同值，不应替换
+      { score: 1, id: 'z' } // 优于堆顶，应替换最差项 (score=2, id='b')
+    ]) {
+      pushBoundedTopK({ heap: topHeap, item, limit: 3, compare: cmpAsc });
+    }
+    expect(topHeap).toHaveLength(3);
+    expect([...topHeap].sort(cmpAsc)).toEqual([
+      { score: 1, id: 'z' },
+      { score: 2, id: 'a' },
+      { score: 2, id: 'a' }
+    ]);
 
     expect(hashStr('QA')).not.toBe(hashStr('QA '));
     expect(hashStr('QA ')).toBe('e590ad2e320564119e576d02c630c4d0722eb96b507f906c9349e97067be8bb4');

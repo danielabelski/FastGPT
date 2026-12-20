@@ -37,9 +37,13 @@ import {
 import { countTeamAuditDocs, findTeamAuditDocs } from '@test/utils/teamAuditFixture';
 import { DbConfigurationError, DbTransactionConflictError } from '@fastgpt/dal/db/errors';
 import * as dalTransaction from '@fastgpt/dal/db/transaction';
-import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
 import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import { spyOnRunInTransaction } from '@test/utils/dalTransactionSpy';
+import {
+  ensureHybridAuthDefaultGroup,
+  HYBRID_AUTH_OCEANBASE_TABLES,
+  selectCoreOceanBaseDdls
+} from '#fastgpt/app/test/utils/hybridAuthOceanBaseFixture';
 import { createHybridOceanBaseRuntime } from '@test/utils/hybridOceanBaseRuntime';
 import { parseHeaderCert } from '@fastgpt/service/support/permission/auth/common';
 import { getFakeUsers, getRootUser } from '@test/datas/users';
@@ -49,11 +53,10 @@ const hybridBoundaryTables = [
   'datasets',
   'dataset_ancestors',
   'dataset_collections',
-  'dataset_collection_tag_values'
-];
-const hybridBoundaryDdls = coreOceanBaseDdls.filter((ddl) =>
-  hybridBoundaryTables.some((table) => ddl.includes(`\`${table}\``))
-);
+  'dataset_collection_tag_values',
+  ...HYBRID_AUTH_OCEANBASE_TABLES
+] as const;
+const hybridBoundaryDdls = selectCoreOceanBaseDdls(hybridBoundaryTables);
 const hybridRuntime = createHybridOceanBaseRuntime({
   tables: hybridBoundaryTables,
   ddls: hybridBoundaryDdls
@@ -946,10 +949,15 @@ describe('update collection syncChildren', () => {
   it('fails closed before callback for both tagless and tagged updates in mixed mode after OB-19', async () => {
     const { owner, dataset, file } = await fixture();
     const { calls: txCalls } = spyOnRunInTransaction();
+    const authTeamId = String(owner.teamId);
+    const mockDefaultGroup = !hybridRuntime.isRealOceanBase()
+      ? await ensureHybridAuthDefaultGroup(authTeamId)
+      : undefined;
 
     await hybridRuntime.withHybridRuntime(
       async (ctx) => {
         if (ctx.isRealOceanBase) {
+          await ensureHybridAuthDefaultGroup(authTeamId);
           await injectRepo(DatasetRepoToken).create({
             data: {
               _id: String(dataset._id),
@@ -1026,6 +1034,17 @@ describe('update collection syncChildren', () => {
         const sqlLower = query.sql.trimStart().toLowerCase();
         if (!sqlLower.startsWith('select')) {
           return { rows: [], numAffectedRows: BigInt(1) };
+        }
+        if (mockDefaultGroup && query.sql.includes('`team_member_groups`')) {
+          return {
+            rows: [
+              {
+                _id: mockDefaultGroup._id,
+                team_id: mockDefaultGroup.teamId,
+                name: mockDefaultGroup.name
+              }
+            ]
+          };
         }
         if (query.sql.includes('`dataset_collections`')) {
           return {

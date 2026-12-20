@@ -3,6 +3,7 @@ import {
   type Expression,
   type ExpressionBuilder,
   type Kysely,
+  type RawBuilder,
   type SelectQueryBuilder,
   type SqlBool
 } from 'kysely';
@@ -25,7 +26,11 @@ import {
   OceanBaseRepositoryBase,
   parseOceanBaseJsonColumn,
   parseOceanBaseTinyIntBoolean,
-  sqlLikeWithEscape
+  pushBoundedTopK,
+  sqlLikeWithEscape,
+  sqlOceanBaseBinary,
+  sqlOceanBaseJson,
+  sqlOceanBaseUtf8Bin
 } from '../../../oceanbase/base';
 import { clampQueryOffset, PersistedDateSchema, resolveEntityIdScope } from '../../../parse';
 import type { DbRuntime } from '../../../runtime';
@@ -285,16 +290,16 @@ const mapVectorDataColumn = (raw: unknown): unknown => {
   };
 };
 
-const serializeVectorData = (data: Record<string, unknown>): string => {
+const serializeVectorData = (data: Record<string, unknown>): RawBuilder<string> => {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(data)) {
     out[k] = v instanceof Date ? v.toISOString() : v;
   }
-  return JSON.stringify(out);
+  return sqlOceanBaseJson(out);
 };
 
-const serializeJsonOrNull = (value: unknown): string | null =>
-  value === undefined ? null : JSON.stringify(value);
+const serializeJsonOrNull = (value: unknown): RawBuilder<string> | null =>
+  value === undefined ? null : sqlOceanBaseJson(value);
 
 /** 递归合并 `apiDatasetServerPatch` 叶路径非空值，保留未提交的兄弟敏感凭据字段（与 Mongo 点路径 `$set` 1:1 对齐）。 */
 const applyNestedServerPatch = (
@@ -376,8 +381,8 @@ const buildModelSlotCasSql = (
     case 'missing':
       return sql<SqlBool>`${sql.ref(column)} IS NULL`;
     case 'string':
-      // 使用 BINARY 精确字节比对，规避 utf8mb4_bin 的 PAD SPACE 导致尾随空格误匹配。
-      return sql<SqlBool>`BINARY ${sql.ref(column)} = BINARY ${state.value}`;
+      // 使用字节绑定 + BINARY 精确比对，同时规避 PAD SPACE 尾随空格误匹配与 NO_BACKSLASH_ESCAPES 反斜杠翻倍。
+      return sql<SqlBool>`CAST(${sql.ref(column)} AS BINARY) = ${sqlOceanBaseBinary(state.value)}`;
     case 'null':
     case 'entityId':
       // OceanBase 不存在独立于 missing 的 BSON null 或 ObjectId 存储形态，fail-closed 拒绝误匹配。
@@ -458,48 +463,6 @@ const compareDatasetListSortEntry = (
     return b._uMs < a._uMs ? -1 : 1;
   }
   return compareOceanBaseUtf8(b._id, a._id);
-};
-
-/** 维护容量为 `limit` 的有界最大堆（堆顶为当前 top-K 中最差项），保证跨分片归并内存严格有界。 */
-const pushBoundedTopK = <T>(
-  heap: T[],
-  item: T,
-  limit: number,
-  compare: (a: T, b: T) => number
-): void => {
-  if (limit <= 0) return;
-  if (heap.length < limit) {
-    heap.push(item);
-    let idx = heap.length - 1;
-    while (idx > 0) {
-      const parent = (idx - 1) >> 1;
-      if (compare(heap[idx]!, heap[parent]!) <= 0) break;
-      const tmp = heap[idx]!;
-      heap[idx] = heap[parent]!;
-      heap[parent] = tmp;
-      idx = parent;
-    }
-    return;
-  }
-  if (compare(item, heap[0]!) >= 0) return;
-  heap[0] = item;
-  let idx = 0;
-  while (true) {
-    const left = idx * 2 + 1;
-    const right = left + 1;
-    let worst = idx;
-    if (left < heap.length && compare(heap[left]!, heap[worst]!) > 0) {
-      worst = left;
-    }
-    if (right < heap.length && compare(heap[right]!, heap[worst]!) > 0) {
-      worst = right;
-    }
-    if (worst === idx) break;
-    const tmp = heap[idx]!;
-    heap[idx] = heap[worst]!;
-    heap[worst] = tmp;
-    idx = worst;
-  }
 };
 
 /** 知识库领域仓储的 OceanBase（4.3+ / SeekDB MySQL 兼容模式，`mysql2` + `Kysely`）策略实现。 */
@@ -1100,9 +1063,24 @@ export class OceanBaseDatasetRepository
       parent_id?: string | null;
       api_dataset_server_json?: unknown;
     },
-    recheckParent = false
+    options?: {
+      recheckParent?: boolean;
+      finalFetch?: boolean;
+    }
   ): boolean {
-    if (plan.needsCreatorPostFilter) {
+    const finalFetch = options?.finalFetch === true;
+    const checkCreators =
+      plan.needsCreatorPostFilter ||
+      (finalFetch && !plan.pushCreatorsInSql && filter.creatorTmbIds !== null);
+    const checkAccess =
+      plan.needsAccessPostFilter ||
+      (finalFetch && !plan.pushAccessInSql && filter.access.kind !== 'all');
+    const checkParent =
+      plan.needsParentPostFilter ||
+      options?.recheckParent === true ||
+      (finalFetch && !plan.pushParentScopeInSql);
+
+    if (checkCreators) {
       if (
         row.tmb_id === undefined ||
         plan.creatorSet === null ||
@@ -1111,7 +1089,7 @@ export class OceanBaseDatasetRepository
         return false;
       }
     }
-    if (plan.needsAccessPostFilter) {
+    if (checkAccess) {
       if (filter.access.kind === 'ids') {
         if (plan.accessIdSet === null || !plan.accessIdSet.has(row._id)) return false;
       } else if (filter.access.kind === 'teamOwnerWithoutApiDataset') {
@@ -1121,7 +1099,7 @@ export class OceanBaseDatasetRepository
         if (!isApiNull && !isOwner && !isGranted) return false;
       }
     }
-    if (plan.needsParentPostFilter || recheckParent) {
+    if (checkParent) {
       if (filter.parentMode.kind === 'ids') {
         if (plan.parentIdSet === null || !plan.parentIdSet.has(row._id)) return false;
       } else if (filter.parentMode.kind === 'root') {
@@ -2484,19 +2462,22 @@ export class OceanBaseDatasetRepository
             .limit(targetWindow)
             .execute();
           for (const row of rows) {
-            if (recheckParent && !this.matchesActiveListPlanSnapshot(filter, plan, row, true)) {
+            if (
+              recheckParent &&
+              !this.matchesActiveListPlanSnapshot(filter, plan, row, { recheckParent: true })
+            ) {
               continue;
             }
-            pushBoundedTopK(
+            pushBoundedTopK({
               heap,
-              {
+              item: {
                 _id: row._id,
                 _uMs: row.update_time?.getTime() ?? Number.NEGATIVE_INFINITY,
                 row
               },
-              targetWindow,
-              compareEntry
-            );
+              limit: targetWindow,
+              compare: compareEntry
+            });
           }
         }
         heap.sort(compareEntry);
@@ -2533,24 +2514,24 @@ export class OceanBaseDatasetRepository
           for (const row of batch) {
             if (
               (!plan.canExactCountInSql || recheckParent) &&
-              !this.matchesActiveListPlanSnapshot(filter, plan, row, recheckParent)
+              !this.matchesActiveListPlanSnapshot(filter, plan, row, { recheckParent })
             ) {
               continue;
             }
             total += 1;
             if (safeLimit > 0) {
-              pushBoundedTopK(
-                keyHeap,
-                {
+              pushBoundedTopK({
+                heap: keyHeap,
+                item: {
                   _id: row._id,
                   _uMs:
                     sortNeedsUpdateTime && row.update_time instanceof Date
                       ? row.update_time.getTime()
                       : Number.NEGATIVE_INFINITY
                 },
-                targetWindow,
-                compareEntry
-              );
+                limit: targetWindow,
+                compare: compareEntry
+              });
             }
           }
         }
@@ -2578,7 +2559,13 @@ export class OceanBaseDatasetRepository
           .where('_id', 'in', chunk)
           .execute();
         for (const row of rows) {
-          if (this.matchesActiveListPlanSnapshot(filter, plan, row, recheckParent)) {
+          // 最终按 ID 回表不携带分片轴谓词，需复验所有未下推到最终 SQL 的可变作用域条件。
+          if (
+            this.matchesActiveListPlanSnapshot(filter, plan, row, {
+              recheckParent,
+              finalFetch: true
+            })
+          ) {
             fetchedRows.push(row);
           }
         }
@@ -3495,17 +3482,18 @@ export class OceanBaseDatasetRepository
       lockedChunkSettings?: unknown
     ) => {
       const updateSet: Record<string, unknown> = {
-        vector_model_id: vectorModelId
+        vector_model_id: sqlOceanBaseUtf8Bin(vectorModelId)
       };
       if (disableImageIndex) {
         const currentSettings = parseOptionalJson(lockedChunkSettings);
         const nextSettings = isPlainRecord(currentSettings)
           ? { ...currentSettings, imageIndex: false }
           : { imageIndex: false };
-        updateSet.chunk_settings_json = JSON.stringify(nextSettings);
+        updateSet.chunk_settings_json = sqlOceanBaseJson(nextSettings);
       }
       if (parsedIssues !== undefined) {
-        updateSet.model_issues_json = parsedIssues.length > 0 ? JSON.stringify(parsedIssues) : null;
+        updateSet.model_issues_json =
+          parsedIssues.length > 0 ? sqlOceanBaseJson(parsedIssues) : null;
       }
 
       let query = executor
@@ -3835,17 +3823,19 @@ export class OceanBaseDatasetRepository
 
     const updateSet: Record<string, unknown> = {};
     if (next.agentModelId !== undefined) {
-      updateSet.agent_model_id = next.agentModelId;
+      updateSet.agent_model_id =
+        next.agentModelId !== null ? sqlOceanBaseUtf8Bin(next.agentModelId) : null;
     }
     if (next.vlmModelId !== undefined) {
-      updateSet.vlm_model_id = next.vlmModelId;
+      updateSet.vlm_model_id =
+        next.vlmModelId !== null ? sqlOceanBaseUtf8Bin(next.vlmModelId) : null;
     }
     if (Object.keys(updateSet).length === 0) {
       return false;
     }
     const parsedIssues = DatasetModelIssueListWriteSchema.optional().parse(modelIssues);
     if (parsedIssues !== undefined) {
-      updateSet.model_issues_json = parsedIssues.length > 0 ? JSON.stringify(parsedIssues) : null;
+      updateSet.model_issues_json = parsedIssues.length > 0 ? sqlOceanBaseJson(parsedIssues) : null;
     }
 
     let query = executor
@@ -3952,7 +3942,7 @@ export class OceanBaseDatasetRepository
         return buildBase()
           .where('has_model_issues', '=', 1)
           .where(
-            sql<SqlBool>`JSON_OVERLAPS(JSON_EXTRACT(${sql.ref('model_issues_json')}, '$[*].modelId'), CAST(${JSON.stringify([...modelIds])} AS JSON))`
+            sql<SqlBool>`JSON_OVERLAPS(JSON_EXTRACT(${sql.ref('model_issues_json')}, '$[*].modelId'), ${sqlOceanBaseJson([...modelIds])})`
           )
           .orderBy('_id', 'asc')
           .limit(effectiveLimit)
@@ -3968,7 +3958,7 @@ export class OceanBaseDatasetRepository
         const batch = await buildBase(cursor)
           .where('has_model_issues', '=', 1)
           .where(
-            sql<SqlBool>`JSON_OVERLAPS(JSON_EXTRACT(${sql.ref('model_issues_json')}, '$[*].modelId'), CAST(${JSON.stringify([...modelIds])} AS JSON))`
+            sql<SqlBool>`JSON_OVERLAPS(JSON_EXTRACT(${sql.ref('model_issues_json')}, '$[*].modelId'), ${sqlOceanBaseJson([...modelIds])})`
           )
           .orderBy('_id', 'asc')
           .limit(take)
@@ -4076,7 +4066,7 @@ export class OceanBaseDatasetRepository
 
       await activeExecutor
         .updateTable(DatasetTableName)
-        .set({ model_issues_json: merged.length > 0 ? JSON.stringify(merged) : null })
+        .set({ model_issues_json: merged.length > 0 ? sqlOceanBaseJson(merged) : null })
         .where('_id', '=', validId)
         .where('team_id', '=', validTeamId)
         .limit(1)
@@ -4257,7 +4247,59 @@ export class OceanBaseDatasetRepository
     const rowData = {
       _id: id,
       parent_id: parentId,
-      ancestor_ids_json: ancestorIds !== undefined ? JSON.stringify(ancestorIds) : null,
+      ancestor_ids_json: ancestorIds !== undefined ? sqlOceanBaseJson(ancestorIds) : null,
+      user_id: null,
+      team_id: teamId,
+      tmb_id: tmbId,
+      type: parsed.type ?? DatasetTypeEnum.dataset,
+      avatar: parsed.avatar ?? null,
+      name: sqlOceanBaseUtf8Bin(parsed.name),
+      intro: sqlOceanBaseUtf8Bin(parsed.intro ?? ''),
+      create_time: createTime,
+      update_time: updateTime,
+      vector_model: parsed.vectorModel ?? null,
+      vector_model_id:
+        parsed.vectorModelId !== undefined && parsed.vectorModelId !== null
+          ? sqlOceanBaseUtf8Bin(parsed.vectorModelId)
+          : null,
+      agent_model: parsed.agentModel ?? null,
+      agent_model_id:
+        parsed.agentModelId !== undefined && parsed.agentModelId !== null
+          ? sqlOceanBaseUtf8Bin(parsed.agentModelId)
+          : null,
+      vlm_model: parsed.vlmModel ?? null,
+      vlm_model_id:
+        parsed.vlmModelId !== undefined && parsed.vlmModelId !== null
+          ? sqlOceanBaseUtf8Bin(parsed.vlmModelId)
+          : null,
+      model_issues_json: parsed.modelIssues?.length ? sqlOceanBaseJson(parsed.modelIssues) : null,
+      website_config_json: serializeJsonOrNull(parsed.websiteConfig),
+      website_rebuild_pending: null,
+      chunk_settings_json: serializeJsonOrNull(parsed.chunkSettings),
+      sangfor_file_parse_config_json: serializeJsonOrNull(parsed.sangforFileParseConfig),
+      inherit_permission:
+        parsed.inheritPermission === undefined ? 1 : parsed.inheritPermission ? 1 : 0,
+      collection_permission_enabled: parsed.collectionPermissionEnabled ? 1 : 0,
+      collection_permission_version: 0,
+      sync_scope_version: 0,
+      vector_data_json: null,
+      api_dataset_server_json: serializeJsonOrNull(parsed.apiDatasetServer),
+      delete_time: parsed.deleteTime ?? null,
+      auto_sync: parsed.autoSync === undefined ? null : parsed.autoSync ? 1 : 0,
+      next_sync_at: nextSyncAt,
+      sync_all: parsed.syncAll ? 1 : 0,
+      external_read_url: parsed.externalReadUrl ?? null,
+      default_permission: null,
+      api_server_json: null,
+      feishu_server_json: null,
+      yuque_server_json: null,
+      dingtalk_server_json: null
+    };
+
+    const returnRow = {
+      _id: id,
+      parent_id: parentId,
+      ancestor_ids_json: ancestorIds ?? null,
       user_id: null,
       team_id: teamId,
       tmb_id: tmbId,
@@ -4273,18 +4315,18 @@ export class OceanBaseDatasetRepository
       agent_model_id: parsed.agentModelId ?? null,
       vlm_model: parsed.vlmModel ?? null,
       vlm_model_id: parsed.vlmModelId ?? null,
-      model_issues_json: parsed.modelIssues?.length ? JSON.stringify(parsed.modelIssues) : null,
-      website_config_json: serializeJsonOrNull(parsed.websiteConfig),
+      model_issues_json: parsed.modelIssues?.length ? parsed.modelIssues : null,
+      website_config_json: parsed.websiteConfig ?? null,
       website_rebuild_pending: null,
-      chunk_settings_json: serializeJsonOrNull(parsed.chunkSettings),
-      sangfor_file_parse_config_json: serializeJsonOrNull(parsed.sangforFileParseConfig),
+      chunk_settings_json: parsed.chunkSettings ?? null,
+      sangfor_file_parse_config_json: parsed.sangforFileParseConfig ?? null,
       inherit_permission:
         parsed.inheritPermission === undefined ? 1 : parsed.inheritPermission ? 1 : 0,
       collection_permission_enabled: parsed.collectionPermissionEnabled ? 1 : 0,
       collection_permission_version: 0,
       sync_scope_version: 0,
       vector_data_json: null,
-      api_dataset_server_json: serializeJsonOrNull(parsed.apiDatasetServer),
+      api_dataset_server_json: parsed.apiDatasetServer ?? null,
       delete_time: parsed.deleteTime ?? null,
       auto_sync: parsed.autoSync === undefined ? null : parsed.autoSync ? 1 : 0,
       next_sync_at: nextSyncAt,
@@ -4314,11 +4356,11 @@ export class OceanBaseDatasetRepository
           datasetId: id,
           ancestorIds
         });
-        return this.parseRow(this.mapFullRow(rowData));
+        return this.parseRow(this.mapFullRow(returnRow));
       });
     }
     await insertRow(writeTx.executor);
-    return this.parseRow(this.mapFullRow(rowData));
+    return this.parseRow(this.mapFullRow(returnRow));
   }
 
   async consumeWebsiteRebuild({
@@ -4363,21 +4405,25 @@ export class OceanBaseDatasetRepository
       const updateSet: Record<string, unknown> = {
         update_time: parsed.updateTime ?? new Date()
       };
-      if (parsed.name !== undefined) updateSet.name = parsed.name;
+      if (parsed.name !== undefined) updateSet.name = sqlOceanBaseUtf8Bin(parsed.name);
       if (parsed.avatar !== undefined) updateSet.avatar = parsed.avatar;
-      if (parsed.intro !== undefined) updateSet.intro = parsed.intro;
-      if (parsed.agentModelId !== undefined) updateSet.agent_model_id = parsed.agentModelId;
+      if (parsed.intro !== undefined) updateSet.intro = sqlOceanBaseUtf8Bin(parsed.intro);
+      if (parsed.agentModelId !== undefined) {
+        updateSet.agent_model_id =
+          parsed.agentModelId !== null ? sqlOceanBaseUtf8Bin(parsed.agentModelId) : null;
+      }
       if (parsed.clearVlmModel) {
         updateSet.vlm_model_id = null;
         updateSet.vlm_model = null;
       } else if (parsed.vlmModelId !== undefined) {
-        updateSet.vlm_model_id = parsed.vlmModelId;
+        updateSet.vlm_model_id =
+          parsed.vlmModelId !== null ? sqlOceanBaseUtf8Bin(parsed.vlmModelId) : null;
       }
       if (parsed.websiteConfig !== undefined) {
-        updateSet.website_config_json = JSON.stringify(parsed.websiteConfig);
+        updateSet.website_config_json = sqlOceanBaseJson(parsed.websiteConfig);
       }
       if (parsed.chunkSettings !== undefined) {
-        updateSet.chunk_settings_json = JSON.stringify(parsed.chunkSettings);
+        updateSet.chunk_settings_json = sqlOceanBaseJson(parsed.chunkSettings);
       }
       if (parsed.websiteRebuildPending) {
         updateSet.website_rebuild_pending = 1;
@@ -4395,17 +4441,17 @@ export class OceanBaseDatasetRepository
         updateSet.sync_all = parsed.syncAll ? 1 : 0;
       }
       if (parsed.sangforFileParseConfig !== undefined) {
-        updateSet.sangfor_file_parse_config_json = JSON.stringify(parsed.sangforFileParseConfig);
+        updateSet.sangfor_file_parse_config_json = sqlOceanBaseJson(parsed.sangforFileParseConfig);
       }
       if (parsed.modelIssues !== undefined) {
         updateSet.model_issues_json =
-          parsed.modelIssues.length > 0 ? JSON.stringify(parsed.modelIssues) : null;
+          parsed.modelIssues.length > 0 ? sqlOceanBaseJson(parsed.modelIssues) : null;
       }
       if (parsed.apiDatasetServerPatch !== undefined) {
         const parsedCurrent = parseOptionalJson(currentApiServer);
         const base = isPlainRecord(parsedCurrent) ? parsedCurrent : {};
         const merged = applyNestedServerPatch(base, parsed.apiDatasetServerPatch);
-        updateSet.api_dataset_server_json = JSON.stringify(merged);
+        updateSet.api_dataset_server_json = sqlOceanBaseJson(merged);
       }
       return updateSet;
     };
@@ -4474,7 +4520,7 @@ export class OceanBaseDatasetRepository
       update_time: nextUpdateTime
     };
     if (normalizedAncestors !== undefined) {
-      updateSet.ancestor_ids_json = JSON.stringify(normalizedAncestors);
+      updateSet.ancestor_ids_json = sqlOceanBaseJson(normalizedAncestors);
     }
     if (inheritPermission !== undefined) {
       updateSet.inherit_permission = inheritPermission ? 1 : 0;
@@ -4551,7 +4597,7 @@ export class OceanBaseDatasetRepository
       for (const item of validUpdates) {
         const res = await activeExecutor
           .updateTable(DatasetTableName)
-          .set({ ancestor_ids_json: JSON.stringify(item.ancestorIds) })
+          .set({ ancestor_ids_json: sqlOceanBaseJson(item.ancestorIds) })
           .where('_id', '=', item.id)
           .where('team_id', '=', normalizedTeamId)
           .where('type', '=', DatasetTypeEnum.folder)
