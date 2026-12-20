@@ -64,7 +64,7 @@ import {
   deleteResourcePermissionDocs,
   insertResourcePermissionDoc
 } from '@test/utils/resourcePermissionFixture';
-import { PerResourceTypeEnum } from '@fastgpt/global/support/permission/constant';
+import { OwnerRoleVal, PerResourceTypeEnum } from '@fastgpt/global/support/permission/constant';
 import { appLogKeysService } from '@fastgpt/service/core/app/logs/logKeysService';
 import { ChatSourceEnum, ChatSourceTypeEnum } from '@fastgpt/global/core/chat/constants';
 import { SystemPluginToolRepoToken } from '@fastgpt/dal/db/repos/systemPluginTool/repo';
