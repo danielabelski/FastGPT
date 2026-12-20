@@ -1479,8 +1479,9 @@ export class OceanBaseOutLinkRepository
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', PublishChannelEnum.wechat)
       .where('wechat_status', '=', 'online')
+      .where(sqlBinaryEquals('wechat_status', 'online'))
       .where('wechat_token', 'is not', null)
-      .where(sqlBinaryNotEquals('wechat_token', ''))
+      .where(sql<SqlBool>`OCTET_LENGTH(${sql.ref('wechat_token')}) > 0`)
       .limit(1)
       .executeTakeFirst();
 
@@ -1522,8 +1523,9 @@ export class OceanBaseOutLinkRepository
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', PublishChannelEnum.wechat)
       .where('wechat_status', '=', 'online')
+      .where(sqlBinaryEquals('wechat_status', 'online'))
       .where('wechat_token', 'is not', null)
-      .where(sqlBinaryNotEquals('wechat_token', ''))
+      .where(sql<SqlBool>`OCTET_LENGTH(${sql.ref('wechat_token')}) > 0`)
       .limit(1)
       .executeTakeFirst();
 
@@ -1540,8 +1542,9 @@ export class OceanBaseOutLinkRepository
         .select(['_id', 'share_id'])
         .where('type', '=', PublishChannelEnum.wechat)
         .where('wechat_status', '=', 'online')
+        .where(sqlBinaryEquals('wechat_status', 'online'))
         .where('wechat_token', 'is not', null)
-        .where(sqlBinaryNotEquals('wechat_token', ''))
+        .where(sql<SqlBool>`OCTET_LENGTH(${sql.ref('wechat_token')}) > 0`)
         .orderBy('_id', 'asc')
         .limit(ONLINE_WECHAT_SCAN_BATCH_SIZE);
 
@@ -1593,6 +1596,7 @@ export class OceanBaseOutLinkRepository
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', PublishChannelEnum.wechat)
       .where('wechat_status', '=', 'online')
+      .where(sqlBinaryEquals('wechat_status', 'online'))
       .where(sqlUtf8BinEquals('wechat_token', parsedBinding.token))
       .where(sqlBinaryEquals('wechat_token', parsedBinding.token))
       .where((eb) =>
@@ -1655,6 +1659,7 @@ export class OceanBaseOutLinkRepository
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', PublishChannelEnum.wechat)
       .where('wechat_status', '=', 'online')
+      .where(sqlBinaryEquals('wechat_status', 'online'))
       .where(sqlUtf8BinEquals('wechat_token', parsedBinding.token))
       .where(sqlBinaryEquals('wechat_token', parsedBinding.token))
       .where((eb) =>
@@ -1718,6 +1723,7 @@ export class OceanBaseOutLinkRepository
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', PublishChannelEnum.wechat)
       .where('wechat_status', '=', 'online')
+      .where(sqlBinaryEquals('wechat_status', 'online'))
       .where(sqlUtf8BinEquals('wechat_token', parsedBinding.token))
       .where(sqlBinaryEquals('wechat_token', parsedBinding.token))
       .where((eb) =>

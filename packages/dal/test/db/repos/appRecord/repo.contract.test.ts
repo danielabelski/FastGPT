@@ -15,7 +15,6 @@ import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
 import {
   MongoExplainStatsSchema,
-  captureOceanBaseExplainPlans,
   collectMongoWinningPlanStages,
   createContractBackends,
   createMockOceanBaseKysely,
@@ -23,6 +22,7 @@ import {
   isMongoIndexScanStage,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
 import { AppRecordRepoToken } from '@fastgpt/dal/db/repos/appRecord/repo';
 import {
@@ -811,30 +811,71 @@ describe('AppRecordRepository dual-engine live contract (MongoDB + OceanBase/See
         ]);
       });
 
-      it('uses fg_app_records_tmb_last index in live SeekDB EXPLAIN plans', async () => {
+      it('uses fg_app_records indexes in live SeekDB EXPLAIN plans', async () => {
         if (ctx.dialect !== 'oceanbase') {
           return;
         }
         const obDb = getOceanBaseExecutor({ runtime: getDbRuntime() });
         const targetTmbId = createEntityId();
+        const targetTeamId = createEntityId();
+        const targetAppId = createEntityId();
         const noise = Array.from({ length: 240 }, (_, i) => ({
           _id: createEntityId(),
           tmb_id: i < 30 ? targetTmbId : createEntityId(),
-          team_id: createEntityId(),
-          app_id: createEntityId(),
+          team_id: i < 30 ? targetTeamId : createEntityId(),
+          app_id: i === 5 ? targetAppId : createEntityId(),
           last_used_time: new Date(Date.UTC(2026, 11, 1, 0, 0, i))
         }));
         await obDb.insertInto(AppRecordTableName).values(noise).execute();
         await sql.raw(`ANALYZE TABLE \`${AppRecordTableName}\``).execute(obDb);
 
-        const plans = await captureOceanBaseExplainPlans({
-          db: obDb,
-          run: () => repo.findRecentByMember({ tmbId: targetTmbId, limit: 20 }),
-          requireNonEmpty: true
-        });
-        expect(plans).toHaveLength(1);
-        expect(plans[0]).toMatch(/app_records\(fg_app_records_tmb_last(?:,Reverse)?\)/);
-        expect(plans[0]).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_records/);
+        const { captureNonTx, captureRolledBackTx, explainQueries } = createOceanBaseExplainCapture(
+          {
+            executor: obDb,
+            repoToken: AppRecordRepoToken
+          }
+        );
+
+        const recentExplain = await explainQueries(
+          await captureNonTx(() => repo.findRecentByMember({ tmbId: targetTmbId, limit: 20 }))
+        );
+        expect(recentExplain).toHaveLength(1);
+        expect(recentExplain[0]?.plan, recentExplain[0]?.sql).toMatch(
+          /app_records\(fg_app_records_tmb_last(?:,Reverse)?\)/
+        );
+        expect(recentExplain[0]?.plan, recentExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_records/i
+        );
+
+        const deleteByMemberExplain = await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.deleteByMemberAndApp({ tmbId: targetTmbId, appId: targetAppId, tx })
+          )
+        );
+        expect(deleteByMemberExplain).toHaveLength(1);
+        expect(deleteByMemberExplain[0]?.plan, deleteByMemberExplain[0]?.sql).toMatch(
+          /app_records\(fg_app_records_tmb_app(?:,Reverse)?\)/
+        );
+        expect(deleteByMemberExplain[0]?.plan, deleteByMemberExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_records/i
+        );
+
+        const deleteByTeamExplain = await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.deleteByTeamAndAppIds({
+              teamId: targetTeamId,
+              appIds: [targetAppId, noise[6]!.app_id],
+              tx
+            })
+          )
+        );
+        expect(deleteByTeamExplain).toHaveLength(1);
+        expect(deleteByTeamExplain[0]?.plan, deleteByTeamExplain[0]?.sql).toMatch(
+          /app_records\(fg_app_records_team_app(?:,Reverse)?\)/
+        );
+        expect(deleteByTeamExplain[0]?.plan, deleteByTeamExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_records/i
+        );
       });
     });
   }

@@ -557,53 +557,6 @@ export const withOceanBaseQueryInterceptor = async <TResult>({
 };
 
 /**
- * 捕获回调函数内真实执行的所有 OceanBase 查询（含事务内新建连接）并逐条执行 `EXPLAIN`，
- * 统一替代各契约测试重复手写的 `captureExplain`。
- */
-export const captureOceanBaseExplainPlans = async ({
-  db,
-  runtime = getDbRuntime('oceanbase'),
-  run,
-  filterSql,
-  txOnly = false,
-  requireNonEmpty = false
-}: {
-  db: Kysely<any>;
-  runtime?: DbRuntime;
-  run: () => Promise<unknown>;
-  filterSql?: (query: CompiledQuery<any>) => boolean;
-  txOnly?: boolean;
-  requireNonEmpty?: boolean;
-}): Promise<string[]> => {
-  const captured: CompiledQuery<any>[] = [];
-  await withOceanBaseQueryInterceptor({
-    runtime,
-    txOnly,
-    onQuery: async ({ query, execute }) => {
-      if (filterSql === undefined || filterSql(query)) {
-        captured.push(query);
-      }
-      return execute();
-    },
-    run
-  });
-
-  if (requireNonEmpty && captured.length === 0) {
-    throw new Error('captureOceanBaseExplainPlans: expected at least one captured SQL query');
-  }
-
-  const { CompiledQuery: KyselyCompiledQuery } = loadKyselySync();
-  const plans: string[] = [];
-  for (const query of captured) {
-    const explain = await db.executeQuery<Record<string, unknown>>(
-      KyselyCompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
-    );
-    plans.push(JSON.stringify(explain.rows));
-  }
-  return plans;
-};
-
-/**
  * 轻量内存级 OceanBase Kysely 桩执行器（供无 Docker 本地 L0 单测验证编译 SQL、参数绑定与迁移流程）。
  */
 export const createMockOceanBaseKysely = (

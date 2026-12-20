@@ -28,7 +28,6 @@ import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/d
 import {
   assertLegacyMongoIndexUpgradeInPlace,
   captureAndExplainMongoQuery,
-  captureOceanBaseExplainPlans,
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
@@ -36,6 +35,7 @@ import {
   withOceanBaseQueryInterceptor,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
 import { AppTemplateRepoToken } from '@fastgpt/dal/db/repos/appTemplate/repo';
 import {
@@ -1060,60 +1060,172 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
         await sql.raw(`ANALYZE TABLE \`${AppTemplateTableName}\``).execute(obDb);
         await sql.raw(`ANALYZE TABLE \`${AppTemplateTagTableName}\``).execute(obDb);
 
-        const runtime = getDbRuntime();
-        const [findPlan] = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          requireNonEmpty: true,
-          run: () => repo.findByTemplateId({ templateId: 'noise-tpl-50' })
-        });
-        expect(findPlan).toContain('app_templates(fg_app_tpl_template_id_hash)');
-        expect(findPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
-        expect(findPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
+        const { captureNonTx, captureRolledBackTx, explainQueries } = createOceanBaseExplainCapture(
+          {
+            executor: obDb,
+            repoToken: AppTemplateRepoToken
+          }
+        );
+
+        const findExplain = await explainQueries(
+          await captureNonTx(() => repo.findByTemplateId({ templateId: 'noise-tpl-50' }))
+        );
+        expect(findExplain).toHaveLength(1);
+        expect(findExplain[0]?.plan, findExplain[0]?.sql).toContain(
+          'app_templates(fg_app_tpl_template_id_hash)'
+        );
+        expect(findExplain[0]?.plan, findExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_templates/i
+        );
+        expect(findExplain[0]?.plan, findExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_template_tags/i
+        );
 
         // 先在删前验证 listAll 分页快照计划（220 行 / batchSize=100 → 3 页），覆盖首屏与第 2 页 keyset `_id > lastId` 分支
-        const listPlans = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          requireNonEmpty: true,
-          run: () => repo.listAll({ batchSize: 100 })
-        });
-        expect(listPlans).toHaveLength(3);
+        const listExplain = await explainQueries(
+          await captureNonTx(() => repo.listAll({ batchSize: 100 }))
+        );
+        expect(listExplain).toHaveLength(3);
         // 第 1 页无游标 WHERE，是按主键 `_id` 顺序读取并下推 `limit(100)` 的流式主表扫描；子表必须走主键 RANGE SCAN。
-        expect(listPlans[0]).toContain('SUBPLAN SCAN');
-        expect(listPlans[0]).toContain('limit(100)');
-        expect(listPlans[0]).toContain('range_key([app_templates._id])');
-        expect(listPlans[0]).toMatch(/TABLE RANGE SCAN\s*\|\s*app_template_tags/i);
-        expect(listPlans[0]).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
+        expect(listExplain[0]?.plan, listExplain[0]?.sql).toContain('SUBPLAN SCAN');
+        expect(listExplain[0]?.plan, listExplain[0]?.sql).toContain('limit(100)');
+        expect(listExplain[0]?.plan, listExplain[0]?.sql).toContain(
+          'range_key([app_templates._id])'
+        );
+        expect(listExplain[0]?.plan, listExplain[0]?.sql).toMatch(
+          /TABLE RANGE SCAN\s*\|\s*app_template_tags/i
+        );
+        expect(listExplain[0]?.plan, listExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_template_tags/i
+        );
         // 第 2 页携带 `_id > lastId` keyset 游标，父子表均必须走 RANGE SCAN，禁止任一表 FULL SCAN。
-        expect(listPlans[1]).toContain('SUBPLAN SCAN');
-        expect(listPlans[1]).toContain('limit(100)');
-        expect(listPlans[1]).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
-        expect(listPlans[1]).toMatch(/TABLE RANGE SCAN\s*\|\s*app_templates/i);
-        expect(listPlans[1]).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
-        expect(listPlans[1]).toMatch(/TABLE RANGE SCAN\s*\|\s*app_template_tags/i);
+        expect(listExplain[1]?.plan, listExplain[1]?.sql).toContain('SUBPLAN SCAN');
+        expect(listExplain[1]?.plan, listExplain[1]?.sql).toContain('limit(100)');
+        expect(listExplain[1]?.plan, listExplain[1]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_templates/i
+        );
+        expect(listExplain[1]?.plan, listExplain[1]?.sql).toMatch(
+          /TABLE RANGE SCAN\s*\|\s*app_templates/i
+        );
+        expect(listExplain[1]?.plan, listExplain[1]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_template_tags/i
+        );
+        expect(listExplain[1]?.plan, listExplain[1]?.sql).toMatch(
+          /TABLE RANGE SCAN\s*\|\s*app_template_tags/i
+        );
+
+        // 验证 listTemplateIds（220 行 / batchSize=100 → 3 页）首页与第 2 页 keyset `_id > lastId` 分支
+        const listIdsExplain = await explainQueries(
+          await captureNonTx(() => repo.listTemplateIds({ batchSize: 100 }))
+        );
+        expect(listIdsExplain).toHaveLength(3);
+        expect(listIdsExplain[0]?.plan, listIdsExplain[0]?.sql).toContain('limit(100)');
+        expect(listIdsExplain[0]?.plan, listIdsExplain[0]?.sql).toContain(
+          'range_key([app_templates._id])'
+        );
+        expect(listIdsExplain[1]?.plan, listIdsExplain[1]?.sql).toMatch(
+          /TABLE RANGE SCAN\s*\|\s*app_templates/i
+        );
+        expect(listIdsExplain[1]?.plan, listIdsExplain[1]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_templates/i
+        );
+
+        // 覆盖 upsertByTemplateId / updateOrders / updateQuickTemplateFlags / deleteByTemplateId 命中行计划（全部回滚）
+        const upsertExplain = await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.upsertByTemplateId({
+              templateId: 'noise-tpl-50',
+              name: 'Updated Noise 50',
+              tags: ['updated-tag-50'],
+              tx
+            })
+          )
+        );
+        expect(upsertExplain.length).toBeGreaterThanOrEqual(3);
+        expect(upsertExplain[0]?.plan, upsertExplain[0]?.sql).toContain(
+          'app_templates(fg_app_tpl_template_id_hash)'
+        );
+        for (const entry of upsertExplain) {
+          expect(entry.plan, entry.sql).toMatch(
+            /TABLE (?:GET|RANGE SCAN)\s*\|\s*(?:app_templates|app_template_tags)/i
+          );
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
+        }
+
+        const updateOrdersExplain = await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.updateOrders({
+              items: [{ templateId: 'noise-tpl-50', order: 999 }],
+              tx
+            })
+          )
+        );
+        expect(updateOrdersExplain).toHaveLength(2);
+        expect(updateOrdersExplain[0]?.plan, updateOrdersExplain[0]?.sql).toContain(
+          'app_templates(fg_app_tpl_template_id_hash)'
+        );
+        expect(updateOrdersExplain[1]?.plan, updateOrdersExplain[1]?.sql).toMatch(
+          /TABLE (?:GET|RANGE SCAN)\s*\|\s*app_templates/i
+        );
+        for (const entry of updateOrdersExplain) {
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
+        }
+
+        const updateQuickExplain = await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.updateQuickTemplateFlags({
+              updates: [{ templateId: 'noise-tpl-50', isQuickTemplate: true, upsert: false }],
+              tx
+            })
+          )
+        );
+        expect(updateQuickExplain).toHaveLength(2);
+        expect(updateQuickExplain[0]?.plan, updateQuickExplain[0]?.sql).toContain(
+          'app_templates(fg_app_tpl_template_id_hash)'
+        );
+        expect(updateQuickExplain[1]?.plan, updateQuickExplain[1]?.sql).toMatch(
+          /TABLE (?:GET|RANGE SCAN)\s*\|\s*app_templates/i
+        );
+        for (const entry of updateQuickExplain) {
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
+        }
+
+        const deleteByTplExplain = await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.deleteByTemplateId({ templateId: 'noise-tpl-50', tx })
+          )
+        );
+        expect(deleteByTplExplain).toHaveLength(3);
+        expect(deleteByTplExplain[0]?.plan, deleteByTplExplain[0]?.sql).toContain(
+          'app_templates(fg_app_tpl_template_id_hash)'
+        );
+        expect(deleteByTplExplain[1]?.plan, deleteByTplExplain[1]?.sql).toMatch(
+          /TABLE (?:GET|RANGE SCAN)\s*\|\s*app_template_tags/i
+        );
+        expect(deleteByTplExplain[2]?.plan, deleteByTplExplain[2]?.sql).toMatch(
+          /TABLE (?:GET|RANGE SCAN)\s*\|\s*app_templates/i
+        );
+        for (const entry of deleteByTplExplain) {
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
+        }
 
         // 用真实命中的 'target-tag'（22 条种子）触发 deleteByTag 完整链路：候选扫描 → 主表锁 → 子表复核 → 子表删除 → 主表删除
-        const deleteByTagPlans = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          txOnly: true,
-          filterSql: (q) => {
-            const lower = q.sql.toLowerCase();
-            return lower.includes('`app_templates`') || lower.includes('`app_template_tags`');
-          },
-          requireNonEmpty: true,
-          run: async () => {
-            const deletedCount = await repo.deleteByTag({ tag: 'target-tag' });
+        const deleteByTagExplain = await explainQueries(
+          await captureRolledBackTx(async (tx) => {
+            const deletedCount = await repo.deleteByTag({ tag: 'target-tag', tx });
             expect(deletedCount).toBe(22);
-          }
-        });
+          })
+        );
         // 5 条核心 SQL（候选扫描、主表 FOR UPDATE、子表复核 FOR UPDATE、删子表、删主表）+ 循环终止时的 1 条空候选扫描
-        expect(deleteByTagPlans.length).toBeGreaterThanOrEqual(5);
-        expect(deleteByTagPlans[0]).toContain('app_template_tags(fg_app_tpl_tags_tag_hash)');
-        for (const plan of deleteByTagPlans) {
-          expect(plan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
-          expect(plan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
+        expect(deleteByTagExplain.length).toBeGreaterThanOrEqual(5);
+        expect(deleteByTagExplain[0]?.plan, deleteByTagExplain[0]?.sql).toContain(
+          'app_template_tags(fg_app_tpl_tags_tag_hash)'
+        );
+        for (const entry of deleteByTagExplain) {
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
         }
       });
 

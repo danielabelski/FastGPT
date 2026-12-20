@@ -17,7 +17,6 @@ import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/d
 import {
   MongoExplainStatsSchema,
   assertLegacyMongoIndexUpgradeInPlace,
-  captureOceanBaseExplainPlans,
   collectMongoWinningPlanStages,
   createContractBackends,
   createMockOceanBaseKysely,
@@ -25,6 +24,7 @@ import {
   isMongoIndexScanStage,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
 import { AppLogKeysRepoToken } from '@fastgpt/dal/db/repos/appLogKeys/repo';
 import {
@@ -698,24 +698,36 @@ describe('AppLogKeysRepository dual-engine live contract (MongoDB + OceanBase/Se
         await obDb.insertInto(AppLogKeysTableName).values(noise).execute();
         await sql.raw(`ANALYZE TABLE \`${AppLogKeysTableName}\``).execute(obDb);
 
-        const runtime = getDbRuntime();
-        const [findPlan] = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          requireNonEmpty: true,
-          run: () => repo.findByTeamAndApp({ teamId: targetTeamId, appId: targetAppId })
-        });
-        expect(findPlan).toContain('app_log_keys(fg_app_log_keys_team_app)');
-        expect(findPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_log_keys/);
+        const { captureNonTx, captureRolledBackTx, explainQueries } = createOceanBaseExplainCapture(
+          {
+            executor: obDb,
+            repoToken: AppLogKeysRepoToken
+          }
+        );
 
-        const [deletePlan] = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          requireNonEmpty: true,
-          run: () => repo.deleteByAppId({ appId: targetAppId })
-        });
-        expect(deletePlan).toContain('app_log_keys(fg_app_log_keys_app_id)');
-        expect(deletePlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_log_keys/);
+        const findExplain = await explainQueries(
+          await captureNonTx(() =>
+            repo.findByTeamAndApp({ teamId: targetTeamId, appId: targetAppId })
+          )
+        );
+        expect(findExplain).toHaveLength(1);
+        expect(findExplain[0]?.plan, findExplain[0]?.sql).toContain(
+          'app_log_keys(fg_app_log_keys_team_app)'
+        );
+        expect(findExplain[0]?.plan, findExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_log_keys/i
+        );
+
+        const deleteExplain = await explainQueries(
+          await captureRolledBackTx((tx) => repo.deleteByAppId({ appId: targetAppId, tx }))
+        );
+        expect(deleteExplain).toHaveLength(1);
+        expect(deleteExplain[0]?.plan, deleteExplain[0]?.sql).toContain(
+          'app_log_keys(fg_app_log_keys_app_id)'
+        );
+        expect(deleteExplain[0]?.plan, deleteExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_log_keys/i
+        );
       });
 
       it('upserts non-empty logKeys JSON losslessly under SeekDB NO_BACKSLASH_ESCAPES enabled before writes', async () => {

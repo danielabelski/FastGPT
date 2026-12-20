@@ -18,13 +18,13 @@ import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
 import {
   assertLegacyMongoIndexUpgradeInPlace,
-  captureOceanBaseExplainPlans,
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
   inspectMongoExplainResult,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
 import { ChatInputGuideRepoToken } from '@fastgpt/dal/db/repos/chatInputGuide/repo';
 import { ChatInputGuideReadSchema } from '@fastgpt/dal/db/repos/chatInputGuide/repo.type';
@@ -972,70 +972,154 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
         await obDb.insertInto(ChatInputGuideTableName).values(noise).execute();
         await sql.raw(`ANALYZE TABLE \`${ChatInputGuideTableName}\``).execute(obDb);
 
-        const runtime = getDbRuntime();
-        const pagePlans = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          requireNonEmpty: true,
-          run: () => repo.findPage({ appId: targetAppId, offset: 0, limit: 20 })
-        });
-        expect(pagePlans).toHaveLength(2);
-        for (const plan of pagePlans) {
-          expect(plan).toMatch(/chat_input_guides\(fg_chat_input_guide_app_id(?:,Reverse)?\)/);
-          expect(plan).not.toMatch(/TABLE FULL SCAN\s*\|\s*chat_input_guides/);
+        const { captureNonTx, captureRolledBackTx, explainQueries } = createOceanBaseExplainCapture(
+          {
+            executor: obDb,
+            repoToken: ChatInputGuideRepoToken
+          }
+        );
+
+        const pageExplain = await explainQueries(
+          await captureNonTx(() => repo.findPage({ appId: targetAppId, offset: 0, limit: 20 }))
+        );
+        expect(pageExplain).toHaveLength(2);
+        for (const entry of pageExplain) {
+          expect(entry.plan, entry.sql).toMatch(
+            /chat_input_guides\((?:fg_chat_input_guide_app_id(?:,Reverse)?|fg_input_guide_app_text_sha)\)/
+          );
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*chat_input_guides/i);
         }
 
-        const [recentPlan] = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          requireNonEmpty: true,
-          run: () => repo.findRecentByAppId({ appId: targetAppId, limit: 10 })
-        });
-        expect(recentPlan).toMatch(/chat_input_guides\(fg_chat_input_guide_app_id(?:,Reverse)?\)/);
-        expect(recentPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*chat_input_guides/);
+        const countExplain = await explainQueries(
+          await captureNonTx(() => repo.countByAppId({ appId: targetAppId }))
+        );
+        expect(countExplain).toHaveLength(1);
+        expect(countExplain[0]?.plan, countExplain[0]?.sql).toMatch(
+          /chat_input_guides\((?:fg_chat_input_guide_app_id(?:,Reverse)?|fg_input_guide_app_text_sha)\)/
+        );
+        expect(countExplain[0]?.plan, countExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+        );
+
+        const recentExplain = await explainQueries(
+          await captureNonTx(() => repo.findRecentByAppId({ appId: targetAppId, limit: 10 }))
+        );
+        expect(recentExplain).toHaveLength(1);
+        expect(recentExplain[0]?.plan, recentExplain[0]?.sql).toMatch(
+          /chat_input_guides\(fg_chat_input_guide_app_id(?:,Reverse)?\)/
+        );
+        expect(recentExplain[0]?.plan, recentExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+        );
 
         // 带 searchKey 时仍走 app_id 前导索引范围扫描 + REGEXP_LIKE 残差过滤
         // （COUNT(*) 无排序要求，SeekDB 可能选择 fg_chat_input_guide_app_id 或 fg_input_guide_app_text_sha）
-        const [searchCountPlan, searchListPlan] = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          requireNonEmpty: true,
-          run: () =>
+        const [searchCountExplain, searchListExplain] = await explainQueries(
+          await captureNonTx(() =>
             repo.findPage({
               appId: targetAppId,
               searchKey: 'noise-guide-1',
               offset: 0,
               limit: 20
             })
-        });
-        expect(searchCountPlan).toMatch(
+          )
+        );
+        expect(searchCountExplain?.plan, searchCountExplain?.sql).toMatch(
           /chat_input_guides\((?:fg_chat_input_guide_app_id(?:,Reverse)?|fg_input_guide_app_text_sha)\)/
         );
-        expect(searchCountPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*chat_input_guides/);
-        expect(searchCountPlan).toContain('REGEXP_LIKE');
+        expect(searchCountExplain?.plan, searchCountExplain?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+        );
+        expect(searchCountExplain?.plan, searchCountExplain?.sql).toContain('REGEXP_LIKE');
 
-        expect(searchListPlan).toMatch(
+        expect(searchListExplain?.plan, searchListExplain?.sql).toMatch(
           /chat_input_guides\(fg_chat_input_guide_app_id(?:,Reverse)?\)/
         );
-        expect(searchListPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*chat_input_guides/);
-        expect(searchListPlan).toContain('REGEXP_LIKE');
+        expect(searchListExplain?.plan, searchListExplain?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+        );
+        expect(searchListExplain?.plan, searchListExplain?.sql).toContain('REGEXP_LIKE');
 
-        const [searchRecentPlan] = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          requireNonEmpty: true,
-          run: () =>
+        const searchRecentExplain = await explainQueries(
+          await captureNonTx(() =>
             repo.findRecentByAppId({
               appId: targetAppId,
               searchKey: 'noise-guide-1',
               limit: 10
             })
-        });
-        expect(searchRecentPlan).toMatch(
+          )
+        );
+        expect(searchRecentExplain).toHaveLength(1);
+        expect(searchRecentExplain[0]?.plan, searchRecentExplain[0]?.sql).toMatch(
           /chat_input_guides\(fg_chat_input_guide_app_id(?:,Reverse)?\)/
         );
-        expect(searchRecentPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*chat_input_guides/);
-        expect(searchRecentPlan).toContain('REGEXP_LIKE');
+        expect(searchRecentExplain[0]?.plan, searchRecentExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+        );
+        expect(searchRecentExplain[0]?.plan, searchRecentExplain[0]?.sql).toContain('REGEXP_LIKE');
+
+        // 写/删路径（命中真实噪声行并在事务结束时回滚）
+        const createDedupExplain = await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.createManyIgnoreDuplicates({
+              data: { appId: targetAppId, textList: ['noise-guide-0', 'explain-new-guide'] },
+              tx
+            })
+          )
+        );
+        expect(createDedupExplain).toHaveLength(1);
+        expect(createDedupExplain[0]?.plan, createDedupExplain[0]?.sql).toMatch(
+          /chat_input_guides\(fg_input_guide_app_text_sha\)/
+        );
+        expect(createDedupExplain[0]?.plan, createDedupExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+        );
+
+        const updateExplain = await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.updateTextById({
+              id: noise[0]!._id,
+              appId: targetAppId,
+              data: { text: 'updated-explain-guide' },
+              tx
+            })
+          )
+        );
+        expect(updateExplain).toHaveLength(1);
+        expect(updateExplain[0]?.plan, updateExplain[0]?.sql).toMatch(
+          /TABLE (?:GET|RANGE SCAN)\s*\|\s*chat_input_guides/i
+        );
+        expect(updateExplain[0]?.plan, updateExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+        );
+
+        const deleteByIdsExplain = await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.deleteByIds({
+              appId: targetAppId,
+              ids: [noise[0]!._id, noise[1]!._id],
+              tx
+            })
+          )
+        );
+        expect(deleteByIdsExplain).toHaveLength(1);
+        expect(deleteByIdsExplain[0]?.plan, deleteByIdsExplain[0]?.sql).toMatch(
+          /TABLE (?:GET|RANGE SCAN)\s*\|\s*chat_input_guides/i
+        );
+        expect(deleteByIdsExplain[0]?.plan, deleteByIdsExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+        );
+
+        const deleteByAppExplain = await explainQueries(
+          await captureRolledBackTx((tx) => repo.deleteByAppId({ appId: targetAppId, tx }))
+        );
+        expect(deleteByAppExplain).toHaveLength(1);
+        expect(deleteByAppExplain[0]?.plan, deleteByAppExplain[0]?.sql).toMatch(
+          /chat_input_guides\((?:fg_chat_input_guide_app_id(?:,Reverse)?|fg_input_guide_app_text_sha)\)/
+        );
+        expect(deleteByAppExplain[0]?.plan, deleteByAppExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+        );
       });
 
       it('writes and updates backslash texts losslessly under SeekDB NO_BACKSLASH_ESCAPES enabled before writes', async () => {

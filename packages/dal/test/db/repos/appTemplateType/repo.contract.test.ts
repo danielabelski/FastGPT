@@ -11,12 +11,12 @@ import { coreOceanBaseDdls } from '@fastgpt/dal/db/repos/registry';
 import { closeDbRuntime, configureDbRuntime, getDbRuntime } from '@fastgpt/dal/db/runtime';
 import {
   assertLegacyMongoIndexUpgradeInPlace,
-  captureOceanBaseExplainPlans,
   createContractBackends,
   createMockOceanBaseKysely,
   createMongoTestHarness,
   type ContractBackendContext
 } from '@fastgpt/dal/testing';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import { createManagedDbSession, runInTransaction } from '@fastgpt/dal/db/transaction';
 import { AppTemplateTypeRepoToken } from '@fastgpt/dal/db/repos/appTemplateType/repo';
 import {
@@ -337,24 +337,84 @@ describe('AppTemplateTypeRepository dual-engine live contract (MongoDB + OceanBa
         await obDb.insertInto(AppTemplateTypeTableName).values(noise).execute();
         await sql.raw(`ANALYZE TABLE \`${AppTemplateTypeTableName}\``).execute(obDb);
 
-        const runtime = getDbRuntime();
-        const [findPlan] = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          requireNonEmpty: true,
-          run: () => repo.findByTypeId({ typeId: 'noise-type-50' })
-        });
-        expect(findPlan).toContain('app_template_types(fg_app_tpl_types_type_id_hash)');
-        expect(findPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_types/);
+        const { captureNonTx, captureRolledBackTx, explainQueries } = createOceanBaseExplainCapture(
+          {
+            executor: obDb,
+            repoToken: AppTemplateTypeRepoToken
+          }
+        );
 
-        const [deletePlan] = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          requireNonEmpty: true,
-          run: () => repo.deleteByTypeId({ typeId: 'noise-type-50' })
-        });
-        expect(deletePlan).toContain('app_template_types(fg_app_tpl_types_type_id_hash)');
-        expect(deletePlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_types/);
+        const findExplain = await explainQueries(
+          await captureNonTx(() => repo.findByTypeId({ typeId: 'noise-type-50' }))
+        );
+        expect(findExplain).toHaveLength(1);
+        expect(findExplain[0]?.plan, findExplain[0]?.sql).toContain(
+          'app_template_types(fg_app_tpl_types_type_id_hash)'
+        );
+        expect(findExplain[0]?.plan, findExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_template_types/i
+        );
+
+        // 220 行 / batchSize=100 → 3 页，覆盖首页主键顺序扫 + 第 2 页 keyset `_id > lastId` RANGE SCAN
+        const listExplain = await explainQueries(
+          await captureNonTx(() => repo.list({ batchSize: 100 }))
+        );
+        expect(listExplain).toHaveLength(3);
+        expect(listExplain[0]?.plan, listExplain[0]?.sql).toContain('limit(100)');
+        expect(listExplain[0]?.plan, listExplain[0]?.sql).toContain(
+          'range_key([app_template_types._id])'
+        );
+        expect(listExplain[1]?.plan, listExplain[1]?.sql).toMatch(
+          /TABLE RANGE SCAN\s*\|\s*app_template_types/i
+        );
+        expect(listExplain[1]?.plan, listExplain[1]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_template_types/i
+        );
+
+        const upsertExplain = await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.upsert({
+              typeId: 'noise-type-50',
+              typeName: 'Updated Noise Type 50',
+              typeOrder: 500,
+              tx
+            })
+          )
+        );
+        expect(upsertExplain.length).toBeGreaterThanOrEqual(1);
+        for (const entry of upsertExplain) {
+          expect(entry.plan, entry.sql).toContain(
+            'app_template_types(fg_app_tpl_types_type_id_hash)'
+          );
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_types/i);
+        }
+
+        const updateOrdersExplain = await explainQueries(
+          await captureRolledBackTx((tx) =>
+            repo.updateOrders({
+              types: [{ typeId: 'noise-type-50', typeOrder: 999 }],
+              tx
+            })
+          )
+        );
+        expect(updateOrdersExplain).toHaveLength(1);
+        expect(updateOrdersExplain[0]?.plan, updateOrdersExplain[0]?.sql).toContain(
+          'app_template_types(fg_app_tpl_types_type_id_hash)'
+        );
+        expect(updateOrdersExplain[0]?.plan, updateOrdersExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_template_types/i
+        );
+
+        const deleteExplain = await explainQueries(
+          await captureRolledBackTx((tx) => repo.deleteByTypeId({ typeId: 'noise-type-50', tx }))
+        );
+        expect(deleteExplain).toHaveLength(1);
+        expect(deleteExplain[0]?.plan, deleteExplain[0]?.sql).toContain(
+          'app_template_types(fg_app_tpl_types_type_id_hash)'
+        );
+        expect(deleteExplain[0]?.plan, deleteExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN\s*\|\s*app_template_types/i
+        );
       });
 
       it('distinguishes single/double backslashes and trailing spaces under SeekDB NO_BACKSLASH_ESCAPES', async () => {
