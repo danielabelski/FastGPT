@@ -256,7 +256,7 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
   const backends = createContractBackends({
     mongoCollections: [chatInputGuideMongoCollection],
     oceanBaseTables: [ChatInputGuideTableName],
-    oceanBaseDdls: coreOceanBaseDdls
+    oceanBaseDdls: [CHAT_INPUT_GUIDE_OCEANBASE_DDL]
   });
 
   for (const backend of backends) {

@@ -168,7 +168,7 @@ describe('AppTemplateTypeRepository dual-engine live contract (MongoDB + OceanBa
   const backends = createContractBackends({
     mongoCollections: [appTemplateTypeMongoCollection],
     oceanBaseTables: [AppTemplateTypeTableName],
-    oceanBaseDdls: coreOceanBaseDdls
+    oceanBaseDdls: [APP_TEMPLATE_TYPE_OCEANBASE_DDL]
   });
 
   for (const backend of backends) {

@@ -340,7 +340,7 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
   const backends = createContractBackends({
     mongoCollections: [outLinkMongoCollection],
     oceanBaseTables: [OutLinkTableName],
-    oceanBaseDdls: coreOceanBaseDdls
+    oceanBaseDdls: [OUT_LINK_OCEANBASE_DDL]
   });
 
   for (const backend of backends) {

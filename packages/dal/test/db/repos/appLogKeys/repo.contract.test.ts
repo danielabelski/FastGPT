@@ -126,7 +126,7 @@ describe('AppLogKeysRepository dual-engine live contract (MongoDB + OceanBase/Se
   const backends = createContractBackends({
     mongoCollections: [appLogKeysMongoCollection],
     oceanBaseTables: [AppLogKeysTableName],
-    oceanBaseDdls: coreOceanBaseDdls
+    oceanBaseDdls: [APP_LOG_KEYS_OCEANBASE_DDL]
   });
 
   for (const backend of backends) {

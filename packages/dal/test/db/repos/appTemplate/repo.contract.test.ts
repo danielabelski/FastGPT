@@ -240,7 +240,7 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
   const backends = createContractBackends({
     mongoCollections: [appTemplateMongoCollection],
     oceanBaseTables: [AppTemplateTableName, AppTemplateTagTableName],
-    oceanBaseDdls: coreOceanBaseDdls
+    oceanBaseDdls: [APP_TEMPLATE_OCEANBASE_DDL, APP_TEMPLATE_TAG_OCEANBASE_DDL]
   });
 
   for (const backend of backends) {
@@ -1068,29 +1068,53 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
           run: () => repo.findByTemplateId({ templateId: 'noise-tpl-50' })
         });
         expect(findPlan).toContain('app_templates(fg_app_tpl_template_id_hash)');
-        expect(findPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/);
+        expect(findPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
+        expect(findPlan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
 
-        const [tagPlanText] = await captureOceanBaseExplainPlans({
-          db: obDb,
-          runtime,
-          txOnly: true,
-          filterSql: (q) => q.sql.toLowerCase().includes('from `app_template_tags`'),
-          requireNonEmpty: true,
-          run: () => repo.deleteByTag({ tag: 'no-such-tag' })
-        });
-        expect(tagPlanText).toContain('app_template_tags(fg_app_tpl_tags_tag_hash)');
-        expect(tagPlanText).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/);
-
+        // 先在删前验证 listAll 分页快照计划（220 行 / batchSize=100 → 3 页），覆盖首屏与第 2 页 keyset `_id > lastId` 分支
         const listPlans = await captureOceanBaseExplainPlans({
           db: obDb,
           runtime,
           requireNonEmpty: true,
           run: () => repo.listAll({ batchSize: 100 })
         });
-        // 220 条记录按 batchSize=100 应产生 3 条单句 LEFT JOIN 计划，且 LIMIT 下推到派生父表子查询
         expect(listPlans).toHaveLength(3);
+        // 第 1 页无游标 WHERE，是按主键 `_id` 顺序读取并下推 `limit(100)` 的流式主表扫描；子表必须走主键 RANGE SCAN。
         expect(listPlans[0]).toContain('SUBPLAN SCAN');
         expect(listPlans[0]).toContain('limit(100)');
+        expect(listPlans[0]).toContain('range_key([app_templates._id])');
+        expect(listPlans[0]).toMatch(/TABLE RANGE SCAN\s*\|\s*app_template_tags/i);
+        expect(listPlans[0]).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
+        // 第 2 页携带 `_id > lastId` keyset 游标，父子表均必须走 RANGE SCAN，禁止任一表 FULL SCAN。
+        expect(listPlans[1]).toContain('SUBPLAN SCAN');
+        expect(listPlans[1]).toContain('limit(100)');
+        expect(listPlans[1]).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
+        expect(listPlans[1]).toMatch(/TABLE RANGE SCAN\s*\|\s*app_templates/i);
+        expect(listPlans[1]).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
+        expect(listPlans[1]).toMatch(/TABLE RANGE SCAN\s*\|\s*app_template_tags/i);
+
+        // 用真实命中的 'target-tag'（22 条种子）触发 deleteByTag 完整链路：候选扫描 → 主表锁 → 子表复核 → 子表删除 → 主表删除
+        const deleteByTagPlans = await captureOceanBaseExplainPlans({
+          db: obDb,
+          runtime,
+          txOnly: true,
+          filterSql: (q) => {
+            const lower = q.sql.toLowerCase();
+            return lower.includes('`app_templates`') || lower.includes('`app_template_tags`');
+          },
+          requireNonEmpty: true,
+          run: async () => {
+            const deletedCount = await repo.deleteByTag({ tag: 'target-tag' });
+            expect(deletedCount).toBe(22);
+          }
+        });
+        // 5 条核心 SQL（候选扫描、主表 FOR UPDATE、子表复核 FOR UPDATE、删子表、删主表）+ 循环终止时的 1 条空候选扫描
+        expect(deleteByTagPlans.length).toBeGreaterThanOrEqual(5);
+        expect(deleteByTagPlans[0]).toContain('app_template_tags(fg_app_tpl_tags_tag_hash)');
+        for (const plan of deleteByTagPlans) {
+          expect(plan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
+          expect(plan).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
+        }
       });
 
       it('distinguishes single/double backslashes and trailing spaces under SeekDB NO_BACKSLASH_ESCAPES', async () => {

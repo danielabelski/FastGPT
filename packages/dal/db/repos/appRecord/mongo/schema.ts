@@ -35,7 +35,7 @@ const AppRecordMongoSchema = new Schema(
   }
 );
 
-/** AppRecord MongoDB 纯声明式集合定义（零导入副作用，原样冻结全部 3 条存量索引）。 */
+/** AppRecord MongoDB 纯声明式集合定义（零导入副作用，原样冻结 3 条存量索引并新增 1 条决胜副键索引）。 */
 export const appRecordMongoCollection = defineMongoCollection<AppRecordMongoDoc>({
   name: AppRecordCollectionName,
   datasource: 'main',

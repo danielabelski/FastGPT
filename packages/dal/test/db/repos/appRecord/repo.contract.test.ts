@@ -126,7 +126,7 @@ describe('AppRecordRepository dual-engine live contract (MongoDB + OceanBase/See
   const backends = createContractBackends({
     mongoCollections: [appRecordMongoCollection],
     oceanBaseTables: [AppRecordTableName],
-    oceanBaseDdls: coreOceanBaseDdls
+    oceanBaseDdls: [APP_RECORD_OCEANBASE_DDL]
   });
 
   for (const backend of backends) {
