@@ -49,6 +49,17 @@ export const sqlOceanBaseUtf8Bin = (value: string): RawBuilder<string> =>
 export const sqlOceanBaseBinary = (value: string): RawBuilder<Buffer> =>
   sql<Buffer>`CAST(${Buffer.from(value, 'utf8')} AS BINARY)`;
 
+/**
+ * 将 JSON 值按 UTF-8 字节绑定并显式转换为 JSON，规避 `NO_BACKSLASH_ESCAPES` 下反斜杠翻倍或 `ER_INVALID_JSON_TEXT`（ERROR 3140）。
+ */
+export const sqlOceanBaseJson = (value: unknown): RawBuilder<string> => {
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) {
+    throw new RangeError('OceanBase JSON value must be JSON-serializable (got undefined)');
+  }
+  return sql<string>`CAST(CONVERT(${Buffer.from(serialized, 'utf8')} USING utf8mb4) AS JSON)`;
+};
+
 export const assertValidOceanBaseChunkSize = (chunkSize: number): void => {
   if (
     !Number.isInteger(chunkSize) ||
