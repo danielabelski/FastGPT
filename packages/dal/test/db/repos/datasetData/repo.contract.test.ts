@@ -1,10 +1,12 @@
-import { CompiledQuery, sql, type Kysely } from 'kysely';
+import { sql, type Kysely } from 'kysely';
 import { Types, type Model } from 'mongoose';
+import { ZodError } from 'zod';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import {
   DatasetDataIndexStageEnum,
+  DatasetDataIndexStatusEnum,
   DatasetDataIndexTypeEnum
 } from '@fastgpt/global/core/dataset/data/constants';
 import { injectRepo } from '@fastgpt/dal/db/container';
@@ -30,6 +32,7 @@ import {
   datasetDataMongoCollection,
   type DatasetDataMongoDoc
 } from '../../../../db/repos/datasetData/mongo/schema';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import {
   DATASET_DATA_INDEX_OCEANBASE_DDL,
   DATASET_DATA_OCEANBASE_DDL,
@@ -162,6 +165,8 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
             : 0,
         index_status: typeof rawIndexStatus === 'string' ? rawIndexStatus : null,
         index_status_is_null: hasIndexStatus && rawIndexStatus === null ? 1 : 0,
+        indexes_is_null:
+          Object.prototype.hasOwnProperty.call(doc, 'indexes') && doc.indexes === null ? 1 : 0,
         index_error: typeof doc.indexError === 'boolean' ? (doc.indexError ? 1 : 0) : null,
         index_error_msg: typeof doc.indexErrorMsg === 'string' ? doc.indexErrorMsg : null,
         training_index_size:
@@ -1342,6 +1347,461 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
     expect(await repo.removeCustomIndex({ id: nullIndexesId, vectorId: 'vec-missing' })).toBe(0);
   });
 
+  it('strictly rejects malformed and trailing-space IDs across oid-validated entrypoints with zero writes or deletes', async () => {
+    const teamId = createEntityId();
+    const tmbId = createEntityId();
+    const datasetId = createEntityId();
+    const collectionId = createEntityId();
+    const [doc] = await repo.createMany({
+      items: [
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: 'strict-id-target',
+          indexes: [
+            { type: DatasetDataIndexTypeEnum.default, dataId: 'vec-strict', text: 'strict' }
+          ]
+        }
+      ]
+    });
+
+    const assertInvalidIdRejected = async (fn: () => Promise<unknown>) => {
+      let caught: unknown;
+      try {
+        await fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, 'Expected invalid EntityId rejection').toBeDefined();
+      if (ctx.dialect === 'oceanbase') {
+        expect(caught).toBeInstanceOf(ZodError);
+      } else {
+        expect((caught as Error).name).toBe('BSONError');
+      }
+    };
+
+    for (const [badTeamId, badDatasetId, badCollectionId] of [
+      [`${teamId} `, datasetId, collectionId],
+      ['invalid-id', datasetId, collectionId],
+      [teamId, `${datasetId} `, collectionId],
+      [teamId, 'invalid-id', collectionId],
+      [teamId, datasetId, `${collectionId} `],
+      [teamId, datasetId, 'invalid-id']
+    ] as const) {
+      await assertInvalidIdRejected(() =>
+        repo.listReferencedVectorIds({
+          teamId: badTeamId,
+          datasetId: badDatasetId,
+          collectionId: badCollectionId,
+          vectorIds: ['vec-strict']
+        })
+      );
+      await assertInvalidIdRejected(() =>
+        runInTransaction(
+          (tx) =>
+            repo.listVectorTargets({
+              teamId: badTeamId,
+              datasetIds: [badDatasetId],
+              collectionIds: [badCollectionId],
+              afterId: doc._id,
+              tx
+            }),
+          { repos: [DatasetDataRepoToken] }
+        )
+      );
+    }
+
+    for (const badAfterId of [`${doc._id} `, 'invalid-id'] as const) {
+      await assertInvalidIdRejected(() =>
+        runInTransaction(
+          (tx) =>
+            repo.listVectorTargets({
+              teamId,
+              datasetIds: [datasetId],
+              collectionIds: [collectionId],
+              afterId: badAfterId,
+              tx
+            }),
+          { repos: [DatasetDataRepoToken] }
+        )
+      );
+    }
+
+    for (const [badTeamId, badDatasetId] of [
+      [`${teamId} `, datasetId],
+      ['invalid-id', datasetId],
+      [teamId, `${datasetId} `],
+      [teamId, 'invalid-id']
+    ] as const) {
+      await assertInvalidIdRejected(() =>
+        repo.deleteBatch({ teamId: badTeamId, datasetId: badDatasetId, ids: [doc._id] })
+      );
+      await assertInvalidIdRejected(() =>
+        repo.deleteBatch({ teamId: badTeamId, datasetId: badDatasetId, ids: [] })
+      );
+      await assertInvalidIdRejected(() =>
+        repo.listDeletionBatch({ teamId: badTeamId, datasetId: badDatasetId, collectionIds: 'all' })
+      );
+    }
+
+    // 空 datasetIds 仍需先校验 collectionIds 元素与 afterId 游标。
+    await assertInvalidIdRejected(() =>
+      runInTransaction(
+        (tx) =>
+          repo.listVectorTargets({
+            teamId,
+            datasetIds: [],
+            collectionIds: [`${collectionId} `],
+            tx
+          }),
+        { repos: [DatasetDataRepoToken] }
+      )
+    );
+    await assertInvalidIdRejected(() =>
+      runInTransaction(
+        (tx) => repo.listVectorTargets({ teamId, datasetIds: [], afterId: 'invalid-id', tx }),
+        { repos: [DatasetDataRepoToken] }
+      )
+    );
+
+    const stillIntact = await repo.findById({ id: doc._id });
+    expect(stillIntact?.q).toBe('strict-id-target');
+    expect(stillIntact?.indexes.map((idx) => idx.dataId)).toEqual(['vec-strict']);
+  });
+
+  it('aligns removeCustomIndex return value, updateTime, and legacy null indexes guard', async () => {
+    const teamId = createEntityId();
+    const tmbId = createEntityId();
+    const datasetId = createEntityId();
+    const collectionId = createEntityId();
+    const initialTime = new Date('2025-03-01T00:00:00.000Z');
+    const changedTime = new Date('2025-03-02T00:00:00.000Z');
+
+    const [doc] = await repo.createMany({
+      items: [
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: 'remove-custom-index-check',
+          updateTime: initialTime,
+          indexes: [{ type: DatasetDataIndexTypeEnum.custom, dataId: 'vec-space', text: 't' }]
+        }
+      ]
+    });
+
+    // 1. 有效数组 + 未命中（含尾空格）+ updateTime 变化 => 返回 1、更新时间、保留原索引。
+    expect(
+      await repo.removeCustomIndex({
+        id: doc._id,
+        vectorId: 'vec-space ',
+        updateTime: changedTime
+      })
+    ).toBe(1);
+    const afterChangedTime = await repo.findById({ id: doc._id });
+    expect(afterChangedTime?.updateTime?.getTime()).toBe(changedTime.getTime());
+    expect(afterChangedTime?.indexes.map((idx) => idx.dataId)).toEqual(['vec-space']);
+
+    // 2. 有效数组 + 未命中 + updateTime 相同 => 返回 0、原值不变。
+    expect(
+      await repo.removeCustomIndex({
+        id: doc._id,
+        vectorId: 'absent-vec',
+        updateTime: changedTime
+      })
+    ).toBe(0);
+    const afterSameTime = await repo.findById({ id: doc._id });
+    expect(afterSameTime?.updateTime?.getTime()).toBe(changedTime.getTime());
+    expect(afterSameTime?.indexes.map((idx) => idx.dataId)).toEqual(['vec-space']);
+
+    // 3. 历史 indexes: null 脏行 => 返回 0 且不更新 updateTime。
+    const nullIndexesId = await seedRawDoc({
+      teamId,
+      tmbId,
+      datasetId,
+      collectionId,
+      q: 'legacy-null-indexes',
+      updateTime: initialTime,
+      indexes: null
+    });
+    expect(
+      await repo.removeCustomIndex({
+        id: nullIndexesId,
+        vectorId: 'absent-vec',
+        updateTime: changedTime
+      })
+    ).toBe(0);
+    const nullIndexesRow = await repo.findById({ id: nullIndexesId });
+    expect(nullIndexesRow?.updateTime?.getTime()).toBe(initialTime.getTime());
+  });
+
+  it('defaults history to [] on createMany while preserving undefined for legacy missing history', async () => {
+    const teamId = createEntityId();
+    const tmbId = createEntityId();
+    const datasetId = createEntityId();
+    const collectionId = createEntityId();
+
+    const [created] = await repo.createMany({
+      items: [{ teamId, tmbId, datasetId, collectionId, q: 'default-history-check' }]
+    });
+    expect(created.history).toEqual([]);
+    const reloaded = await repo.findById({ id: created._id });
+    expect(reloaded?.history).toEqual([]);
+
+    const legacyId = await seedRawDoc({
+      teamId,
+      tmbId,
+      datasetId,
+      collectionId,
+      q: 'legacy-missing-history'
+    });
+    const legacy = await repo.findById({ id: legacyId });
+    expect(legacy?.history).toBeUndefined();
+  });
+
+  it('covers claimRebuildBatchRunning, advanceRunnableWorkItemStage, retryFailedTrainingItems, explicit stage overrides, and tx rollback', async () => {
+    const teamId = createEntityId();
+    const tmbId = createEntityId();
+    const datasetId = createEntityId();
+    const collectionId = createEntityId();
+
+    const [synClaimDoc, synAdvanceDoc, autoDoc, rebuildFailDoc, synRunnableDoc] =
+      await repo.createMany({
+        items: [
+          {
+            teamId,
+            tmbId,
+            datasetId,
+            collectionId,
+            q: 'syn-claim-disabled',
+            indexStatus: DatasetDataIndexStageEnum.rebuildSynonymPending
+          },
+          {
+            teamId,
+            tmbId,
+            datasetId,
+            collectionId,
+            q: 'syn-advance-disabled',
+            indexStatus: DatasetDataIndexStageEnum.rebuildSynonymPending
+          },
+          {
+            teamId,
+            tmbId,
+            datasetId,
+            collectionId,
+            q: 'auto-stage-item',
+            indexStatus: DatasetDataIndexStageEnum.auto
+          },
+          {
+            teamId,
+            tmbId,
+            datasetId,
+            collectionId,
+            q: 'rebuild-failed-item',
+            indexStatus: DatasetDataIndexStatusEnum.rebuildIndexFailed,
+            indexErrorMsg: 'old rebuild error'
+          },
+          {
+            teamId,
+            tmbId,
+            datasetId,
+            collectionId,
+            q: 'syn-claim-enabled',
+            indexStatus: DatasetDataIndexStageEnum.rebuildSynonymPending
+          }
+        ]
+      });
+
+    // 显式指定 rebuildSynonymPending/Running 且 synonymEnabled=false：claim 返回 [] 但落库已推进为 running。
+    const disabledClaimed = await runInTransaction(
+      (tx) =>
+        repo.claimRebuildBatchRunning({
+          teamId,
+          datasetId,
+          collectionId,
+          synonymEnabled: false,
+          claims: [
+            {
+              pending: DatasetDataIndexStageEnum.rebuildSynonymPending,
+              running: DatasetDataIndexStageEnum.rebuildSynonymRunning,
+              ids: [synClaimDoc._id]
+            }
+          ],
+          tx
+        }),
+      { repos: [DatasetDataRepoToken] }
+    );
+    expect(disabledClaimed).toEqual([]);
+    expect((await repo.findById({ id: synClaimDoc._id }))?.indexStatus).toBe(
+      DatasetDataIndexStageEnum.rebuildSynonymRunning
+    );
+
+    // synonymEnabled=true 时正常返回已领取 DTO。
+    const enabledClaimed = await runInTransaction(
+      (tx) =>
+        repo.claimRebuildBatchRunning({
+          teamId,
+          datasetId,
+          collectionId,
+          synonymEnabled: true,
+          claims: [
+            {
+              pending: DatasetDataIndexStageEnum.rebuildSynonymPending,
+              running: DatasetDataIndexStageEnum.rebuildSynonymRunning,
+              ids: [synRunnableDoc._id]
+            }
+          ],
+          tx
+        }),
+      { repos: [DatasetDataRepoToken] }
+    );
+    expect(enabledClaimed.map((item) => item._id)).toEqual([synRunnableDoc._id]);
+    expect(enabledClaimed[0]?.indexStatus).toBe(DatasetDataIndexStageEnum.rebuildSynonymRunning);
+
+    // 显式阶段推进覆盖 synonymEnabled=false，返回 true 且状态更新。
+    expect(
+      await repo.advanceRunnableWorkItemStage({
+        teamId,
+        datasetId,
+        collectionId,
+        id: synAdvanceDoc._id,
+        expectedStatus: DatasetDataIndexStageEnum.rebuildSynonymPending,
+        nextStatus: DatasetDataIndexStageEnum.rebuildSynonymRunning,
+        synonymEnabled: false
+      })
+    ).toBe(true);
+    expect((await repo.findById({ id: synAdvanceDoc._id }))?.indexStatus).toBe(
+      DatasetDataIndexStageEnum.rebuildSynonymRunning
+    );
+
+    // 常规推进 auto -> index，且旧 expectedStatus 拒绝推进。
+    expect(
+      await repo.advanceRunnableWorkItemStage({
+        teamId,
+        datasetId,
+        collectionId,
+        id: autoDoc._id,
+        expectedStatus: DatasetDataIndexStageEnum.auto,
+        nextStatus: DatasetDataIndexStageEnum.index,
+        synonymEnabled: false
+      })
+    ).toBe(true);
+    expect(
+      await repo.advanceRunnableWorkItemStage({
+        teamId,
+        datasetId,
+        collectionId,
+        id: autoDoc._id,
+        expectedStatus: DatasetDataIndexStageEnum.auto,
+        nextStatus: DatasetDataIndexStageEnum.index,
+        synonymEnabled: false
+      })
+    ).toBe(false);
+
+    // 标记失败后再用 retryFailedTrainingItems 重试，校验清除 indexError/indexErrorMsg 及重建失败复位。
+    expect(
+      await repo.markRunnableWorkItemFailed({
+        teamId,
+        datasetId,
+        collectionId,
+        id: autoDoc._id,
+        expectedStatus: DatasetDataIndexStageEnum.index,
+        synonymEnabled: false,
+        errorMsg: 'boom'
+      })
+    ).toBe(true);
+    const failedAuto = await repo.findById({ id: autoDoc._id });
+    expect(failedAuto?.indexError).toBe(true);
+    expect(failedAuto?.indexErrorMsg).toBe('boom');
+
+    // 事务异常回滚：回滚 claim / advance / retry。
+    const [rollbackDoc] = await repo.createMany({
+      items: [
+        {
+          teamId,
+          tmbId,
+          datasetId,
+          collectionId,
+          q: 'rollback-check',
+          indexStatus: DatasetDataIndexStageEnum.rebuildIndexPending
+        }
+      ]
+    });
+    await expect(
+      runInTransaction(
+        async (tx) => {
+          await repo.claimRebuildBatchRunning({
+            teamId,
+            datasetId,
+            collectionId,
+            synonymEnabled: false,
+            claims: [
+              {
+                pending: DatasetDataIndexStageEnum.rebuildIndexPending,
+                running: DatasetDataIndexStageEnum.rebuildIndexRunning,
+                ids: [rollbackDoc._id]
+              }
+            ],
+            tx
+          });
+          await repo.advanceRunnableWorkItemStage({
+            teamId,
+            datasetId,
+            collectionId,
+            id: rollbackDoc._id,
+            expectedStatus: DatasetDataIndexStageEnum.rebuildIndexRunning,
+            nextStatus: DatasetDataIndexStageEnum.index,
+            synonymEnabled: false,
+            tx
+          });
+          await repo.retryFailedTrainingItems({
+            teamId,
+            datasetId,
+            collectionId,
+            taskId: autoDoc._id,
+            tx
+          });
+          throw new Error('rollback training state');
+        },
+        { repos: [DatasetDataRepoToken] }
+      )
+    ).rejects.toThrow('rollback training state');
+    expect((await repo.findById({ id: rollbackDoc._id }))?.indexStatus).toBe(
+      DatasetDataIndexStageEnum.rebuildIndexPending
+    );
+    expect((await repo.findById({ id: autoDoc._id }))?.indexError).toBe(true);
+
+    // 正式重试单条失败文档任务与重建失败任务。
+    expect(
+      await repo.retryFailedTrainingItems({
+        teamId,
+        datasetId,
+        collectionId,
+        taskId: autoDoc._id
+      })
+    ).toBe(1);
+    const retriedAuto = await repo.findById({ id: autoDoc._id });
+    expect(retriedAuto?.indexStatus).toBe(DatasetDataIndexStageEnum.index);
+    expect(retriedAuto?.indexError).toBeUndefined();
+    expect(retriedAuto?.indexErrorMsg).toBeUndefined();
+
+    expect(
+      await repo.retryFailedTrainingItems({
+        teamId,
+        datasetId,
+        collectionId,
+        taskId: rebuildFailDoc._id
+      })
+    ).toBe(1);
+    const retriedRebuild = await repo.findById({ id: rebuildFailDoc._id });
+    expect(retriedRebuild?.indexStatus).toBe(DatasetDataIndexStageEnum.rebuildIndexPending);
+    expect(retriedRebuild?.indexError).toBeUndefined();
+    expect(retriedRebuild?.indexErrorMsg).toBeUndefined();
+  });
+
   it('supports bounded listBatchForClearing (including rows without vectors) and scoped deleteByIds', async () => {
     const repo = injectRepo(DatasetDataRepoToken);
     const teamId = createEntityId();
@@ -1944,7 +2404,6 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
         newIndex: { type: DatasetDataIndexTypeEnum.custom, dataId: 'vec-new', text: 'new' }
       })
     ).toBe(0);
-    expect(await repo.removeCustomIndex({ id: spaceDoc._id, vectorId: 'vec-space ' })).toBe(0);
     const spaceImages: string[] = [];
     for await (const img of repo.iterateArchiveImageFilesByCollectionIds({
       teamId,
@@ -1965,21 +2424,48 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
       expect(err).toBeInstanceOf(DbUniqueConflictError);
       expect((err as DbUniqueConflictError).table).toBe(DatasetDataTableName);
     }
-    await expect(
-      obDb
-        .insertInto(DatasetDataIndexTableName)
-        .values({
-          dataset_data_id: spaceDoc._id,
-          seq: 0,
-          team_id: teamId,
-          dataset_id: datasetId,
-          collection_id: colB,
-          index_type: DatasetDataIndexTypeEnum.custom,
-          vector_id: 'dup-child',
-          index_text: 'dup'
-        })
-        .execute()
-    ).rejects.toThrow(/Duplicate entry/i);
+    // 预置父行尚不存在的孤儿索引行，经仓储 createMany 验证子表冲突归因与父行完整回滚。
+    const orphanParentId = createEntityId();
+    await obDb
+      .insertInto(DatasetDataIndexTableName)
+      .values({
+        dataset_data_id: orphanParentId,
+        seq: 0,
+        team_id: teamId,
+        dataset_id: datasetId,
+        collection_id: colB,
+        index_type: DatasetDataIndexTypeEnum.custom,
+        vector_id: 'dup-child-orphan',
+        index_text: 'dup'
+      })
+      .execute();
+    try {
+      await repo.createMany({
+        items: [
+          {
+            _id: orphanParentId,
+            teamId,
+            tmbId,
+            datasetId,
+            collectionId: colB,
+            q: 'orphan-conflict',
+            indexes: [{ type: DatasetDataIndexTypeEnum.custom, dataId: 'vec-orphan', text: 't' }]
+          }
+        ]
+      });
+      expect.unreachable('Expected DbUniqueConflictError for child PRIMARY conflict');
+    } catch (err) {
+      expect(err).toBeInstanceOf(DbUniqueConflictError);
+      const conflict = err as DbUniqueConflictError;
+      expect(conflict.table).toBe(DatasetDataIndexTableName);
+      expect(conflict.constraint).toBe('PRIMARY');
+    } finally {
+      expect(await repo.findById({ id: orphanParentId })).toBeNull();
+      await obDb
+        .deleteFrom(DatasetDataIndexTableName)
+        .where('dataset_data_id', '=', orphanParentId)
+        .execute();
+    }
 
     // Case D2: concurrent single-snapshot read interleaved with updateContentAndIndexes
     const [raceDoc] = await repo.createMany({
@@ -2084,6 +2570,7 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
       chunk_index: i,
       index_status: null,
       index_status_is_null: 0,
+      indexes_is_null: 0,
       index_error: null,
       index_error_msg: null,
       training_index_size: null,
@@ -2109,36 +2596,33 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
     await sql.raw(`ANALYZE TABLE \`${DatasetDataTableName}\``).execute(obDb);
     await sql.raw(`ANALYZE TABLE \`${DatasetDataIndexTableName}\``).execute(obDb);
 
+    const explainCapture = createOceanBaseExplainCapture({
+      executor: obDb,
+      repoToken: DatasetDataRepoToken
+    });
+    const assertExplainCaptured = async (
+      name: string,
+      captured: Awaited<ReturnType<typeof explainCapture.captureNonTx>>,
+      options?: { forbidChildWideColumns?: boolean }
+    ) => {
+      expect(captured.length, `${name} should emit SQL`).toBeGreaterThan(0);
+      if (options?.forbidChildWideColumns) {
+        for (const query of captured) {
+          expect(query.sql, `${name} should not select index_text`).not.toContain('index_text');
+          expect(query.sql, `${name} should not select index_type`).not.toContain('index_type');
+        }
+      }
+      for (const entry of await explainCapture.explainQueries(captured)) {
+        expect(entry.plan, `${name} plan: ${entry.plan}\nsql: ${entry.sql}`).not.toContain(
+          'TABLE FULL SCAN'
+        );
+      }
+    };
     const explainQueries = async (
       name: string,
       run: () => Promise<unknown>,
-      targetExecutor = executor
-    ) => {
-      const spy = vi.spyOn(targetExecutor, 'executeQuery');
-      const captured: CompiledQuery[] = [];
-      try {
-        await run();
-        for (const call of spy.mock.calls) {
-          if (call[0] !== undefined) {
-            captured.push(call[0]);
-          }
-        }
-      } finally {
-        spy.mockRestore();
-      }
-      expect(captured.length, `${name} should emit SQL`).toBeGreaterThan(0);
-      for (const query of captured) {
-        const lower = query.sql.trim().toLowerCase();
-        if (lower.startsWith('insert ')) {
-          continue;
-        }
-        const explainRes = await obDb.executeQuery<Record<string, unknown>>(
-          CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
-        );
-        const planText = JSON.stringify(explainRes.rows);
-        expect(planText, `${name} plan: ${planText}`).not.toContain('TABLE FULL SCAN');
-      }
-    };
+      options?: { forbidChildWideColumns?: boolean }
+    ) => assertExplainCaptured(name, await explainCapture.captureNonTx(run), options);
 
     const [indexedDoc] = await repo.createMany({
       items: [
@@ -2232,25 +2716,24 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
     await explainQueries('existsExactContent', () =>
       repo.existsExactContent({ teamId, datasetId, collectionId: colA, q: 'explain-target' })
     );
-    await explainQueries('listDeletionBatch', () =>
-      repo.listDeletionBatch({ teamId, datasetId, collectionIds: [colA] })
+    await explainQueries(
+      'listDeletionBatch',
+      () => repo.listDeletionBatch({ teamId, datasetId, collectionIds: [colA] }),
+      { forbidChildWideColumns: true }
     );
-    await runInTransaction(
-      async (tx) => {
-        const txExecutor = getOceanBaseExecutor<DatasetDataDatabase>({ tx }).getExecutor();
-        await explainQueries(
-          'listVectorTargets',
-          () =>
-            repo.listVectorTargets({ teamId, datasetIds: [datasetId], collectionIds: [colA], tx }),
-          txExecutor
-        );
-        await explainQueries(
-          'listBatchForClearing',
-          () => repo.listBatchForClearing({ teamId, datasetId, collectionId: colA, limit: 10, tx }),
-          txExecutor
-        );
-      },
-      { repos: [DatasetDataRepoToken] }
+    await assertExplainCaptured(
+      'listVectorTargets',
+      await explainCapture.captureRolledBackTx((tx) =>
+        repo.listVectorTargets({ teamId, datasetIds: [datasetId], collectionIds: [colA], tx })
+      ),
+      { forbidChildWideColumns: true }
+    );
+    await assertExplainCaptured(
+      'listBatchForClearing',
+      await explainCapture.captureRolledBackTx((tx) =>
+        repo.listBatchForClearing({ teamId, datasetId, collectionId: colA, limit: 10, tx })
+      ),
+      { forbidChildWideColumns: true }
     );
     await explainQueries('existsBySynonymVersionNotEqual', () =>
       repo.existsBySynonymVersionNotEqual({ teamId, datasetId, version: 99 })
@@ -2304,16 +2787,11 @@ describe.each(backends)('DatasetDataRepository contract ($name)', (backend) => {
         indexStatus: DatasetDataIndexStageEnum.rebuildIndexPending
       })
     );
-    await runInTransaction(
-      async (tx) => {
-        const txExecutor = getOceanBaseExecutor<DatasetDataDatabase>({ tx }).getExecutor();
-        await explainQueries(
-          'deleteByScope',
-          () => repo.deleteByScope({ scope: { teamId, datasetId, collectionId: colA }, tx }),
-          txExecutor
-        );
-      },
-      { repos: [DatasetDataRepoToken] }
+    await assertExplainCaptured(
+      'deleteByScope',
+      await explainCapture.captureRolledBackTx((tx) =>
+        repo.deleteByScope({ scope: { teamId, datasetId, collectionId: colA }, tx })
+      )
     );
   }, 120_000);
 

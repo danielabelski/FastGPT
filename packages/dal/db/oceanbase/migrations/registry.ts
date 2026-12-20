@@ -476,6 +476,7 @@ export const coreOceanBaseDdlMigrations: readonly OceanBaseDdlMigration[] = [
   \`chunk_index\` DOUBLE NULL DEFAULT 0,
   \`index_status\` VARCHAR(64) NULL,
   \`index_status_is_null\` TINYINT(1) NOT NULL DEFAULT 0,
+  \`indexes_is_null\` TINYINT(1) NOT NULL DEFAULT 0,
   \`index_error\` TINYINT(1) NULL,
   \`index_error_msg\` MEDIUMTEXT NULL,
   \`training_index_size\` DOUBLE NULL,

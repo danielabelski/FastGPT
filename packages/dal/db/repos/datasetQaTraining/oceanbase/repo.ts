@@ -1,5 +1,5 @@
 import { sql, type ExpressionBuilder, type Insertable, type Kysely, type SqlBool } from 'kysely';
-import { createEntityId } from '@fastgpt/global/common/string/entityId';
+import { createEntityId, toUniqueEntityIds } from '@fastgpt/global/common/string/entityId';
 import {
   compareOceanBaseUtf8,
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
@@ -176,18 +176,6 @@ export class OceanBaseDatasetQaTrainingRepository
     return resolved;
   }
 
-  private normalizeUniqueIds(ids: readonly string[]): string[] {
-    const seen = new Set<string>();
-    const result: string[] = [];
-    for (const rawId of ids) {
-      const normalized = this.tryNormalizeId(rawId);
-      if (normalized === null || seen.has(normalized)) continue;
-      seen.add(normalized);
-      result.push(normalized);
-    }
-    return result;
-  }
-
   private expandScopeChunks(scope: ResolvedScope): ResolvedScope[] {
     const fixedParams =
       (scope.id !== undefined ? 1 : 0) +
@@ -342,7 +330,7 @@ export class OceanBaseDatasetQaTrainingRepository
 
     const excludedList =
       excludedCollectionIds && excludedCollectionIds.length > 0
-        ? this.normalizeUniqueIds(excludedCollectionIds)
+        ? toUniqueEntityIds(excludedCollectionIds)
         : [];
     const excludedSet = new Set(excludedList);
 
@@ -443,7 +431,7 @@ export class OceanBaseDatasetQaTrainingRepository
     if (normalizedTeamId === null || normalizedDatasetId === null) {
       return [];
     }
-    const uniqueCollectionIds = this.normalizeUniqueIds(collectionIds);
+    const uniqueCollectionIds = toUniqueEntityIds(collectionIds);
     if (uniqueCollectionIds.length === 0) {
       return [];
     }

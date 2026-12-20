@@ -1,4 +1,5 @@
-import { CompiledQuery, sql } from 'kysely';
+import { sql } from 'kysely';
+import { ZodError } from 'zod';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Model } from 'mongoose';
 import { DbConfigurationError } from '../../../../db/errors';
@@ -21,6 +22,7 @@ import {
   vectorTaskMongoCollection,
   type VectorTaskMongoDoc
 } from '../../../../db/repos/vectorTask/mongo/schema';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import {
   VECTOR_TASK_OCEANBASE_DDL,
   VectorTaskTableName,
@@ -369,6 +371,71 @@ describe.each(
     expect(await countAll()).toBe(taskCount + 2);
   });
 
+  it('strictly rejects malformed and trailing-space IDs with zero writes or deletes', async () => {
+    const writingId = await repo.register(scope);
+    const assertInvalidIdRejected = async (
+      fn: () => Promise<unknown>,
+      mongoError: 'ZodError' | 'BSONError' = 'BSONError'
+    ) => {
+      let caught: unknown;
+      try {
+        await fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, 'Expected invalid EntityId rejection').toBeDefined();
+      if (ctx.dialect === 'oceanbase') {
+        expect(caught).toBeInstanceOf(ZodError);
+      } else if (mongoError === 'ZodError') {
+        expect(caught).toBeInstanceOf(ZodError);
+      } else {
+        expect((caught as Error).name).toBe('BSONError');
+      }
+    };
+
+    for (const badId of [`${writingId} `, 'invalid-id']) {
+      await assertInvalidIdRejected(() => repo.confirmWrite(badId));
+      await assertInvalidIdRejected(
+        () =>
+          runInTransaction(
+            (tx) => repo.publish({ scope, writingId: badId, vectorIds: ['v1'], tx }),
+            {
+              repos: [VectorTaskRepoToken]
+            }
+          ),
+        'ZodError'
+      );
+      await assertInvalidIdRejected(() =>
+        runInTransaction((tx) => repo.publish({ scope, writingId: badId, vectorIds: [], tx }), {
+          repos: [VectorTaskRepoToken]
+        })
+      );
+      await assertInvalidIdRejected(() => repo.claim({ storeKey: scope.storeKey, id: badId }));
+    }
+
+    const beforeConfirm = await readRawById(writingId);
+    expect(beforeConfirm).not.toBeNull();
+    expect(beforeConfirm).not.toHaveProperty('writeCompleted');
+    expect(beforeConfirm).not.toHaveProperty('leaseToken');
+
+    await repo.confirmWrite(writingId);
+    await expire();
+    const claimed = await repo.claim({ storeKey: scope.storeKey, id: writingId });
+    expect(claimed).toHaveLength(1);
+    const claimedTask = claimed[0]!;
+    const claimedExpiryMs = claimedTask.expiredTime.getTime();
+
+    for (const badId of [`${claimedTask._id} `, 'invalid-id']) {
+      await assertInvalidIdRejected(() => repo.renew([{ ...claimedTask, _id: badId }], true));
+      await assertInvalidIdRejected(() => repo.complete([{ ...claimedTask, _id: badId }]));
+    }
+
+    const afterRejectedLeaseOps = await readRawById(writingId);
+    expect(afterRejectedLeaseOps).not.toBeNull();
+    expect(afterRejectedLeaseOps?.leaseToken).toBe(claimedTask.leaseToken);
+    expect(afterRejectedLeaseOps?.expiredTime.getTime()).toBe(claimedExpiryMs);
+  });
+
   it('uses declared OceanBase indexes across vectorTask queries (EXPLAIN)', async () => {
     if (ctx.dialect !== 'oceanbase') {
       return;
@@ -392,63 +459,46 @@ describe.each(
     await expire();
     await sql.raw(`ANALYZE TABLE \`${VectorTaskTableName}\``).execute(db);
 
-    const explainRun = async (run: () => Promise<unknown>, targetExecutor = db.getExecutor()) => {
-      const spy = vi.spyOn(targetExecutor, 'executeQuery');
-      const captured: CompiledQuery[] = [];
-      try {
-        await run();
-        for (const call of spy.mock.calls) {
-          if (call[0] !== undefined) {
-            captured.push(call[0]);
-          }
-        }
-      } finally {
-        spy.mockRestore();
-      }
+    const explainCapture = createOceanBaseExplainCapture({
+      executor: db,
+      repoToken: VectorTaskRepoToken
+    });
+    const assertPlans = async (
+      captured: Awaited<ReturnType<typeof explainCapture.captureNonTx>>
+    ) => {
       expect(captured.length).toBeGreaterThan(0);
-      for (const query of captured) {
-        const trimmed = query.sql.trim().toLowerCase();
-        if (trimmed.startsWith('select ') && trimmed.includes('utc_timestamp')) {
-          continue;
-        }
-        if (trimmed.startsWith('insert ')) {
-          continue;
-        }
-        const explainRes = await db.executeQuery<Record<string, unknown>>(
-          CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
-        );
-        expect(JSON.stringify(explainRes.rows)).not.toContain('TABLE FULL SCAN');
+      const filtered = captured.filter(
+        (query) =>
+          !(
+            query.sql.trim().toLowerCase().startsWith('select ') && /utc_timestamp/i.test(query.sql)
+          )
+      );
+      for (const entry of await explainCapture.explainQueries(filtered)) {
+        expect(entry.plan, entry.sql).not.toContain('TABLE FULL SCAN');
       }
     };
 
-    await explainRun(() => repo.hasPublisher(scope));
-    await explainRun(() => repo.confirmWrite(targetWritingId));
-    await runInTransaction(
-      async (tx) => {
-        const txExecutor = getOceanBaseExecutor<VectorTaskDatabase>({ tx }).getExecutor();
-        await explainRun(() => repo.claim({ storeKey: scope.storeKey, tx }), txExecutor);
-      },
-      { repos: [VectorTaskRepoToken] }
+    await assertPlans(await explainCapture.captureNonTx(() => repo.hasPublisher(scope)));
+    await assertPlans(await explainCapture.captureNonTx(() => repo.confirmWrite(targetWritingId)));
+    await assertPlans(
+      await explainCapture.captureRolledBackTx((tx) => repo.claim({ storeKey: scope.storeKey, tx }))
     );
     await db
       .updateTable(VectorTaskTableName)
       .set({ lease_token: null, expired_time: new Date(Date.now() + 60_000) })
       .where('_id', '=', targetWritingId)
       .execute();
-    await runInTransaction(
-      async (tx) => {
-        const txExecutor = getOceanBaseExecutor<VectorTaskDatabase>({ tx }).getExecutor();
-        await explainRun(
-          () => repo.publish({ scope, writingId: targetWritingId, vectorIds: ['v1'], tx }),
-          txExecutor
-        );
-      },
-      { repos: [VectorTaskRepoToken] }
+    await assertPlans(
+      await explainCapture.captureRolledBackTx((tx) =>
+        repo.publish({ scope, writingId: targetWritingId, vectorIds: ['v1'], tx })
+      )
     );
+    // captureRolledBackTx 回滚了 publish，重新过期后按 ID 领取以校验 renew / complete 执行计划。
+    await expire();
     const claimed = await repo.claim({ storeKey: scope.storeKey, id: targetWritingId });
     expect(claimed).toHaveLength(1);
-    await explainRun(() => repo.renew(claimed));
-    await explainRun(() => repo.complete(claimed));
+    await assertPlans(await explainCapture.captureNonTx(() => repo.renew(claimed)));
+    await assertPlans(await explainCapture.captureNonTx(() => repo.complete(claimed)));
     expect(noiseRows.length).toBe(200);
   }, 60_000);
 });

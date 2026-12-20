@@ -7,7 +7,12 @@ import {
   type Updateable
 } from 'kysely';
 import z from 'zod';
-import { createEntityId, EntityIdSchema } from '@fastgpt/global/common/string/entityId';
+import {
+  createEntityId,
+  EntityIdSchema,
+  EntityIdStringSchema,
+  toUniqueEntityIds
+} from '@fastgpt/global/common/string/entityId';
 import {
   DatasetDataIndexStageEnum,
   DatasetDataIndexStatusEnum
@@ -273,23 +278,22 @@ const CHILD_SELECT_COLUMNS = [
   `${DatasetDataIndexTableName}.index_text`
 ] as const;
 
+const CHILD_VECTOR_SELECT_COLUMNS = [
+  `${DatasetDataIndexTableName}.dataset_data_id`,
+  `${DatasetDataIndexTableName}.seq`,
+  `${DatasetDataIndexTableName}.vector_id`
+] as const;
+
 const LOCK_PARENT_COLUMNS = [
   '_id',
   'team_id',
   'dataset_id',
   'collection_id',
-  'q',
-  'a',
   'update_time',
   'update_time_is_null',
+  'indexes_is_null',
   'index_status',
-  'index_status_is_null',
-  'index_error',
-  'index_error_msg',
-  'draft_indexes',
-  'training_index_size',
-  'synonym_version',
-  'synonym_rebuilding_version'
+  'index_error'
 ] as const;
 
 type ChildItemRow = {
@@ -298,6 +302,12 @@ type ChildItemRow = {
   index_type: string | null;
   vector_id: string | null;
   index_text: string | null;
+};
+
+type ChildVectorRow = {
+  dataset_data_id: string | null;
+  seq: number | null;
+  vector_id: string | null;
 };
 
 type JoinedIndexEntry = {
@@ -505,6 +515,29 @@ const groupParentAndChildren = <TParent extends { _id: string }>(
   return groups;
 };
 
+const groupParentAndVectorIds = <TParent extends { _id: string }>(
+  rows: readonly (TParent & ChildVectorRow)[]
+): Array<{ parent: TParent; vectorIds: string[] }> => {
+  const groups: Array<{ parent: TParent; vectorIds: string[] }> = [];
+  const byId = new Map<string, { parent: TParent; vectorIds: string[] }>();
+  for (const row of rows) {
+    let entry = byId.get(row._id);
+    if (entry === undefined) {
+      entry = { parent: row, vectorIds: [] };
+      byId.set(row._id, entry);
+      groups.push(entry);
+    }
+    if (
+      row.dataset_data_id !== null &&
+      row.vector_id !== null &&
+      VALID_VECTOR_ID_RE.test(row.vector_id)
+    ) {
+      entry.vectorIds.push(row.vector_id);
+    }
+  }
+  return groups;
+};
+
 const runnableStatusList = (synonymEnabled: boolean): readonly string[] =>
   synonymEnabled ? RUNNABLE_STATUSES_WITH_SYNONYM : RUNNABLE_STATUSES_WITHOUT_SYNONYM;
 
@@ -609,18 +642,6 @@ export class OceanBaseDatasetDataRepository
       readSchema: DatasetDataReadSchema,
       runtime
     });
-  }
-
-  private normalizeUniqueIds(ids: readonly string[]): string[] {
-    const seen = new Set<string>();
-    const result: string[] = [];
-    for (const rawId of ids) {
-      const normalized = this.tryNormalizeId(rawId);
-      if (normalized === null || seen.has(normalized)) continue;
-      seen.add(normalized);
-      result.push(normalized);
-    }
-    return result;
   }
 
   private buildChildRows({
@@ -896,8 +917,8 @@ export class OceanBaseDatasetDataRepository
   } & DbReadOptions): Promise<DatasetDataRecallItemDTO[]> {
     const executor = this.readDb({ tx, useReadReplica });
     const normalizedTeamId = this.tryNormalizeId(teamId);
-    const uniqueDatasetIds = this.normalizeUniqueIds(datasetIds);
-    const uniqueCollectionIds = this.normalizeUniqueIds(collectionIds);
+    const uniqueDatasetIds = toUniqueEntityIds(datasetIds);
+    const uniqueCollectionIds = toUniqueEntityIds(collectionIds);
     const uniqueVectorIds = dedupeNonEmptyStrings(vectorIds);
 
     if (
@@ -1015,8 +1036,8 @@ export class OceanBaseDatasetDataRepository
     collectionIds: readonly string[];
   } & DbReadOptions): Promise<DatasetDataQuoteItemDTO[]> {
     const executor = this.readDb({ tx, useReadReplica });
-    const uniqueIds = this.normalizeUniqueIds(ids);
-    const uniqueCollectionIds = this.normalizeUniqueIds(collectionIds);
+    const uniqueIds = toUniqueEntityIds(ids);
+    const uniqueCollectionIds = toUniqueEntityIds(collectionIds);
     if (uniqueIds.length === 0 || uniqueCollectionIds.length === 0) {
       return [];
     }
@@ -1396,8 +1417,8 @@ export class OceanBaseDatasetDataRepository
   } & DbReadOptions): Promise<DatasetDataSynonymSnapshotDTO[]> {
     const executor = this.readDb({ tx, useReadReplica });
     const normalizedTeamId = this.tryNormalizeId(teamId);
-    const uniqueDatasetIds = this.normalizeUniqueIds(datasetIds);
-    const uniqueIds = this.normalizeUniqueIds(ids);
+    const uniqueDatasetIds = toUniqueEntityIds(datasetIds);
+    const uniqueIds = toUniqueEntityIds(ids);
     if (normalizedTeamId === null || uniqueDatasetIds.length === 0 || uniqueIds.length === 0) {
       return [];
     }
@@ -1463,7 +1484,7 @@ export class OceanBaseDatasetDataRepository
     const executor = this.readDb({ tx, useReadReplica });
     const normalizedTeamId = this.tryNormalizeId(teamId);
     const normalizedDatasetId = this.tryNormalizeId(datasetId);
-    const uniqueCollectionIds = this.normalizeUniqueIds(collectionIds).sort(compareOceanBaseUtf8);
+    const uniqueCollectionIds = toUniqueEntityIds(collectionIds).sort(compareOceanBaseUtf8);
     if (
       normalizedTeamId === null ||
       normalizedDatasetId === null ||
@@ -1683,14 +1704,12 @@ export class OceanBaseDatasetDataRepository
   } {
     const excludedList =
       excludedCollectionIds && excludedCollectionIds.length > 0
-        ? this.normalizeUniqueIds(excludedCollectionIds)
+        ? toUniqueEntityIds(excludedCollectionIds)
         : [];
     const excludedSet = new Set(excludedList);
 
     if (collectionIds !== undefined) {
-      const normalized = this.normalizeUniqueIds(collectionIds).filter(
-        (id) => !excludedSet.has(id)
-      );
+      const normalized = toUniqueEntityIds(collectionIds).filter((id) => !excludedSet.has(id));
       return normalized.length === 0 ? { empty: true } : { empty: false, includedIds: normalized };
     }
 
@@ -1998,9 +2017,10 @@ export class OceanBaseDatasetDataRepository
   }: Parameters<DatasetDataRepository['listReferencedVectorIds']>[0]): Promise<string[]> {
     const executor = this.readDb({ useReadReplica: false });
     if (vectorIds.length === 0) return [];
-    const normalizedTeamId = this.normalizeId(teamId);
-    const normalizedDatasetId = this.normalizeId(datasetId);
-    const normalizedCollectionId = this.normalizeId(collectionId);
+    // 对齐 Mongo this.oid(...)：拒绝非法 ID 与 PAD SPACE 尾空格。
+    const normalizedTeamId = EntityIdStringSchema.parse(teamId);
+    const normalizedDatasetId = EntityIdStringSchema.parse(datasetId);
+    const normalizedCollectionId = EntityIdStringSchema.parse(collectionId);
     const exactVectorIdSet = new Set(vectorIds);
     const seenDocIds = new Set<string>();
     const results: string[] = [];
@@ -2061,22 +2081,20 @@ export class OceanBaseDatasetDataRepository
     tx
   }: Parameters<DatasetDataRepository['listDeletionBatch']>[0]) {
     const executor = this.readDb({ tx, useReadReplica: false });
-    const normalizedTeamId = this.normalizeId(teamId);
-    const normalizedDatasetId = this.normalizeId(datasetId);
+    // 对齐 Mongo this.oid(...)：拒绝非法 ID 与 PAD SPACE 尾空格。
+    const normalizedTeamId = EntityIdStringSchema.parse(teamId);
+    const normalizedDatasetId = EntityIdStringSchema.parse(datasetId);
     const all = collectionIds === 'all';
     const colChunks = all
       ? [undefined]
-      : this.chunkBatch(
-          this.normalizeUniqueIds(collectionIds),
-          DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE
-        );
+      : this.chunkBatch(toUniqueEntityIds(collectionIds), DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE);
     if (!all && colChunks.length === 0) {
       return [];
     }
 
     const collected: Array<{
       parent: { _id: string; collection_id: string; image_id: string | null };
-      indexes: JoinedIndexEntry[];
+      vectorIds: string[];
     }> = [];
 
     for (const colChunk of colChunks) {
@@ -2103,18 +2121,18 @@ export class OceanBaseDatasetDataRepository
           `${DatasetDataIndexTableName}.dataset_data_id`,
           'p._id'
         )
-        .select(['p._id', 'p.collection_id', 'p.image_id', ...CHILD_SELECT_COLUMNS])
+        .select(['p._id', 'p.collection_id', 'p.image_id', ...CHILD_VECTOR_SELECT_COLUMNS])
         .orderBy(all ? 'p.collection_id' : 'p._id', 'asc')
         .orderBy('p._id', 'asc')
         .orderBy(`${DatasetDataIndexTableName}.seq`, 'asc')
         .execute()) as Array<
-        { _id: string; collection_id: string; image_id: string | null } & ChildItemRow
+        { _id: string; collection_id: string; image_id: string | null } & ChildVectorRow
       >;
 
-      collected.push(...groupParentAndChildren(rows));
+      collected.push(...groupParentAndVectorIds(rows));
     }
 
-    return collected.map(({ parent, indexes }) => {
+    return collected.map(({ parent, vectorIds }) => {
       try {
         return {
           ...this.parseRow(
@@ -2126,7 +2144,7 @@ export class OceanBaseDatasetDataRepository
             DatasetDataDeletionReadSchema
           ),
           datasetId,
-          vectorIds: readVectorIdsFromEntries(indexes)
+          vectorIds
         };
       } catch (error) {
         if (!(error instanceof DbRecordCorruptedError)) throw error;
@@ -2142,9 +2160,10 @@ export class OceanBaseDatasetDataRepository
     tx
   }: Parameters<DatasetDataRepository['deleteBatch']>[0]): Promise<number> {
     const writeTx = this.prepareWriteTx(tx);
-    const normalizedTeamId = this.normalizeId(teamId);
-    const normalizedDatasetId = this.normalizeId(datasetId);
-    const validIds = this.normalizeUniqueIds(ids);
+    // 对齐 Mongo this.oid(...)：先于 validIds 空数组早退严格校验，防止尾空格误删。
+    const normalizedTeamId = EntityIdStringSchema.parse(teamId);
+    const normalizedDatasetId = EntityIdStringSchema.parse(datasetId);
+    const validIds = toUniqueEntityIds(ids);
     if (validIds.length === 0) return 0;
 
     return writeTx.run(async (exec) => {
@@ -2178,13 +2197,16 @@ export class OceanBaseDatasetDataRepository
     tx
   }: Parameters<DatasetDataRepository['listVectorTargets']>[0]) {
     const executor = this.readDb({ tx });
-    const normalizedTeamId = this.normalizeId(teamId);
-    const normalizedDatasetIds = datasetIds.map((id) => this.normalizeId(id));
-    if (normalizedDatasetIds.length === 0) return [];
+    // 对齐 Mongo this.oid(...)：先于空数组早退严格校验所有必填 ID、数组元素与游标。
+    const normalizedTeamId = EntityIdStringSchema.parse(teamId);
+    const normalizedDatasetIds = datasetIds.map((id) => EntityIdStringSchema.parse(id));
     const normalizedCollectionIds =
-      collectionIds !== undefined ? collectionIds.map((id) => this.normalizeId(id)) : undefined;
+      collectionIds !== undefined
+        ? collectionIds.map((id) => EntityIdStringSchema.parse(id))
+        : undefined;
+    const normalizedAfterId = afterId ? EntityIdStringSchema.parse(afterId) : undefined;
+    if (normalizedDatasetIds.length === 0) return [];
     if (normalizedCollectionIds !== undefined && normalizedCollectionIds.length === 0) return [];
-    const normalizedAfterId = afterId ? this.normalizeId(afterId) : undefined;
 
     const byId = new Map<
       string,
@@ -2248,20 +2270,20 @@ export class OceanBaseDatasetDataRepository
             `${DatasetDataIndexTableName}.dataset_data_id`,
             'p._id'
           )
-          .select(['p._id', 'p.dataset_id', 'p.collection_id', ...CHILD_SELECT_COLUMNS])
+          .select(['p._id', 'p.dataset_id', 'p.collection_id', ...CHILD_VECTOR_SELECT_COLUMNS])
           .orderBy('p._id', 'asc')
           .orderBy(`${DatasetDataIndexTableName}.seq`, 'asc')
           .execute()) as Array<
-          { _id: string; dataset_id: string; collection_id: string } & ChildItemRow
+          { _id: string; dataset_id: string; collection_id: string } & ChildVectorRow
         >;
 
-        for (const group of groupParentAndChildren(rows)) {
+        for (const group of groupParentAndVectorIds(rows)) {
           if (byId.has(group.parent._id)) continue;
           byId.set(group.parent._id, {
             _id: group.parent._id,
             datasetId: group.parent.dataset_id,
             collectionId: group.parent.collection_id,
-            vectorIds: readVectorIdsFromEntries(group.indexes)
+            vectorIds: group.vectorIds
           });
         }
       }
@@ -2305,14 +2327,14 @@ export class OceanBaseDatasetDataRepository
           .as('p')
       )
       .leftJoin(DatasetDataIndexTableName, `${DatasetDataIndexTableName}.dataset_data_id`, 'p._id')
-      .select(['p._id', ...CHILD_SELECT_COLUMNS])
+      .select(['p._id', ...CHILD_VECTOR_SELECT_COLUMNS])
       .orderBy('p._id', 'asc')
       .orderBy(`${DatasetDataIndexTableName}.seq`, 'asc')
-      .execute()) as Array<{ _id: string } & ChildItemRow>;
+      .execute()) as Array<{ _id: string } & ChildVectorRow>;
 
-    return groupParentAndChildren(rows).map(({ parent, indexes }) => ({
+    return groupParentAndVectorIds(rows).map(({ parent, vectorIds }) => ({
       _id: parent._id,
-      vectorIds: readVectorIdsFromEntries(indexes)
+      vectorIds
     }));
   }
 
@@ -2439,7 +2461,7 @@ export class OceanBaseDatasetDataRepository
     const executor = this.readDb({ tx, useReadReplica });
     const normalizedTeamId = this.tryNormalizeId(teamId);
     const normalizedDatasetId = this.tryNormalizeId(datasetId);
-    const uniqueCollectionIds = this.normalizeUniqueIds(collectionIds);
+    const uniqueCollectionIds = toUniqueEntityIds(collectionIds);
     if (
       normalizedTeamId === null ||
       normalizedDatasetId === null ||
@@ -2486,7 +2508,7 @@ export class OceanBaseDatasetDataRepository
     const executor = this.readDb({ tx, useReadReplica });
     const normalizedTeamId = this.tryNormalizeId(teamId);
     const normalizedDatasetId = this.tryNormalizeId(datasetId);
-    const uniqueCollectionIds = this.normalizeUniqueIds(collectionIds);
+    const uniqueCollectionIds = toUniqueEntityIds(collectionIds);
     if (
       normalizedTeamId === null ||
       normalizedDatasetId === null ||
@@ -2617,7 +2639,7 @@ export class OceanBaseDatasetDataRepository
 
     const excludedList =
       excludedCollectionIds && excludedCollectionIds.length > 0
-        ? this.normalizeUniqueIds(excludedCollectionIds)
+        ? toUniqueEntityIds(excludedCollectionIds)
         : [];
     const excludedSet = new Set(excludedList);
     let effectiveCollectionIds = collectionScope;
@@ -2768,7 +2790,7 @@ export class OceanBaseDatasetDataRepository
     const executor = this.readDb({ tx, useReadReplica });
     const normalizedTeamId = this.tryNormalizeId(teamId);
     const normalizedDatasetId = this.tryNormalizeId(datasetId);
-    const uniqueCollectionIds = this.normalizeUniqueIds(collectionIds);
+    const uniqueCollectionIds = toUniqueEntityIds(collectionIds);
     if (
       normalizedTeamId === null ||
       normalizedDatasetId === null ||
@@ -2987,7 +3009,7 @@ export class OceanBaseDatasetDataRepository
       .map((claim) => ({
         pending: claim.pending,
         running: claim.running,
-        ids: this.normalizeUniqueIds(claim.ids)
+        ids: toUniqueEntityIds(claim.ids)
       }))
       .filter((claim) => claim.ids.length > 0);
     if (resolvedClaims.length === 0) {
@@ -2997,6 +3019,7 @@ export class OceanBaseDatasetDataRepository
     const runnableStatuses = runnableStatusList(synonymEnabled);
     for (const claim of resolvedClaims) {
       for (const idChunk of this.chunkBatch(claim.ids, DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE)) {
+        // 1:1 对齐 Mongo bulkWrite：显式 indexStatus: claim.pending 覆盖可运行集合条件；回读 SELECT 保留 runnableStatuses 过滤。
         await executor
           .updateTable(DatasetDataTableName)
           .set({ index_status: claim.running, index_status_is_null: 0 })
@@ -3004,7 +3027,6 @@ export class OceanBaseDatasetDataRepository
           .where('dataset_id', '=', normalizedDatasetId)
           .where('collection_id', '=', normalizedCollectionId)
           .where('_id', 'in', idChunk)
-          .where(exactStatusInSql('index_status', runnableStatuses))
           .where(exactEqSql('index_status', claim.pending))
           .where(notErrorSql('index_error'))
           .executeTakeFirst();
@@ -3352,7 +3374,7 @@ export class OceanBaseDatasetDataRepository
     id,
     expectedStatus,
     nextStatus,
-    synonymEnabled,
+    synonymEnabled: _synonymEnabled,
     tx
   }: {
     teamId: string;
@@ -3377,6 +3399,7 @@ export class OceanBaseDatasetDataRepository
       return false;
     }
 
+    // 1:1 对齐 Mongo updateOne：显式 indexStatus: expectedStatus 覆盖 buildRunnableIndexMatch 集合条件。
     const res = await executor
       .updateTable(DatasetDataTableName)
       .set({ index_status: nextStatus, index_status_is_null: 0 })
@@ -3384,7 +3407,6 @@ export class OceanBaseDatasetDataRepository
       .where('dataset_id', '=', normalizedDatasetId)
       .where('collection_id', '=', normalizedCollectionId)
       .where('_id', '=', normalizedId)
-      .where(exactStatusInSql('index_status', runnableStatusList(synonymEnabled)))
       .where(exactEqSql('index_status', expectedStatus))
       .where(notErrorSql('index_error'))
       .executeTakeFirst();
@@ -3410,7 +3432,7 @@ export class OceanBaseDatasetDataRepository
     const writeTx = this.prepareWriteTx(tx);
     const normalizedTeamId = this.tryNormalizeId(teamId);
     const normalizedDatasetId = this.tryNormalizeId(datasetId);
-    const uniqueCollectionIds = this.normalizeUniqueIds(collectionIds);
+    const uniqueCollectionIds = toUniqueEntityIds(collectionIds);
     if (
       normalizedTeamId === null ||
       normalizedDatasetId === null ||
@@ -3717,6 +3739,8 @@ export class OceanBaseDatasetDataRepository
       const updateTime = parsed.updateTime ?? now;
       const q = parsed.q ?? '';
       const chunkIndex = parsed.chunkIndex ?? 0;
+      // 仅新建路径对齐 Mongo Schema 默认空数组；历史行 history IS NULL 读回语义仍为 undefined。
+      const history = parsed.history ?? [];
 
       parentRows.push({
         _id: id,
@@ -3730,8 +3754,8 @@ export class OceanBaseDatasetDataRepository
         image_desc_map:
           parsed.imageDescMap !== undefined ? JSON.stringify(parsed.imageDescMap) : null,
         metadata: parsed.metadata !== undefined ? JSON.stringify(parsed.metadata) : null,
-        history: parsed.history !== undefined ? JSON.stringify(parsed.history) : null,
-        oldest_history_time: computeOldestHistoryTime(parsed.history),
+        history: JSON.stringify(history),
+        oldest_history_time: computeOldestHistoryTime(history),
         draft_indexes:
           parsed.draftIndexes !== undefined ? JSON.stringify(parsed.draftIndexes) : null,
         create_time: createTime,
@@ -3740,6 +3764,7 @@ export class OceanBaseDatasetDataRepository
         chunk_index: chunkIndex,
         index_status: parsed.indexStatus ?? null,
         index_status_is_null: 0,
+        indexes_is_null: 0,
         index_error: parsed.indexError !== undefined ? (parsed.indexError ? 1 : 0) : null,
         index_error_msg: parsed.indexErrorMsg ?? null,
         training_index_size: parsed.trainingIndexSize ?? null,
@@ -3764,7 +3789,7 @@ export class OceanBaseDatasetDataRepository
         imageId: parsed.imageId,
         imageDescMap: parsed.imageDescMap,
         metadata: parsed.metadata,
-        history: parsed.history,
+        history,
         indexes,
         draftIndexes: parsed.draftIndexes,
         createTime,
@@ -3877,6 +3902,7 @@ export class OceanBaseDatasetDataRepository
         draft_indexes: null,
         index_status: null,
         index_status_is_null: 0,
+        indexes_is_null: 0,
         index_error: null,
         training_index_size: null,
         index_error_msg: null,
@@ -3959,6 +3985,7 @@ export class OceanBaseDatasetDataRepository
       const updatePayload: Updateable<DatasetDataDatabase['dataset_datas']> = {
         index_status: null,
         index_status_is_null: 0,
+        indexes_is_null: 0,
         index_error: null,
         training_index_size: null,
         index_error_msg: null,
@@ -4080,6 +4107,7 @@ export class OceanBaseDatasetDataRepository
           draft_indexes: null,
           index_status: null,
           index_status_is_null: 0,
+          indexes_is_null: 0,
           index_error: null,
           training_index_size: null,
           index_error_msg: null,
@@ -4241,7 +4269,7 @@ export class OceanBaseDatasetDataRepository
       });
       await exec
         .updateTable(DatasetDataTableName)
-        .set({ update_time: updateTime ?? new Date(), update_time_is_null: 0 })
+        .set({ update_time: updateTime ?? new Date(), update_time_is_null: 0, indexes_is_null: 0 })
         .where('_id', '=', normalizedId)
         .executeTakeFirst();
       return 1;
@@ -4266,32 +4294,44 @@ export class OceanBaseDatasetDataRepository
       const locked = await this.lockParentAndIndexes(exec, normalizedId);
       if (locked === null) return 0;
       const { parent, indexes: existingIndexes } = locked;
-
-      const remaining = existingIndexes.filter((row) => row.vector_id !== vectorId);
-      if (remaining.length === existingIndexes.length) {
+      // 对齐 Mongo indexes: { $type: 'array' } 守卫：历史 null 脏行不改时间并返回 0。
+      if (parent.indexes_is_null === 1) {
         return 0;
       }
 
-      await this.replaceChildIndexes({
-        executor: exec,
-        activeTx,
-        parentId: normalizedId,
-        teamId: parent.team_id,
-        datasetId: parent.dataset_id,
-        collectionId: parent.collection_id,
-        existing: existingIndexes,
-        next: remaining.map((row) => ({
-          type: row.index_type,
-          dataId: row.vector_id,
-          text: row.index_text
-        }))
-      });
-      await exec
-        .updateTable(DatasetDataTableName)
-        .set({ update_time: updateTime ?? new Date(), update_time_is_null: 0 })
-        .where('_id', '=', normalizedId)
-        .executeTakeFirst();
-      return 1;
+      const nextUpdateTime = updateTime ?? new Date();
+      const remaining = existingIndexes.filter((row) => row.vector_id !== vectorId);
+      const indexesChanged = remaining.length !== existingIndexes.length;
+      const timeChanged =
+        parent.update_time_is_null === 1 ||
+        parent.update_time === null ||
+        parent.update_time.getTime() !== nextUpdateTime.getTime();
+
+      if (indexesChanged) {
+        await this.replaceChildIndexes({
+          executor: exec,
+          activeTx,
+          parentId: normalizedId,
+          teamId: parent.team_id,
+          datasetId: parent.dataset_id,
+          collectionId: parent.collection_id,
+          existing: existingIndexes,
+          next: remaining.map((row) => ({
+            type: row.index_type,
+            dataId: row.vector_id,
+            text: row.index_text
+          }))
+        });
+      }
+      if (timeChanged) {
+        await exec
+          .updateTable(DatasetDataTableName)
+          .set({ update_time: nextUpdateTime, update_time_is_null: 0 })
+          .where('_id', '=', normalizedId)
+          .executeTakeFirst();
+      }
+      // 对齐 Mongo $pull + $set 的 modifiedCount：数组有效时，即使未命中向量，只要更新时间变化仍返回 1。
+      return indexesChanged || timeChanged ? 1 : 0;
     });
   }
 
@@ -4330,7 +4370,7 @@ export class OceanBaseDatasetDataRepository
     const normalizedTeamId = this.tryNormalizeId(teamId);
     const normalizedDatasetId = this.tryNormalizeId(datasetId);
     const normalizedCollectionId = this.tryNormalizeId(collectionId);
-    const validIds = this.normalizeUniqueIds(ids);
+    const validIds = toUniqueEntityIds(ids);
     if (
       normalizedTeamId === null ||
       normalizedDatasetId === null ||

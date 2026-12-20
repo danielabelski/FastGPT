@@ -1,7 +1,7 @@
-import { CompiledQuery, sql } from 'kysely';
+import { sql } from 'kysely';
 import { Types, type Model } from 'mongoose';
 import { ZodError } from 'zod';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import { injectRepo } from '@fastgpt/dal/db/container';
@@ -20,6 +20,7 @@ import {
   datasetQaTrainingMongoCollection,
   type DatasetQaTrainingMongoDoc
 } from '../../../../db/repos/datasetQaTraining/mongo/schema';
+import { createOceanBaseExplainCapture } from '../oceanbaseExplainTestHelpers';
 import {
   DATASET_QA_TRAINING_OCEANBASE_DDL,
   DatasetQaTrainingTableName,
@@ -710,39 +711,24 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
     const target = created[created.length - 1]!;
     await sql.raw(`ANALYZE TABLE \`${DatasetQaTrainingTableName}\``).execute(obDb);
 
-    const explainQueries = async (
-      run: () => Promise<unknown>,
-      targetExecutor = obDb.getExecutor()
-    ) => {
-      const spy = vi.spyOn(targetExecutor, 'executeQuery');
-      const captured: CompiledQuery[] = [];
-      try {
-        await run();
-        for (const call of spy.mock.calls) {
-          if (call[0] !== undefined) {
-            captured.push(call[0]);
-          }
-        }
-      } finally {
-        spy.mockRestore();
-      }
+    const explainCapture = createOceanBaseExplainCapture({
+      executor: obDb,
+      repoToken: DatasetQaTrainingRepoToken
+    });
+    const assertNoFullScan = async (run: () => Promise<unknown>) => {
+      const captured = await explainCapture.captureNonTx(run);
       expect(captured.length).toBeGreaterThan(0);
-      const plans: string[] = [];
-      for (const query of captured) {
-        const res = await obDb.executeQuery<Record<string, unknown>>(
-          CompiledQuery.raw(`EXPLAIN ${query.sql}`, [...query.parameters])
-        );
-        const text = JSON.stringify(res.rows);
-        expect(text).not.toContain('TABLE FULL SCAN');
-        plans.push(text);
+      const plans = await explainCapture.explainQueries(captured);
+      for (const entry of plans) {
+        expect(entry.plan, entry.sql).not.toContain('TABLE FULL SCAN');
       }
       return plans;
     };
 
-    await explainQueries(() =>
+    await assertNoFullScan(() =>
       repo.findById({ id: target._id, scope: { teamId, datasetId, collectionId } })
     );
-    await explainQueries(() =>
+    await assertNoFullScan(() =>
       repo.findOneEditable({
         teamId,
         datasetId,
@@ -751,7 +737,7 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
         includeActive: true
       })
     );
-    await explainQueries(() =>
+    await assertNoFullScan(() =>
       repo.list({
         teamId,
         datasetId,
@@ -761,27 +747,28 @@ describe.each(backends)('DatasetQaTrainingRepository contract ($name)', (backend
         limit: 20
       })
     );
-    await explainQueries(() => repo.exists({ teamId, datasetId, collectionId, status: 'active' }));
-    await explainQueries(() => repo.count({ teamId, datasetId, collectionId, status: 'active' }));
-    await explainQueries(() =>
+    await assertNoFullScan(() =>
+      repo.exists({ teamId, datasetId, collectionId, status: 'active' })
+    );
+    await assertNoFullScan(() => repo.count({ teamId, datasetId, collectionId, status: 'active' }));
+    await assertNoFullScan(() =>
       repo.countByCollections({ teamId, datasetId, collectionIds: [collectionId] })
     );
-    await explainQueries(() =>
+    await assertNoFullScan(() =>
       repo.markFailed({ teamId, datasetId, collectionId, id: target._id, errorMsg: 'x' })
     );
-    await explainQueries(() =>
+    await assertNoFullScan(() =>
       repo.retryMany({ teamId, datasetId, collectionId, taskId: target._id, includeActive: true })
     );
-    await explainQueries(() => repo.deleteOne({ id: target._id, teamId, datasetId, collectionId }));
-    await runInTransaction(
-      async (tx) => {
-        const txExecutor = getOceanBaseExecutor<DatasetQaTrainingDatabase>({ tx }).getExecutor();
-        await explainQueries(
-          () => repo.deleteMany({ teamId, datasetId, collectionId, tx }),
-          txExecutor
-        );
-      },
-      { repos: [DatasetQaTrainingRepoToken] }
+    await assertNoFullScan(() =>
+      repo.deleteOne({ id: target._id, teamId, datasetId, collectionId })
     );
+    const deleteManyCaptured = await explainCapture.captureRolledBackTx((tx) =>
+      repo.deleteMany({ teamId, datasetId, collectionId, tx })
+    );
+    expect(deleteManyCaptured.length).toBeGreaterThan(0);
+    for (const entry of await explainCapture.explainQueries(deleteManyCaptured)) {
+      expect(entry.plan, entry.sql).not.toContain('TABLE FULL SCAN');
+    }
   }, 60_000);
 });

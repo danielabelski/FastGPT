@@ -1,5 +1,5 @@
 import { sql, type ExpressionBuilder, type Insertable, type SqlBool } from 'kysely';
-import { createEntityId } from '@fastgpt/global/common/string/entityId';
+import { createEntityId, EntityIdStringSchema } from '@fastgpt/global/common/string/entityId';
 import { DbConfigurationError } from '../../../errors';
 import {
   DEFAULT_OCEANBASE_INSERT_CHUNK_SIZE,
@@ -107,7 +107,7 @@ export class OceanBaseVectorTaskRepository
     return chunks.map((ids, index) =>
       VectorTaskSchema.parse({
         ...filterScope,
-        _id: index === 0 && writingId ? this.normalizeId(writingId) : createEntityId(),
+        _id: index === 0 && writingId ? EntityIdStringSchema.parse(writingId) : createEntityId(),
         type: 'deleting',
         vectorIds: ids,
         expiredTime: new Date(0)
@@ -136,7 +136,8 @@ export class OceanBaseVectorTaskRepository
   /** 独立记录写入已结束。迟到的回执可以终止后续复查，但不能恢复发布权。 */
   async confirmWrite(id: string): Promise<void> {
     const executor = this.db(undefined);
-    const normalizedId = this.normalizeId(id);
+    // 对齐 Mongo this.oid(id)：在 SQL 执行前严格拒绝非法 ID 与 PAD SPACE 尾空格。
+    const normalizedId = EntityIdStringSchema.parse(id);
     const result = await executor
       .updateTable(VectorTaskTableName)
       .set({ write_completed: 1 })
@@ -180,11 +181,12 @@ export class OceanBaseVectorTaskRepository
   }: Parameters<VectorTaskRepository['publish']>[0]): Promise<string[]> {
     const writeTx = this.prepareWriteTx(tx);
     const filterScope = VectorScopeSchema.parse(scope);
-    const tasks = this.deletionTasks(filterScope, vectorIds, writingId);
+    const normalizedWritingId =
+      writingId !== undefined ? EntityIdStringSchema.parse(writingId) : undefined;
+    const tasks = this.deletionTasks(filterScope, vectorIds, normalizedWritingId);
     const executor = writeTx.executor;
 
-    if (writingId !== undefined) {
-      const normalizedWritingId = this.normalizeId(writingId);
+    if (normalizedWritingId !== undefined) {
       const first = tasks[0];
       const whereScope = (eb: ExpressionBuilder<VectorTaskDatabase, typeof VectorTaskTableName>) =>
         eb.and([
@@ -247,7 +249,8 @@ export class OceanBaseVectorTaskRepository
     }
 
     if (id !== undefined) {
-      const normalizedId = this.normalizeId(id);
+      // 对齐 Mongo this.oid(id)：拒绝尾空格与非法 ID，避免 PAD SPACE 命中真实任务行。
+      const normalizedId = EntityIdStringSchema.parse(id);
       return writeTx.run(async (exec, activeTx) => {
         const now = await this.getServerTime(activeTx);
         const leaseToken = createEntityId();
@@ -434,7 +437,7 @@ export class OceanBaseVectorTaskRepository
       throw new Error('Vector task was not claimed');
     }
     return {
-      ids: tasks.map((task) => this.normalizeId(task._id)),
+      ids: tasks.map((task) => EntityIdStringSchema.parse(task._id)),
       type: first.type,
       leaseToken: first.leaseToken,
       storeKey: first.storeKey
