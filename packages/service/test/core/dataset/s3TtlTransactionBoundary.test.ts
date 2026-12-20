@@ -7,9 +7,18 @@ import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollect
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import { DatasetSynonymRepoToken } from '@fastgpt/dal/db/repos/datasetSynonym/repo';
 import { DatasetSynonymMappingRepoToken } from '@fastgpt/dal/db/repos/datasetSynonymMapping/repo';
+import { createMongoRuntimeDeps } from '@fastgpt/dal/db/mongo/runtime';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
-import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
-import { createOceanBaseTestHarness, type OceanBaseTestHarness } from '@fastgpt/dal/testing';
+import {
+  closeDbRuntime,
+  configureDbRuntime,
+  getConfiguredDbRuntime
+} from '@fastgpt/dal/db/runtime';
+import {
+  createMockOceanBaseKysely,
+  createOceanBaseTestHarness,
+  type OceanBaseTestHarness
+} from '@fastgpt/dal/testing';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
 import { hashStr } from '@fastgpt/global/common/string/tools';
 import { AppTypeEnum } from '@fastgpt/global/core/app/constants';
@@ -76,7 +85,15 @@ const restoreMongoRuntime = async () => {
   configureDalRuntime({ dialect: 'mongo' });
 };
 
-const withHybridOceanBaseMongoRuntime = async (fn: () => Promise<void>) => {
+const defaultMockOceanBaseResponder: Parameters<typeof createMockOceanBaseKysely>[0] = (query) =>
+  query.sql.trimStart().toLowerCase().startsWith('select')
+    ? { rows: [] }
+    : { rows: [], numAffectedRows: BigInt(1) };
+
+const withHybridOceanBaseMongoRuntime = async (
+  fn: () => Promise<void>,
+  mockResponder: Parameters<typeof createMockOceanBaseKysely>[0] = defaultMockOceanBaseResponder
+) => {
   await closeDbRuntime();
   try {
     if (sharedObUrl) {
@@ -86,11 +103,21 @@ const withHybridOceanBaseMongoRuntime = async (fn: () => Promise<void>) => {
         requireLegacyMongo: true
       });
     } else {
-      configureDalRuntime({
+      const fallbackMongoMainUrl = (process.env.MONGODB_URI ?? '').trim();
+      if (fallbackMongoMainUrl.length === 0) {
+        throw new DbConfigurationError('MONGODB_URI is required for hybrid test fallbackMongo');
+      }
+      const mockOb = createMockOceanBaseKysely(mockResponder);
+      const mongoDeps = createMongoRuntimeDeps({ getMainClient: () => connectionMongo });
+      configureDbRuntime({
         dialect: 'oceanbase',
         mainWriteUrl: 'mysql://root@127.0.0.1:2881/fastgpt_hybrid_boundary',
-        requireLegacyMongo: true,
-        transactionRunner: async ({ execute }) => execute({ engine: 'oceanbase-hybrid' })
+        oceanBaseExecutorResolver: () => mockOb.db,
+        transactionRunner: async ({ execute }) => execute(mockOb.db),
+        fallbackMongo: {
+          mainWriteUrl: fallbackMongoMainUrl,
+          ...mongoDeps
+        }
       });
     }
     await fn();
@@ -871,40 +898,111 @@ describe('PR OB-2 S3-TTL production transaction boundary', () => {
 
     const { calls: txCalls } = spyOnRunInTransaction();
 
-    // 混合模式下：DatasetCollection 已在 OB 读回（未入库返回空）不触发 Mongo 写入；纯 Mongo 模式下单次事务完成撤销并登记 TTL。
-    await withHybridOceanBaseMongoRuntime(async () => {
-      await injectRepo(DatasetCollectionRepoToken).createMany({
-        items: [
-          {
-            _id: collectionId,
-            teamId,
-            tmbId,
-            datasetId,
-            name: 'sync-static-repos-target',
-            nameSortKey: buildDatasetCollectionNameSortKey('sync-static-repos-target'),
-            type: DatasetCollectionTypeEnum.link,
-            rawLink: 'https://example.com/static-repos',
-            hashRawText: rawTextHash,
-            training: {
-              status: 'active',
-              usageId,
-              revision: 1,
-              parse: { status: 'active', rawTextS3Key: revertRawTextS3Key }
+    const mockSyncCollectionRow = {
+      _id: collectionId,
+      parent_id: null,
+      team_id: teamId,
+      tmb_id: tmbId,
+      dataset_id: datasetId,
+      type: DatasetCollectionTypeEnum.link,
+      name: collection.name,
+      tags_json: JSON.stringify([]),
+      create_time: collection.createTime,
+      update_time: collection.updateTime,
+      file_id: null,
+      chunk_image_prefix_id: null,
+      raw_link: 'https://example.com/static-repos',
+      api_file_id: null,
+      external_file_id: null,
+      external_file_url: null,
+      raw_text_length: null,
+      hash_raw_text: rawTextHash,
+      parse_incomplete: null,
+      metadata_json: JSON.stringify({}),
+      forbid: null,
+      inherit_permission: 1,
+      custom_pdf_parse: null,
+      api_file_parent_id: null,
+      sync_children: null,
+      training_status: 'active',
+      training_paused_at: null,
+      training_revision: 1,
+      training_run_id: null,
+      training_usage_id: usageId,
+      training_parse_status: 'active',
+      training_parse_run_id: null,
+      training_parse_clear_before_promote: null,
+      training_parse_next_promote_seq: null,
+      training_parse_raw_text_s3_key: revertRawTextS3Key,
+      training_json: JSON.stringify({
+        status: 'active',
+        usageId,
+        revision: 1,
+        parse: { status: 'active', rawTextS3Key: revertRawTextS3Key }
+      }),
+      training_type: null,
+      chunk_trigger_type: null,
+      chunk_trigger_min_size: null,
+      data_enhance_collection_name: null,
+      image_index: null,
+      auto_indexes: null,
+      index_prefix_title: null,
+      chunk_setting_mode: null,
+      chunk_split_mode: null,
+      paragraph_chunk_ai_mode: null,
+      paragraph_chunk_deep: null,
+      paragraph_chunk_min_size: null,
+      chunk_size: null,
+      chunk_splitter: null,
+      index_size: null,
+      qa_prompt: null
+    };
+
+    // 混合模式下：DatasetCollection 已在 OB 读回（未入库时由无 OB CI 环境的桩行返回同正文待撤销记录），不触发 Mongo 写入；纯 Mongo 模式下单次事务完成撤销并登记 TTL。
+    await withHybridOceanBaseMongoRuntime(
+      async () => {
+        await injectRepo(DatasetCollectionRepoToken).createMany({
+          items: [
+            {
+              _id: collectionId,
+              teamId,
+              tmbId,
+              datasetId,
+              name: 'sync-static-repos-target',
+              nameSortKey: buildDatasetCollectionNameSortKey('sync-static-repos-target'),
+              type: DatasetCollectionTypeEnum.link,
+              rawLink: 'https://example.com/static-repos',
+              hashRawText: rawTextHash,
+              training: {
+                status: 'active',
+                usageId,
+                revision: 1,
+                parse: { status: 'active', rawTextS3Key: revertRawTextS3Key }
+              }
             }
-          }
-        ]
-      });
-      txCalls.length = 0;
-      await expect(
-        syncCollection(
-          {
-            ...collection,
-            dataset
-          },
-          { prefetchedSource: { rawText } }
-        )
-      ).rejects.toThrow(DbConfigurationError);
-    });
+          ]
+        });
+        txCalls.length = 0;
+        await expect(
+          syncCollection(
+            {
+              ...collection,
+              dataset
+            },
+            { prefetchedSource: { rawText } }
+          )
+        ).rejects.toThrow(DbConfigurationError);
+      },
+      (query) => {
+        const sqlLower = query.sql.trimStart().toLowerCase();
+        if (sqlLower.startsWith('select') && query.sql.includes('`dataset_collections`')) {
+          return { rows: [mockSyncCollectionRow] };
+        }
+        return sqlLower.startsWith('select')
+          ? { rows: [] }
+          : { rows: [], numAffectedRows: BigInt(1) };
+      }
+    );
     expect(txCalls).toHaveLength(1);
     expect(txCalls[0]?.repos).toContain(S3TtlRepoToken);
     expect(txCalls[0]?.callbackRan).toBe(false);
