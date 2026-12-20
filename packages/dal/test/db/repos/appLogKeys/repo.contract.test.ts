@@ -714,9 +714,7 @@ describe('AppLogKeysRepository dual-engine live contract (MongoDB + OceanBase/Se
         expect(findExplain[0]?.plan, findExplain[0]?.sql).toContain(
           'app_log_keys(fg_app_log_keys_team_app)'
         );
-        expect(findExplain[0]?.plan, findExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_log_keys/i
-        );
+        expect(findExplain[0]?.plan, findExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         const deleteExplain = await explainQueries(
           await captureRolledBackTx((tx) => repo.deleteByAppId({ appId: targetAppId, tx }))
@@ -725,9 +723,7 @@ describe('AppLogKeysRepository dual-engine live contract (MongoDB + OceanBase/Se
         expect(deleteExplain[0]?.plan, deleteExplain[0]?.sql).toContain(
           'app_log_keys(fg_app_log_keys_app_id)'
         );
-        expect(deleteExplain[0]?.plan, deleteExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_log_keys/i
-        );
+        expect(deleteExplain[0]?.plan, deleteExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
       });
 
       it('upserts non-empty logKeys JSON losslessly under SeekDB NO_BACKSLASH_ESCAPES enabled before writes', async () => {

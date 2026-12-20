@@ -5,6 +5,7 @@ import {
   EntityIdStringSchema,
   toUniqueEntityIds
 } from '@fastgpt/global/common/string/entityId';
+import { hashStr } from '@fastgpt/global/common/string/tools';
 import { isPlainRecord } from '@fastgpt/global/common/system/utils';
 import { optionalNullToUndefined } from '@fastgpt/global/common/zod';
 import { PublishChannelEnum } from '@fastgpt/global/support/outLink/constant';
@@ -14,6 +15,7 @@ import {
 } from '@fastgpt/global/support/outLink/type';
 import { DbUniqueConflictError } from '../../../errors';
 import {
+  chunkOceanBaseByParamBudget,
   isOceanBasePlainObject,
   minimizeOceanBasePlainObjectForCreate,
   OceanBaseRepositoryBase,
@@ -112,18 +114,6 @@ const OutLinkHookUrlReadSchema = z.object({
 const NonEmptyStringWriteSchema = z.string().min(1);
 const WECOM_EMPTY_BOT_ID_KEY = 'wecom_empty';
 
-type OutLinkBinaryColumn =
-  | 'share_id'
-  | 'wechat_qr_attempt_id'
-  | 'wechat_binding_id'
-  | 'wechat_token'
-  | 'wechat_base_url'
-  | 'wechat_login_time'
-  | 'wechat_sync_buf';
-
-const sqlUtf8BinEquals = (column: OutLinkBinaryColumn, value: string): RawBuilder<SqlBool> =>
-  sql<SqlBool>`${sql.ref(column)} = ${sqlOceanBaseUtf8Bin(value)}`;
-
 /**
  * 提取 `app.connectionStatusMeta.lastReportedAt` 中显式写入的有效 `Date`，
  * 仅在侧列持久化真实 `Date` 写入，避免回读时将用户显式传入的 ISO 字符串误转换为 `Date`。
@@ -208,7 +198,7 @@ const buildWecomBotIdKey = ({
 const extractWechatHotColumns = ({ type, app }: { type: string; app: unknown }) => {
   if (type !== PublishChannelEnum.wechat || !isPlainRecord(app)) {
     return {
-      wechat_status: null,
+      wechat_is_online: 0,
       wechat_token: null,
       wechat_base_url: null,
       wechat_login_time: null,
@@ -218,7 +208,7 @@ const extractWechatHotColumns = ({ type, app }: { type: string; app: unknown }) 
     };
   }
   return {
-    wechat_status: sqlOceanBaseNullableUtf8Bin(extractStringField(app, 'status')),
+    wechat_is_online: extractStringField(app, 'status') === 'online' ? 1 : 0,
     wechat_token: sqlOceanBaseNullableUtf8Bin(extractStringField(app, 'token')),
     wechat_base_url: sqlOceanBaseNullableUtf8Bin(extractStringField(app, 'baseUrl')),
     wechat_login_time: sqlOceanBaseNullableUtf8Bin(extractStringField(app, 'loginTime')),
@@ -465,7 +455,7 @@ export class OceanBaseOutLinkRepository
     const row = await executor
       .selectFrom(OutLinkTableName)
       .select(OUT_LINK_FULL_COLUMNS)
-      .where(sqlUtf8BinEquals('share_id', shareId))
+      .where('share_id_hash', '=', hashStr(shareId))
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', type)
       .limit(1)
@@ -495,7 +485,7 @@ export class OceanBaseOutLinkRepository
         'show_running_status',
         'show_skill_references'
       ])
-      .where(sqlUtf8BinEquals('share_id', shareId))
+      .where('share_id_hash', '=', hashStr(shareId))
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', PublishChannelEnum.share)
       .limit(1)
@@ -532,7 +522,7 @@ export class OceanBaseOutLinkRepository
     const row = await executor
       .selectFrom(OutLinkTableName)
       .select(['_id', 'limit_config'])
-      .where(sqlUtf8BinEquals('share_id', shareId))
+      .where('share_id_hash', '=', hashStr(shareId))
       .where(sqlBinaryEquals('share_id', shareId))
       .limit(1)
       .executeTakeFirst();
@@ -727,16 +717,17 @@ export class OceanBaseOutLinkRepository
 
     // 迁移核验外链归属属于权威读取：逐行 Fail-Fast 解析，避免因静默跳行把跨团队冲突误判为外链已删除。
     const parsedRows: OutLinkPublishSourceRefDTO[] = [];
-    for (const chunk of this.chunkBatch(uniqueShareIds)) {
+    for (const chunk of chunkOceanBaseByParamBudget({
+      items: uniqueShareIds,
+      estimateParams: () => 2
+    })) {
       if (chunk.length === 0) {
         continue;
       }
       const rows = await executor
         .selectFrom(OutLinkTableName)
         .select(['_id', 'share_id', 'team_id', 'app_id', 'type'])
-        .where(
-          sql<SqlBool>`${sql.ref('share_id')} IN (${sql.join(chunk.map(sqlOceanBaseUtf8Bin))})`
-        )
+        .where('share_id_hash', 'in', chunk.map(hashStr))
         .where(
           sql<SqlBool>`CAST(${sql.ref('share_id')} AS BINARY) IN (${sql.join(
             chunk.map(sqlOceanBaseBinary)
@@ -916,7 +907,7 @@ export class OceanBaseOutLinkRepository
         updateFields.app = null;
         updateFields.app_last_reported_at = null;
         updateFields.wecom_bot_id = sql<string>`CASE WHEN ${sql.ref('type')} = ${PublishChannelEnum.wecomWebsocket} THEN ${sqlOceanBaseUtf8Bin(WECOM_EMPTY_BOT_ID_KEY)} ELSE CONCAT('other:', ${sql.ref('_id')}) END`;
-        updateFields.wechat_status = null;
+        updateFields.wechat_is_online = 0;
         updateFields.wechat_token = null;
         updateFields.wechat_base_url = null;
         updateFields.wechat_login_time = null;
@@ -929,9 +920,10 @@ export class OceanBaseOutLinkRepository
         const botId = extractStringField(parsed.app, 'botId');
         const wecomKey = botId !== null ? `wecom:${botId}` : WECOM_EMPTY_BOT_ID_KEY;
         updateFields.wecom_bot_id = sql<string>`CASE WHEN ${sql.ref('type')} = ${PublishChannelEnum.wecomWebsocket} THEN ${sqlOceanBaseUtf8Bin(wecomKey)} ELSE CONCAT('other:', ${sql.ref('_id')}) END`;
-        updateFields.wechat_status = buildWechatColumnCase(
-          extractStringField(parsed.app, 'status')
-        );
+        updateFields.wechat_is_online =
+          extractStringField(parsed.app, 'status') === 'online'
+            ? sql<number>`CASE WHEN ${sql.ref('type')} = ${PublishChannelEnum.wechat} THEN 1 ELSE 0 END`
+            : 0;
         updateFields.wechat_token = buildWechatColumnCase(extractStringField(parsed.app, 'token'));
         updateFields.wechat_base_url = buildWechatColumnCase(
           extractStringField(parsed.app, 'baseUrl')
@@ -1131,6 +1123,7 @@ export class OceanBaseOutLinkRepository
                   app: null
                 })
               ),
+              wechat_is_online: 0,
               ...showFields
             })
             .execute(),
@@ -1158,9 +1151,9 @@ export class OceanBaseOutLinkRepository
         usage_points: sql<number>`COALESCE(${sql.ref('usage_points')}, 0) + ${validDelta}`,
         last_time: parsedTime
       })
-      .where(sqlUtf8BinEquals('share_id', shareId))
+      .where('share_id_hash', '=', hashStr(shareId))
       .where(sqlBinaryEquals('share_id', shareId))
-      // share_id 为普通索引，限制单行以对齐 Mongo updateOne 语义。
+      // share_id 为普通摘要索引，限制单行以对齐 Mongo updateOne 语义。
       .limit(1)
       .executeTakeFirst();
 
@@ -1367,7 +1360,7 @@ export class OceanBaseOutLinkRepository
         wechat_base_url: sqlOceanBaseUtf8Bin(parsed.baseUrl),
         wechat_login_time: sqlOceanBaseUtf8Bin(parsed.loginTime),
         wechat_binding_id: sqlOceanBaseUtf8Bin(parsed.attemptId),
-        wechat_status: sqlOceanBaseUtf8Bin('online'),
+        wechat_is_online: 1,
         wechat_sync_buf: sqlOceanBaseUtf8Bin(''),
         app: buildJsonPatchExpression({
           column: 'app',
@@ -1387,7 +1380,6 @@ export class OceanBaseOutLinkRepository
       .where('_id', '=', normalizedId)
       .where('team_id', '=', normalizedTeamId)
       .where('type', '=', PublishChannelEnum.wechat)
-      .where(sqlUtf8BinEquals('wechat_qr_attempt_id', parsed.attemptId))
       .where(sqlBinaryEquals('wechat_qr_attempt_id', parsed.attemptId))
       .where((eb) =>
         eb.or([
@@ -1407,9 +1399,7 @@ export class OceanBaseOutLinkRepository
       .where('_id', '=', normalizedId)
       .where('team_id', '=', normalizedTeamId)
       .where('type', '=', PublishChannelEnum.wechat)
-      .where(sqlUtf8BinEquals('wechat_qr_attempt_id', parsed.attemptId))
       .where(sqlBinaryEquals('wechat_qr_attempt_id', parsed.attemptId))
-      .where(sqlUtf8BinEquals('wechat_binding_id', parsed.attemptId))
       .where(sqlBinaryEquals('wechat_binding_id', parsed.attemptId))
       .limit(1)
       .executeTakeFirst();
@@ -1432,7 +1422,7 @@ export class OceanBaseOutLinkRepository
     const result = await executor
       .updateTable(OutLinkTableName)
       .set({
-        wechat_status: sqlOceanBaseUtf8Bin('offline'),
+        wechat_is_online: 0,
         wechat_token: sqlOceanBaseUtf8Bin(''),
         wechat_qr_attempt_id: null,
         app: buildJsonPatchExpression({
@@ -1468,18 +1458,16 @@ export class OceanBaseOutLinkRepository
       .select([
         '_id',
         'share_id',
-        'wechat_status',
         'wechat_token',
         'wechat_base_url',
         'wechat_login_time',
         'wechat_binding_id',
         'wechat_sync_buf'
       ])
-      .where(sqlUtf8BinEquals('share_id', shareId))
+      .where('share_id_hash', '=', hashStr(shareId))
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', PublishChannelEnum.wechat)
-      .where('wechat_status', '=', 'online')
-      .where(sqlBinaryEquals('wechat_status', 'online'))
+      .where('wechat_is_online', '=', 1)
       .where('wechat_token', 'is not', null)
       .where(sql<SqlBool>`OCTET_LENGTH(${sql.ref('wechat_token')}) > 0`)
       .limit(1)
@@ -1494,7 +1482,7 @@ export class OceanBaseOutLinkRepository
         _id: row._id,
         shareId: row.share_id,
         app: {
-          status: row.wechat_status,
+          status: 'online' as const,
           token: row.wechat_token,
           baseUrl: row.wechat_base_url,
           loginTime: row.wechat_login_time,
@@ -1519,11 +1507,10 @@ export class OceanBaseOutLinkRepository
     const row = await executor
       .selectFrom(OutLinkTableName)
       .select('_id')
-      .where(sqlUtf8BinEquals('share_id', shareId))
+      .where('share_id_hash', '=', hashStr(shareId))
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', PublishChannelEnum.wechat)
-      .where('wechat_status', '=', 'online')
-      .where(sqlBinaryEquals('wechat_status', 'online'))
+      .where('wechat_is_online', '=', 1)
       .where('wechat_token', 'is not', null)
       .where(sql<SqlBool>`OCTET_LENGTH(${sql.ref('wechat_token')}) > 0`)
       .limit(1)
@@ -1541,8 +1528,7 @@ export class OceanBaseOutLinkRepository
         .selectFrom(OutLinkTableName)
         .select(['_id', 'share_id'])
         .where('type', '=', PublishChannelEnum.wechat)
-        .where('wechat_status', '=', 'online')
-        .where(sqlBinaryEquals('wechat_status', 'online'))
+        .where('wechat_is_online', '=', 1)
         .where('wechat_token', 'is not', null)
         .where(sql<SqlBool>`OCTET_LENGTH(${sql.ref('wechat_token')}) > 0`)
         .orderBy('_id', 'asc')
@@ -1592,32 +1578,21 @@ export class OceanBaseOutLinkRepository
     const row = await executor
       .selectFrom(OutLinkTableName)
       .select('_id')
-      .where(sqlUtf8BinEquals('share_id', shareId))
+      .where('share_id_hash', '=', hashStr(shareId))
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', PublishChannelEnum.wechat)
-      .where('wechat_status', '=', 'online')
-      .where(sqlBinaryEquals('wechat_status', 'online'))
-      .where(sqlUtf8BinEquals('wechat_token', parsedBinding.token))
+      .where('wechat_is_online', '=', 1)
       .where(sqlBinaryEquals('wechat_token', parsedBinding.token))
       .where((eb) =>
         eb.and([
           parsedBinding.baseUrl !== undefined
-            ? eb.and([
-                sqlUtf8BinEquals('wechat_base_url', parsedBinding.baseUrl),
-                sqlBinaryEquals('wechat_base_url', parsedBinding.baseUrl)
-              ])
+            ? sqlBinaryEquals('wechat_base_url', parsedBinding.baseUrl)
             : eb('wechat_base_url', 'is', null),
           parsedBinding.loginTime !== undefined
-            ? eb.and([
-                sqlUtf8BinEquals('wechat_login_time', parsedBinding.loginTime),
-                sqlBinaryEquals('wechat_login_time', parsedBinding.loginTime)
-              ])
+            ? sqlBinaryEquals('wechat_login_time', parsedBinding.loginTime)
             : eb('wechat_login_time', 'is', null),
           expectedSyncBuf !== undefined
-            ? eb.and([
-                sqlUtf8BinEquals('wechat_sync_buf', expectedSyncBuf),
-                sqlBinaryEquals('wechat_sync_buf', expectedSyncBuf)
-              ])
+            ? sqlBinaryEquals('wechat_sync_buf', expectedSyncBuf)
             : eb('wechat_sync_buf', 'is', null)
         ])
       )
@@ -1655,32 +1630,21 @@ export class OceanBaseOutLinkRepository
           entries: [['$.syncBuf', validNextSyncBuf]]
         })
       })
-      .where(sqlUtf8BinEquals('share_id', shareId))
+      .where('share_id_hash', '=', hashStr(shareId))
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', PublishChannelEnum.wechat)
-      .where('wechat_status', '=', 'online')
-      .where(sqlBinaryEquals('wechat_status', 'online'))
-      .where(sqlUtf8BinEquals('wechat_token', parsedBinding.token))
+      .where('wechat_is_online', '=', 1)
       .where(sqlBinaryEquals('wechat_token', parsedBinding.token))
       .where((eb) =>
         eb.and([
           parsedBinding.baseUrl !== undefined
-            ? eb.and([
-                sqlUtf8BinEquals('wechat_base_url', parsedBinding.baseUrl),
-                sqlBinaryEquals('wechat_base_url', parsedBinding.baseUrl)
-              ])
+            ? sqlBinaryEquals('wechat_base_url', parsedBinding.baseUrl)
             : eb('wechat_base_url', 'is', null),
           parsedBinding.loginTime !== undefined
-            ? eb.and([
-                sqlUtf8BinEquals('wechat_login_time', parsedBinding.loginTime),
-                sqlBinaryEquals('wechat_login_time', parsedBinding.loginTime)
-              ])
+            ? sqlBinaryEquals('wechat_login_time', parsedBinding.loginTime)
             : eb('wechat_login_time', 'is', null),
           expectedSyncBuf !== undefined
-            ? eb.and([
-                sqlUtf8BinEquals('wechat_sync_buf', expectedSyncBuf),
-                sqlBinaryEquals('wechat_sync_buf', expectedSyncBuf)
-              ])
+            ? sqlBinaryEquals('wechat_sync_buf', expectedSyncBuf)
             : eb('wechat_sync_buf', 'is', null)
         ])
       )
@@ -1710,7 +1674,7 @@ export class OceanBaseOutLinkRepository
     const result = await executor
       .updateTable(OutLinkTableName)
       .set({
-        wechat_status: sqlOceanBaseUtf8Bin('error'),
+        wechat_is_online: 0,
         app: buildJsonPatchExpression({
           column: 'app',
           entries: [
@@ -1719,26 +1683,18 @@ export class OceanBaseOutLinkRepository
           ]
         })
       })
-      .where(sqlUtf8BinEquals('share_id', shareId))
+      .where('share_id_hash', '=', hashStr(shareId))
       .where(sqlBinaryEquals('share_id', shareId))
       .where('type', '=', PublishChannelEnum.wechat)
-      .where('wechat_status', '=', 'online')
-      .where(sqlBinaryEquals('wechat_status', 'online'))
-      .where(sqlUtf8BinEquals('wechat_token', parsedBinding.token))
+      .where('wechat_is_online', '=', 1)
       .where(sqlBinaryEquals('wechat_token', parsedBinding.token))
       .where((eb) =>
         eb.and([
           parsedBinding.baseUrl !== undefined
-            ? eb.and([
-                sqlUtf8BinEquals('wechat_base_url', parsedBinding.baseUrl),
-                sqlBinaryEquals('wechat_base_url', parsedBinding.baseUrl)
-              ])
+            ? sqlBinaryEquals('wechat_base_url', parsedBinding.baseUrl)
             : eb('wechat_base_url', 'is', null),
           parsedBinding.loginTime !== undefined
-            ? eb.and([
-                sqlUtf8BinEquals('wechat_login_time', parsedBinding.loginTime),
-                sqlBinaryEquals('wechat_login_time', parsedBinding.loginTime)
-              ])
+            ? sqlBinaryEquals('wechat_login_time', parsedBinding.loginTime)
             : eb('wechat_login_time', 'is', null)
         ])
       )

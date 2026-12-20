@@ -329,7 +329,12 @@ describe('AppTemplateTypeRepository dual-engine live contract (MongoDB + OceanBa
         }
         const obDb = getOceanBaseExecutor({ runtime: getDbRuntime() });
         const noise = Array.from({ length: 220 }, (_, i) => ({
-          _id: createEntityId(),
+          _id:
+            i === 0
+              ? '000000000000000000000000'
+              : i === 219
+                ? 'ffffffffffffffffffffffff'
+                : createEntityId(),
           type_id: `noise-type-${i}`,
           type_name: `Noise Type ${i}`,
           type_order: i
@@ -351,25 +356,28 @@ describe('AppTemplateTypeRepository dual-engine live contract (MongoDB + OceanBa
         expect(findExplain[0]?.plan, findExplain[0]?.sql).toContain(
           'app_template_types(fg_app_tpl_types_type_id_hash)'
         );
-        expect(findExplain[0]?.plan, findExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_template_types/i
-        );
+        expect(findExplain[0]?.plan, findExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
-        // 220 行 / batchSize=100 → 3 页，覆盖首页主键顺序扫 + 第 2 页 keyset `_id > lastId` RANGE SCAN
+        // 220 行 / batchSize=100 → 3 页，统一 `_id > lastId` 游标（含全零与全 f 主键边界），全部命中主键 RANGE SCAN
+        let listedTypes: Awaited<ReturnType<typeof repo.list>> = [];
         const listExplain = await explainQueries(
-          await captureNonTx(() => repo.list({ batchSize: 100 }))
+          await captureNonTx(async () => {
+            listedTypes = await repo.list({ batchSize: 100 });
+          })
+        );
+        expect(listedTypes).toHaveLength(220);
+        expect(listedTypes.map((item) => item._id)).toEqual(
+          expect.arrayContaining(['000000000000000000000000', 'ffffffffffffffffffffffff'])
         );
         expect(listExplain).toHaveLength(3);
-        expect(listExplain[0]?.plan, listExplain[0]?.sql).toContain('limit(100)');
-        expect(listExplain[0]?.plan, listExplain[0]?.sql).toContain(
-          'range_key([app_template_types._id])'
-        );
-        expect(listExplain[1]?.plan, listExplain[1]?.sql).toMatch(
-          /TABLE RANGE SCAN\s*\|\s*app_template_types/i
-        );
-        expect(listExplain[1]?.plan, listExplain[1]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_template_types/i
-        );
+        for (const entry of listExplain) {
+          expect(entry.sql).toMatch(/`_id`\s*>/);
+          expect(entry.plan, entry.sql).toContain('limit(100)');
+          expect(entry.plan, entry.sql).toMatch(
+            /TABLE (?:GET|RANGE SCAN)[ \t]*\|[ \t]*app_template_types[ \t]*\|/i
+          );
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
+        }
 
         const upsertExplain = await explainQueries(
           await captureRolledBackTx((tx) =>
@@ -386,7 +394,7 @@ describe('AppTemplateTypeRepository dual-engine live contract (MongoDB + OceanBa
           expect(entry.plan, entry.sql).toContain(
             'app_template_types(fg_app_tpl_types_type_id_hash)'
           );
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_types/i);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
         }
 
         const updateOrdersExplain = await explainQueries(
@@ -402,7 +410,7 @@ describe('AppTemplateTypeRepository dual-engine live contract (MongoDB + OceanBa
           'app_template_types(fg_app_tpl_types_type_id_hash)'
         );
         expect(updateOrdersExplain[0]?.plan, updateOrdersExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_template_types/i
+          /TABLE FULL SCAN/i
         );
 
         const deleteExplain = await explainQueries(
@@ -412,9 +420,7 @@ describe('AppTemplateTypeRepository dual-engine live contract (MongoDB + OceanBa
         expect(deleteExplain[0]?.plan, deleteExplain[0]?.sql).toContain(
           'app_template_types(fg_app_tpl_types_type_id_hash)'
         );
-        expect(deleteExplain[0]?.plan, deleteExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_template_types/i
-        );
+        expect(deleteExplain[0]?.plan, deleteExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
       });
 
       it('distinguishes single/double backslashes and trailing spaces under SeekDB NO_BACKSLASH_ESCAPES', async () => {

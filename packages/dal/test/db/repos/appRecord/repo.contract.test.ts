@@ -843,9 +843,7 @@ describe('AppRecordRepository dual-engine live contract (MongoDB + OceanBase/See
         expect(recentExplain[0]?.plan, recentExplain[0]?.sql).toMatch(
           /app_records\(fg_app_records_tmb_last(?:,Reverse)?\)/
         );
-        expect(recentExplain[0]?.plan, recentExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_records/i
-        );
+        expect(recentExplain[0]?.plan, recentExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         const deleteByMemberExplain = await explainQueries(
           await captureRolledBackTx((tx) =>
@@ -857,7 +855,7 @@ describe('AppRecordRepository dual-engine live contract (MongoDB + OceanBase/See
           /app_records\(fg_app_records_tmb_app(?:,Reverse)?\)/
         );
         expect(deleteByMemberExplain[0]?.plan, deleteByMemberExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_records/i
+          /TABLE FULL SCAN/i
         );
 
         const deleteByTeamExplain = await explainQueries(
@@ -874,7 +872,7 @@ describe('AppRecordRepository dual-engine live contract (MongoDB + OceanBase/See
           /app_records\(fg_app_records_team_app(?:,Reverse)?\)/
         );
         expect(deleteByTeamExplain[0]?.plan, deleteByTeamExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_records/i
+          /TABLE FULL SCAN/i
         );
       });
     });

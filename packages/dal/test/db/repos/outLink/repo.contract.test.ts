@@ -3,6 +3,7 @@ import { mongo, Types, type Model } from 'mongoose';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import z from 'zod';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
+import { hashStr } from '@fastgpt/global/common/string/tools';
 import { UNKNOWN_ENUM_VALUE } from '@fastgpt/global/common/zod/enum';
 import { PublishChannelEnum } from '@fastgpt/global/support/outLink/constant';
 import {
@@ -195,17 +196,26 @@ describe('OutLinkRepository OceanBase DDL & L0 SQL behavior', () => {
 
   it('declares OceanBase DDL with partial wecom_bot_id unique + wechat polling indexes and registers dual backends', () => {
     expect(OUT_LINK_OCEANBASE_DDL).toContain('CREATE TABLE IF NOT EXISTS `outlinks`');
+    expect(OUT_LINK_OCEANBASE_DDL).toContain('`share_id` MEDIUMTEXT NOT NULL');
+    expect(OUT_LINK_OCEANBASE_DDL).toContain(
+      '`share_id_hash` CHAR(64) GENERATED ALWAYS AS (SHA2(`share_id`, 256)) STORED NOT NULL'
+    );
     expect(OUT_LINK_OCEANBASE_DDL).toContain('`limit_config` JSON NULL');
     expect(OUT_LINK_OCEANBASE_DDL).toContain('`name` MEDIUMTEXT NULL');
-    expect(OUT_LINK_OCEANBASE_DDL).toContain('`wecom_bot_id` VARCHAR(512) NOT NULL');
+    expect(OUT_LINK_OCEANBASE_DDL).toContain('`wecom_bot_id` MEDIUMTEXT NOT NULL');
     expect(OUT_LINK_OCEANBASE_DDL).toContain(
       '`wecom_bot_id_hash` CHAR(64) GENERATED ALWAYS AS (SHA2(`wecom_bot_id`, 256)) STORED NOT NULL'
     );
+    expect(OUT_LINK_OCEANBASE_DDL).toContain('`wechat_is_online` TINYINT(1) NOT NULL DEFAULT 0');
+    expect(OUT_LINK_OCEANBASE_DDL).toContain('`wechat_login_time` MEDIUMTEXT NULL');
+    expect(OUT_LINK_OCEANBASE_DDL).toContain('`wechat_binding_id` MEDIUMTEXT NULL');
+    expect(OUT_LINK_OCEANBASE_DDL).toContain('`wechat_qr_attempt_id` MEDIUMTEXT NULL');
+    expect(OUT_LINK_OCEANBASE_DDL).toContain('KEY `fg_outlinks_share_id` (`share_id_hash`)');
     expect(OUT_LINK_OCEANBASE_DDL).toContain(
       'UNIQUE KEY `fg_outlinks_wecom_bot_hash` (`wecom_bot_id_hash`)'
     );
     expect(OUT_LINK_OCEANBASE_DDL).toContain(
-      'KEY `fg_outlinks_wechat_online` (`type`, `wechat_status`, `_id`)'
+      'KEY `fg_outlinks_wechat_online` (`type`, `wechat_is_online`, `_id`)'
     );
     expect(OUT_LINK_OCEANBASE_DDL).toContain('DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;');
 
@@ -1808,7 +1818,7 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
           );
         } else {
           const obExecutor = getOceanBaseExecutor({ runtime: getDbRuntime() });
-          await sql`UPDATE \`outlinks\` SET \`app\` = NULL, \`wechat_status\` = NULL, \`wechat_token\` = NULL WHERE \`_id\` = ${wechatLink._id}`.execute(
+          await sql`UPDATE \`outlinks\` SET \`app\` = NULL, \`wechat_is_online\` = 0, \`wechat_token\` = NULL WHERE \`_id\` = ${wechatLink._id}`.execute(
             obExecutor
           );
         }
@@ -1944,7 +1954,7 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
                   app_id: appId,
                   type: PublishChannelEnum.wechat,
                   name: 'Empty Token',
-                  wechat_status: 'online',
+                  wechat_is_online: 1,
                   wechat_token: '',
                   app: JSON.stringify({ status: 'online', token: '' }),
                   wecom_bot_id: `other:${createEntityId()}`
@@ -1976,7 +1986,7 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
                   app_id: appId,
                   type: PublishChannelEnum.wechat,
                   name: 'Array Token',
-                  wechat_status: 'online',
+                  wechat_is_online: 1,
                   wechat_token: null,
                   app: JSON.stringify({ status: 'online', token: ['tok-in-array'] }),
                   wecom_bot_id: `other:${createEntityId()}`
@@ -2008,7 +2018,7 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
                   app_id: appId,
                   type: PublishChannelEnum.wechat,
                   name: 'Missing Optional Fields',
-                  wechat_status: 'online',
+                  wechat_is_online: 1,
                   wechat_token: 'tok-minimal',
                   app: JSON.stringify({ status: 'online', token: 'tok-minimal' }),
                   wecom_bot_id: `other:${createEntityId()}`
@@ -2301,14 +2311,14 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
             const obDb = getOceanBaseExecutor({ runtime: getDbRuntime() });
             const rawRow = (
               await sql<{
-                wechat_status: string | null;
+                wechat_is_online: number;
                 wechat_token: string | null;
                 wechat_sync_buf: string | null;
                 app_status: string | null;
                 app_sync_buf: string | null;
                 app_last_error: string | null;
               }>`
-                SELECT \`wechat_status\`,
+                SELECT \`wechat_is_online\`,
                        \`wechat_token\`,
                        \`wechat_sync_buf\`,
                        JSON_UNQUOTE(JSON_EXTRACT(\`app\`, '$.status')) AS app_status,
@@ -2318,7 +2328,7 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
               `.execute(obDb)
             ).rows[0];
             expect(rawRow).toEqual({
-              wechat_status: 'online ',
+              wechat_is_online: 0,
               wechat_token: trailingStatusApp.token,
               wechat_sync_buf: trailingStatusApp.syncBuf,
               app_status: 'online ',
@@ -2371,6 +2381,208 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
             lastError: 'request_failed'
           });
         }
+      });
+
+      it('preserves long shareId, wecom botId, and unbounded WeChat fields across create and updateById', async () => {
+        const teamId = createEntityId();
+        const tmbId = createEntityId();
+        const appId = createEntityId();
+        const longShare129 = `s${'a'.repeat(128)}`;
+        const longShare513 = `s${'b'.repeat(512)}`;
+        const longStatus33 = `st${'x'.repeat(31)}`;
+        const longStatus129 = `st${'y'.repeat(127)}`;
+        const longLoginTime65 = `lt-${'1'.repeat(62)}`;
+        const longBindingId129 = `bd-${'2'.repeat(126)}`;
+        const longQrAttemptId129 = `qr-${'3'.repeat(126)}`;
+        const longBotId513 = `bot-${'w'.repeat(509)}`;
+
+        for (const shareId of [longShare129, longShare513]) {
+          const created = await repo.create({
+            data: {
+              shareId,
+              teamId,
+              tmbId,
+              appId,
+              type: PublishChannelEnum.share,
+              name: 'Long Share'
+            }
+          });
+          expect((await repo.findByIdInTeam({ id: created._id, teamId }))?.shareId).toBe(shareId);
+          expect(
+            (await repo.findByShareIdAndType({ shareId, type: PublishChannelEnum.share }))?._id
+          ).toBe(created._id);
+          expect((await repo.findPublicShareMetaByShareId({ shareId }))?._id).toBe(created._id);
+          expect(
+            (await repo.findPublishSourceRefsByShareIds({ shareIds: [shareId] })).map((r) => r._id)
+          ).toEqual([created._id]);
+          expect(await repo.incrementUsagePointsByShareId({ shareId, delta: 2 })).toBe(true);
+        }
+
+        const longWechatApp33 = {
+          status: longStatus33,
+          token: 'tok-long-33',
+          loginTime: longLoginTime65,
+          bindingId: longBindingId129,
+          qrAttemptId: longQrAttemptId129
+        };
+        const longWechatApp129 = {
+          status: longStatus129,
+          token: 'tok-long-129',
+          loginTime: longLoginTime65,
+          bindingId: longBindingId129,
+          qrAttemptId: longQrAttemptId129
+        };
+
+        const wxCreated = await repo.create({
+          data: {
+            shareId: 'wx-long-fields-create',
+            teamId,
+            tmbId,
+            appId,
+            type: PublishChannelEnum.wechat,
+            name: 'Long WeChat Create',
+            app: longWechatApp33
+          }
+        });
+        expect((await repo.findByIdInTeam({ id: wxCreated._id, teamId }))?.app).toEqual(
+          longWechatApp33
+        );
+        expect(await repo.existsActiveWechatByShareId({ shareId: 'wx-long-fields-create' })).toBe(
+          false
+        );
+
+        const wxUpdated = await repo.create({
+          data: {
+            shareId: 'wx-long-fields-update',
+            teamId,
+            tmbId,
+            appId,
+            type: PublishChannelEnum.wechat,
+            name: 'Long WeChat Update',
+            app: { status: 'online', token: 'tok-initial' }
+          }
+        });
+        expect(await repo.existsActiveWechatByShareId({ shareId: 'wx-long-fields-update' })).toBe(
+          true
+        );
+
+        await repo.updateById({
+          id: wxUpdated._id,
+          teamId,
+          data: { app: longWechatApp33 }
+        });
+        expect((await repo.findByIdInTeam({ id: wxUpdated._id, teamId }))?.app).toEqual(
+          longWechatApp33
+        );
+        expect(await repo.existsActiveWechatByShareId({ shareId: 'wx-long-fields-update' })).toBe(
+          false
+        );
+
+        await repo.updateById({
+          id: wxUpdated._id,
+          teamId,
+          data: { app: longWechatApp129 }
+        });
+        expect((await repo.findByIdInTeam({ id: wxUpdated._id, teamId }))?.app).toEqual(
+          longWechatApp129
+        );
+
+        expect(
+          await repo.setWechatQrAttempt({
+            id: wxUpdated._id,
+            teamId,
+            attemptId: longQrAttemptId129
+          })
+        ).toBe(true);
+        expect(
+          await repo.confirmWechatBinding({
+            id: wxUpdated._id,
+            teamId,
+            data: {
+              attemptId: longQrAttemptId129,
+              token: 'tok-confirmed-long',
+              baseUrl: 'https://wx.example',
+              accountId: 'acc-long',
+              loginTime: longLoginTime65
+            }
+          })
+        ).toBe('confirmed');
+        expect(
+          await repo.confirmWechatBinding({
+            id: wxUpdated._id,
+            teamId,
+            data: {
+              attemptId: longQrAttemptId129,
+              token: 'tok-confirmed-long',
+              baseUrl: 'https://wx.example',
+              accountId: 'acc-long',
+              loginTime: longLoginTime65
+            }
+          })
+        ).toBe('already_confirmed');
+        expect(
+          (await repo.findActiveWechatByShareId({ shareId: 'wx-long-fields-update' }))?.app
+        ).toMatchObject({
+          status: 'online',
+          token: 'tok-confirmed-long',
+          loginTime: longLoginTime65,
+          bindingId: longQrAttemptId129
+        });
+
+        // 企微 botId 无写契约上限：513 字符在 create / updateById 与唯一冲突映射均需正常工作
+        const wecomCreated = await repo.create({
+          data: {
+            shareId: 'wecom-long-bot-1',
+            teamId,
+            tmbId,
+            appId,
+            type: PublishChannelEnum.wecomWebsocket,
+            name: 'Long WeCom 1',
+            app: { botId: longBotId513, secret: 'sec-1' }
+          }
+        });
+        expect((await repo.findByIdInTeam({ id: wecomCreated._id, teamId }))?.app).toEqual({
+          botId: longBotId513,
+          secret: 'sec-1'
+        });
+        await expect(
+          repo.create({
+            data: {
+              shareId: 'wecom-long-bot-dup',
+              teamId,
+              tmbId,
+              appId,
+              type: PublishChannelEnum.wecomWebsocket,
+              name: 'Long WeCom Dup',
+              app: { botId: longBotId513, secret: 'sec-2' }
+            }
+          })
+        ).rejects.toMatchObject({
+          table: ctx.dialect === 'mongo' ? OutLinkCollectionName : OutLinkTableName,
+          constraint: OUT_LINK_WECOM_BOT_ID_UNIQUE_CONSTRAINT
+        });
+
+        const wecomOther = await repo.create({
+          data: {
+            shareId: 'wecom-long-bot-2',
+            teamId,
+            tmbId,
+            appId,
+            type: PublishChannelEnum.wecomWebsocket,
+            name: 'Long WeCom 2',
+            app: { botId: 'short-bot', secret: 'sec-3' }
+          }
+        });
+        await expect(
+          repo.updateById({
+            id: wecomOther._id,
+            teamId,
+            data: { app: { botId: longBotId513, secret: 'sec-3' } }
+          })
+        ).rejects.toMatchObject({
+          table: ctx.dialect === 'mongo' ? OutLinkCollectionName : OutLinkTableName,
+          constraint: OUT_LINK_WECOM_BOT_ID_UNIQUE_CONSTRAINT
+        });
       });
 
       it('handles cross-chunk (>500) batch reads, owner transfers, and app deletions cleanly', async () => {
@@ -2459,7 +2671,8 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
             app_id: String(row.appId),
             type: String(row.type),
             name: String(row.name),
-            wecom_bot_id: `other:${String(row._id)}`
+            wecom_bot_id: `other:${String(row._id)}`,
+            wechat_is_online: 0
           }));
           for (let offset = 0; offset < obRows.length; offset += 250) {
             const chunk = obRows.slice(offset, offset + 250);
@@ -2932,6 +3145,7 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
         const targetTeamId = createEntityId();
         const targetTmbId = createEntityId();
         const targetAppId = createEntityId();
+        const targetPlaygroundAppId = createEntityId();
         const expectedOnlineWechatShareIds: string[] = [];
         const noiseRows = Array.from({ length: 350 }, (_, i) => {
           const id = createEntityId();
@@ -2949,8 +3163,16 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
             type: isWechat ? PublishChannelEnum.wechat : PublishChannelEnum.share,
             name: `Noise ${i}`,
             usage_points: 0,
+            limit_config:
+              i === 135
+                ? JSON.stringify({
+                    QPM: 1000,
+                    maxUsagePoints: -1,
+                    hookUrl: 'https://hook.example/135'
+                  })
+                : null,
             wecom_bot_id: `other:${id}`,
-            wechat_status: isWechat ? 'online' : null,
+            wechat_is_online: isWechat ? 1 : 0,
             wechat_token: isWechat ? `wx-tok-${i}` : null,
             wechat_base_url: isWechat ? 'https://wx.example' : null,
             wechat_login_time: isWechat ? '2026-12-20T00:00:00.000Z' : null,
@@ -2970,7 +3192,83 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
               : null
           };
         });
-        await obDb.insertInto(OutLinkTableName).values(noiseRows).execute();
+        const targetPlaygroundRow = {
+          _id: createEntityId(),
+          share_id: `playground-${targetPlaygroundAppId}`,
+          team_id: targetTeamId,
+          tmb_id: targetTmbId,
+          app_id: targetPlaygroundAppId,
+          type: PublishChannelEnum.playground,
+          name: 'Playground Chat',
+          usage_points: 0,
+          limit_config: null,
+          wecom_bot_id: '',
+          wechat_is_online: 0,
+          wechat_token: null,
+          wechat_base_url: null,
+          wechat_login_time: null,
+          wechat_binding_id: null,
+          wechat_qr_attempt_id: null,
+          wechat_sync_buf: null,
+          app: null
+        };
+        targetPlaygroundRow.wecom_bot_id = `other:${targetPlaygroundRow._id}`;
+        const targetMcpRow = {
+          _id: createEntityId(),
+          share_id: 'explain-mcp-0',
+          team_id: targetTeamId,
+          tmb_id: targetTmbId,
+          app_id: targetAppId,
+          type: PublishChannelEnum.mcp,
+          name: 'Explain MCP',
+          usage_points: 0,
+          limit_config: null,
+          wecom_bot_id: '',
+          wechat_is_online: 0,
+          wechat_token: null,
+          wechat_base_url: null,
+          wechat_login_time: null,
+          wechat_binding_id: null,
+          wechat_qr_attempt_id: null,
+          wechat_sync_buf: null,
+          app: JSON.stringify({ toolName: 'explain-tool', description: 'initial' })
+        };
+        targetMcpRow.wecom_bot_id = `other:${targetMcpRow._id}`;
+        const alreadyConfirmedWechatRow = {
+          _id: createEntityId(),
+          share_id: 'explain-wx-dup',
+          team_id: targetTeamId,
+          tmb_id: targetTmbId,
+          app_id: targetAppId,
+          type: PublishChannelEnum.wechat,
+          name: 'Explain Already Confirmed WeChat',
+          usage_points: 0,
+          limit_config: null,
+          wecom_bot_id: '',
+          wechat_is_online: 1,
+          wechat_token: 'wx-tok-dup',
+          wechat_base_url: 'https://wx.example',
+          wechat_login_time: '2026-12-20T00:00:00.000Z',
+          wechat_binding_id: 'dup-attempt-0',
+          wechat_qr_attempt_id: 'dup-attempt-0',
+          wechat_sync_buf: 'buf-dup',
+          app: JSON.stringify({
+            status: 'online',
+            token: 'wx-tok-dup',
+            baseUrl: 'https://wx.example',
+            loginTime: '2026-12-20T00:00:00.000Z',
+            bindingId: 'dup-attempt-0',
+            qrAttemptId: 'dup-attempt-0',
+            syncBuf: 'buf-dup'
+          })
+        };
+        alreadyConfirmedWechatRow.wecom_bot_id = `other:${alreadyConfirmedWechatRow._id}`;
+        expectedOnlineWechatShareIds.push(alreadyConfirmedWechatRow.share_id);
+
+        await obDb
+          .insertInto(OutLinkTableName)
+          .values([...noiseRows, targetPlaygroundRow, targetMcpRow, alreadyConfirmedWechatRow])
+          .execute();
         await sql.raw(`ANALYZE TABLE \`${OutLinkTableName}\``).execute(obDb);
 
         const targetShareId = 'noise-share-135';
@@ -2981,6 +3279,7 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
           baseUrl: 'https://wx.example',
           loginTime: '2026-12-20T00:00:00.000Z'
         };
+        const outlinksPrimaryPattern = /TABLE (?:GET|RANGE SCAN)[ \t]*\|[ \t]*outlinks[ \t]*\|/i;
 
         const { captureNonTx, captureRolledBackTx, explainQueries } = createOceanBaseExplainCapture(
           {
@@ -2989,305 +3288,520 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
           }
         );
 
+        const byIdExplain = await explainQueries(
+          await captureNonTx(async () => {
+            expect(
+              (await repo.findByIdInTeam({ id: targetShareRow._id, teamId: targetTeamId }))?._id
+            ).toBe(targetShareRow._id);
+          })
+        );
+        expect(byIdExplain).toHaveLength(1);
+        expect(byIdExplain[0]?.plan, byIdExplain[0]?.sql).toMatch(outlinksPrimaryPattern);
+        expect(byIdExplain[0]?.plan, byIdExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
+
         const byShareExplain = await explainQueries(
-          await captureNonTx(() =>
-            repo.findByShareIdAndType({ shareId: targetShareId, type: PublishChannelEnum.share })
-          )
+          await captureNonTx(async () => {
+            expect(
+              (
+                await repo.findByShareIdAndType({
+                  shareId: targetShareId,
+                  type: PublishChannelEnum.share
+                })
+              )?._id
+            ).toBe(targetShareRow._id);
+          })
         );
         expect(byShareExplain).toHaveLength(1);
         expect(byShareExplain[0]?.plan, byShareExplain[0]?.sql).toContain(
           'outlinks(fg_outlinks_share_id)'
         );
-        expect(byShareExplain[0]?.plan, byShareExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
+        expect(byShareExplain[0]?.plan, byShareExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
+
+        const publicShareMetaExplain = await explainQueries(
+          await captureNonTx(async () => {
+            expect((await repo.findPublicShareMetaByShareId({ shareId: targetShareId }))?._id).toBe(
+              targetShareRow._id
+            );
+          })
+        );
+        expect(publicShareMetaExplain).toHaveLength(1);
+        expect(publicShareMetaExplain[0]?.plan, publicShareMetaExplain[0]?.sql).toContain(
+          'outlinks(fg_outlinks_share_id)'
+        );
+        expect(publicShareMetaExplain[0]?.plan, publicShareMetaExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN/i
+        );
+
+        const hookUrlExplain = await explainQueries(
+          await captureNonTx(async () => {
+            expect(await repo.findHookUrlByShareId({ shareId: targetShareId })).toBe(
+              'https://hook.example/135'
+            );
+          })
+        );
+        expect(hookUrlExplain).toHaveLength(1);
+        expect(hookUrlExplain[0]?.plan, hookUrlExplain[0]?.sql).toContain(
+          'outlinks(fg_outlinks_share_id)'
+        );
+        expect(hookUrlExplain[0]?.plan, hookUrlExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
+
+        const playgroundExplain = await explainQueries(
+          await captureNonTx(async () => {
+            expect(
+              await repo.findPlaygroundConfig({ appId: targetPlaygroundAppId })
+            ).not.toBeNull();
+          })
+        );
+        expect(playgroundExplain).toHaveLength(1);
+        expect(playgroundExplain[0]?.plan, playgroundExplain[0]?.sql).toMatch(
+          /outlinks\((?:fg_outlinks_app_type|fg_outlinks_team_app_type)(?:,Reverse)?\)/
+        );
+        expect(playgroundExplain[0]?.plan, playgroundExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN/i
         );
 
         const refsExplain = await explainQueries(
-          await captureNonTx(() =>
-            repo.findPublishSourceRefsByShareIds({
-              shareIds: [targetShareId, 'noise-share-136']
-            })
-          )
+          await captureNonTx(async () => {
+            expect(
+              await repo.findPublishSourceRefsByShareIds({
+                shareIds: [targetShareId, 'noise-share-136']
+              })
+            ).toHaveLength(2);
+          })
         );
         expect(refsExplain).toHaveLength(1);
         expect(refsExplain[0]?.plan, refsExplain[0]?.sql).toContain(
           'outlinks(fg_outlinks_share_id)'
         );
-        expect(refsExplain[0]?.plan, refsExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
-        );
+        expect(refsExplain[0]?.plan, refsExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         const incExplain = await explainQueries(
-          await captureRolledBackTx((tx) =>
-            repo.incrementUsagePointsByShareId({ shareId: targetShareId, delta: 1, tx })
-          )
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.incrementUsagePointsByShareId({ shareId: targetShareId, delta: 1, tx })
+            ).toBe(true);
+          })
         );
         expect(incExplain).toHaveLength(1);
         expect(incExplain[0]?.plan, incExplain[0]?.sql).toContain('outlinks(fg_outlinks_share_id)');
-        expect(incExplain[0]?.plan, incExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
-        );
+        expect(incExplain[0]?.plan, incExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         const appTypeExplain = await explainQueries(
-          await captureNonTx(() =>
-            repo.listByAppAndType({ appId: targetAppId, type: PublishChannelEnum.share })
-          )
+          await captureNonTx(async () => {
+            expect(
+              await repo.listByAppAndType({ appId: targetAppId, type: PublishChannelEnum.share })
+            ).toHaveLength(20);
+          })
         );
         expect(appTypeExplain).toHaveLength(1);
         expect(appTypeExplain[0]?.plan, appTypeExplain[0]?.sql).toMatch(
           /outlinks\((?:fg_outlinks_app_type|fg_outlinks_team_app_type)(?:,Reverse)?\)/
         );
-        expect(appTypeExplain[0]?.plan, appTypeExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
+        expect(appTypeExplain[0]?.plan, appTypeExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
+
+        const countAppTypeExplain = await explainQueries(
+          await captureNonTx(async () => {
+            expect(
+              await repo.countByAppAndType({ appId: targetAppId, type: PublishChannelEnum.share })
+            ).toBe(20);
+          })
+        );
+        expect(countAppTypeExplain).toHaveLength(1);
+        expect(countAppTypeExplain[0]?.plan, countAppTypeExplain[0]?.sql).toMatch(
+          /outlinks\((?:fg_outlinks_app_type|fg_outlinks_team_app_type)(?:,Reverse)?\)/
+        );
+        expect(countAppTypeExplain[0]?.plan, countAppTypeExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN/i
+        );
+
+        const countTeamAppTypesExplain = await explainQueries(
+          await captureNonTx(async () => {
+            expect(
+              await repo.countByTeamAppAndTypes({
+                teamId: targetTeamId,
+                appId: targetAppId,
+                types: [PublishChannelEnum.share, PublishChannelEnum.mcp]
+              })
+            ).toHaveLength(2);
+          })
+        );
+        expect(countTeamAppTypesExplain).toHaveLength(1);
+        expect(countTeamAppTypesExplain[0]?.plan, countTeamAppTypesExplain[0]?.sql).toMatch(
+          /outlinks\((?:fg_outlinks_team_app_type|fg_outlinks_app_type)(?:,Reverse)?\)/
+        );
+        expect(countTeamAppTypesExplain[0]?.plan, countTeamAppTypesExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN/i
+        );
+
+        const namesByIdsExplain = await explainQueries(
+          await captureNonTx(async () => {
+            expect(
+              await repo.findNamesByTeamAppAndIds({
+                teamId: targetTeamId,
+                appId: targetAppId,
+                ids: [targetShareRow._id, noiseRows[136]!._id]
+              })
+            ).toHaveLength(2);
+          })
+        );
+        expect(namesByIdsExplain).toHaveLength(1);
+        expect(namesByIdsExplain[0]?.plan, namesByIdsExplain[0]?.sql).toMatch(
+          outlinksPrimaryPattern
+        );
+        expect(namesByIdsExplain[0]?.plan, namesByIdsExplain[0]?.sql).not.toMatch(
+          /TABLE FULL SCAN/i
         );
 
         const ownerExplain = await explainQueries(
-          await captureNonTx(() =>
-            repo.findOwnerTransferCandidates({ teamId: targetTeamId, tmbId: targetTmbId })
-          )
+          await captureNonTx(async () => {
+            expect(
+              await repo.findOwnerTransferCandidates({ teamId: targetTeamId, tmbId: targetTmbId })
+            ).toHaveLength(23);
+          })
         );
         expect(ownerExplain).toHaveLength(1);
         expect(ownerExplain[0]?.plan, ownerExplain[0]?.sql).toContain(
           'outlinks(fg_outlinks_team_tmb_app)'
         );
-        expect(ownerExplain[0]?.plan, ownerExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
-        );
+        expect(ownerExplain[0]?.plan, ownerExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
-        // 全量消费 130 条在线微信记录，确保触发第 2 页 `_id > lastId` 游标分支且两页均命中 fg_outlinks_wechat_online
+        const updateByIdExplain = await explainQueries(
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.updateById({
+                id: targetShareRow._id,
+                teamId: targetTeamId,
+                data: { name: 'Updated Explain Share', app: { status: 'online' } },
+                tx
+              })
+            ).toEqual({ shareId: targetShareId });
+          })
+        );
+        expect(updateByIdExplain).toHaveLength(2);
+        for (const entry of updateByIdExplain) {
+          expect(entry.plan, entry.sql).toMatch(outlinksPrimaryPattern);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
+        }
+
+        const updateMcpExplain = await explainQueries(
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.updateMcpById({
+                id: targetMcpRow._id,
+                teamId: targetTeamId,
+                data: { name: 'Updated Explain MCP', app: { description: 'updated' } },
+                tx
+              })
+            ).toEqual({ shareId: targetMcpRow.share_id });
+          })
+        );
+        expect(updateMcpExplain).toHaveLength(2);
+        for (const entry of updateMcpExplain) {
+          expect(entry.plan, entry.sql).toMatch(outlinksPrimaryPattern);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
+        }
+
+        const upsertPlaygroundExplain = await explainQueries(
+          await captureRolledBackTx(async (tx) => {
+            await repo.upsertPlaygroundConfig({
+              data: {
+                teamId: targetTeamId,
+                tmbId: targetTmbId,
+                appId: targetPlaygroundAppId,
+                showRunningStatus: true,
+                showSkillReferences: false,
+                showCite: true,
+                showFullText: false,
+                canDownloadSource: true,
+                showWholeResponse: false
+              },
+              tx
+            });
+          })
+        );
+        expect(upsertPlaygroundExplain).toHaveLength(2);
+        expect(upsertPlaygroundExplain[0]?.plan, upsertPlaygroundExplain[0]?.sql).toMatch(
+          /outlinks\((?:fg_outlinks_app_type|fg_outlinks_team_app_type)(?:,Reverse)?\)/
+        );
+        expect(upsertPlaygroundExplain[1]?.plan, upsertPlaygroundExplain[1]?.sql).toMatch(
+          outlinksPrimaryPattern
+        );
+        for (const entry of upsertPlaygroundExplain) {
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
+        }
+
+        // 全量消费 131 条在线微信记录，确保触发第 2 页 `_id > lastId` 游标分支且两页均命中 fg_outlinks_wechat_online
         let collectedOnlineShareIds: string[] = [];
         const wechatScanExplain = await explainQueries(
           await captureNonTx(async () => {
             collectedOnlineShareIds = await Array.fromAsync(repo.iterateOnlineWechatShareIds());
           })
         );
-        expect(collectedOnlineShareIds).toHaveLength(130);
+        expect(collectedOnlineShareIds).toHaveLength(expectedOnlineWechatShareIds.length);
         expect(new Set(collectedOnlineShareIds)).toEqual(new Set(expectedOnlineWechatShareIds));
         expect(wechatScanExplain).toHaveLength(2);
         expect(wechatScanExplain[1]?.sql).toMatch(/`_id`\s*>/);
         for (const entry of wechatScanExplain) {
           expect(entry.plan, entry.sql).toContain('outlinks(fg_outlinks_wechat_online)');
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*outlinks/i);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
         }
 
         // 微信在线点查与条件更新分支（命中真实种子行，写操作全部回滚）
         const activeWxExplain = await explainQueries(
-          await captureNonTx(() =>
-            repo.findActiveWechatByShareId({ shareId: targetWechatRow.share_id })
-          )
+          await captureNonTx(async () => {
+            expect(
+              (await repo.findActiveWechatByShareId({ shareId: targetWechatRow.share_id }))?._id
+            ).toBe(targetWechatRow._id);
+          })
         );
         expect(activeWxExplain).toHaveLength(1);
         expect(activeWxExplain[0]?.plan, activeWxExplain[0]?.sql).toContain(
           'outlinks(fg_outlinks_share_id)'
         );
-        expect(activeWxExplain[0]?.plan, activeWxExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
-        );
+        expect(activeWxExplain[0]?.plan, activeWxExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         const existsActiveWxExplain = await explainQueries(
-          await captureNonTx(() =>
-            repo.existsActiveWechatByShareId({ shareId: targetWechatRow.share_id })
-          )
+          await captureNonTx(async () => {
+            expect(
+              await repo.existsActiveWechatByShareId({ shareId: targetWechatRow.share_id })
+            ).toBe(true);
+          })
         );
         expect(existsActiveWxExplain).toHaveLength(1);
         expect(existsActiveWxExplain[0]?.plan, existsActiveWxExplain[0]?.sql).toContain(
           'outlinks(fg_outlinks_share_id)'
         );
         expect(existsActiveWxExplain[0]?.plan, existsActiveWxExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
+          /TABLE FULL SCAN/i
         );
 
         const cursorBindingExplain = await explainQueries(
-          await captureNonTx(() =>
-            repo.existsWechatCursorBinding({
-              shareId: targetWechatRow.share_id,
-              binding: targetWechatBinding,
-              expectedSyncBuf: 'buf-0'
-            })
-          )
+          await captureNonTx(async () => {
+            expect(
+              await repo.existsWechatCursorBinding({
+                shareId: targetWechatRow.share_id,
+                binding: targetWechatBinding,
+                expectedSyncBuf: 'buf-0'
+              })
+            ).toBe(true);
+          })
         );
         expect(cursorBindingExplain).toHaveLength(1);
         expect(cursorBindingExplain[0]?.plan, cursorBindingExplain[0]?.sql).toContain(
           'outlinks(fg_outlinks_share_id)'
         );
         expect(cursorBindingExplain[0]?.plan, cursorBindingExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
+          /TABLE FULL SCAN/i
         );
 
         const advanceWxExplain = await explainQueries(
-          await captureRolledBackTx((tx) =>
-            repo.advanceWechatSyncBuf({
-              shareId: targetWechatRow.share_id,
-              binding: targetWechatBinding,
-              expectedSyncBuf: 'buf-0',
-              nextSyncBuf: 'buf-1',
-              tx
-            })
-          )
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.advanceWechatSyncBuf({
+                shareId: targetWechatRow.share_id,
+                binding: targetWechatBinding,
+                expectedSyncBuf: 'buf-0',
+                nextSyncBuf: 'buf-1',
+                tx
+              })
+            ).toBe(true);
+          })
         );
         expect(advanceWxExplain).toHaveLength(1);
         expect(advanceWxExplain[0]?.plan, advanceWxExplain[0]?.sql).toContain(
           'outlinks(fg_outlinks_share_id)'
         );
-        expect(advanceWxExplain[0]?.plan, advanceWxExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
-        );
+        expect(advanceWxExplain[0]?.plan, advanceWxExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         const markErrExplain = await explainQueries(
-          await captureRolledBackTx((tx) =>
-            repo.markWechatPollingError({
-              shareId: targetWechatRow.share_id,
-              binding: targetWechatBinding,
-              lastError: 'request_failed',
-              tx
-            })
-          )
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.markWechatPollingError({
+                shareId: targetWechatRow.share_id,
+                binding: targetWechatBinding,
+                lastError: 'request_failed',
+                tx
+              })
+            ).toBe(true);
+          })
         );
         expect(markErrExplain).toHaveLength(1);
         expect(markErrExplain[0]?.plan, markErrExplain[0]?.sql).toContain(
           'outlinks(fg_outlinks_share_id)'
         );
-        expect(markErrExplain[0]?.plan, markErrExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
-        );
+        expect(markErrExplain[0]?.plan, markErrExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         const setQrExplain = await explainQueries(
-          await captureRolledBackTx((tx) =>
-            repo.setWechatQrAttempt({
-              id: targetWechatRow._id,
-              teamId: targetWechatRow.team_id,
-              attemptId: 'next-attempt-0',
-              tx
-            })
-          )
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.setWechatQrAttempt({
+                id: targetWechatRow._id,
+                teamId: targetWechatRow.team_id,
+                attemptId: 'next-attempt-0',
+                tx
+              })
+            ).toBe(true);
+          })
         );
         expect(setQrExplain).toHaveLength(1);
-        expect(setQrExplain[0]?.plan, setQrExplain[0]?.sql).toMatch(
-          /TABLE (?:GET|RANGE SCAN)\s*\|\s*outlinks/i
-        );
-        expect(setQrExplain[0]?.plan, setQrExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
-        );
+        expect(setQrExplain[0]?.plan, setQrExplain[0]?.sql).toMatch(outlinksPrimaryPattern);
+        expect(setQrExplain[0]?.plan, setQrExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         const confirmWxExplain = await explainQueries(
-          await captureRolledBackTx((tx) =>
-            repo.confirmWechatBinding({
-              id: targetWechatRow._id,
-              teamId: targetWechatRow.team_id,
-              data: {
-                attemptId: 'attempt-0',
-                token: 'new-wx-tok-0',
-                baseUrl: 'https://wx.example',
-                accountId: 'acc-0',
-                userId: 'usr-0',
-                loginTime: '2026-12-20T02:00:00.000Z'
-              },
-              tx
-            })
-          )
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.confirmWechatBinding({
+                id: targetWechatRow._id,
+                teamId: targetWechatRow.team_id,
+                data: {
+                  attemptId: 'attempt-0',
+                  token: 'new-wx-tok-0',
+                  baseUrl: 'https://wx.example',
+                  accountId: 'acc-0',
+                  userId: 'usr-0',
+                  loginTime: '2026-12-20T02:00:00.000Z'
+                },
+                tx
+              })
+            ).toBe('confirmed');
+          })
         );
-        expect(confirmWxExplain.length).toBeGreaterThanOrEqual(1);
+        expect(confirmWxExplain).toHaveLength(1);
         for (const entry of confirmWxExplain) {
-          expect(entry.plan, entry.sql).toMatch(/TABLE (?:GET|RANGE SCAN)\s*\|\s*outlinks/i);
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*outlinks/i);
+          expect(entry.plan, entry.sql).toMatch(outlinksPrimaryPattern);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
+        }
+
+        // 重复确认回查分支（UPDATE 0 行 + SELECT _id 回查返回 already_confirmed）
+        const confirmWxDupExplain = await explainQueries(
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.confirmWechatBinding({
+                id: alreadyConfirmedWechatRow._id,
+                teamId: alreadyConfirmedWechatRow.team_id,
+                data: {
+                  attemptId: 'dup-attempt-0',
+                  token: 'wx-tok-dup',
+                  baseUrl: 'https://wx.example',
+                  accountId: 'acc-dup',
+                  userId: 'usr-dup',
+                  loginTime: '2026-12-20T00:00:00.000Z'
+                },
+                tx
+              })
+            ).toBe('already_confirmed');
+          })
+        );
+        expect(confirmWxDupExplain).toHaveLength(2);
+        for (const entry of confirmWxDupExplain) {
+          expect(entry.plan, entry.sql).toMatch(outlinksPrimaryPattern);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
         }
 
         const logoutWxExplain = await explainQueries(
-          await captureRolledBackTx((tx) =>
-            repo.logoutWechatChannel({
-              id: targetWechatRow._id,
-              teamId: targetWechatRow.team_id,
-              tx
-            })
-          )
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.logoutWechatChannel({
+                id: targetWechatRow._id,
+                teamId: targetWechatRow.team_id,
+                tx
+              })
+            ).toBe(true);
+          })
         );
         expect(logoutWxExplain).toHaveLength(1);
-        expect(logoutWxExplain[0]?.plan, logoutWxExplain[0]?.sql).toMatch(
-          /TABLE (?:GET|RANGE SCAN)\s*\|\s*outlinks/i
-        );
-        expect(logoutWxExplain[0]?.plan, logoutWxExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
-        );
+        expect(logoutWxExplain[0]?.plan, logoutWxExplain[0]?.sql).toMatch(outlinksPrimaryPattern);
+        expect(logoutWxExplain[0]?.plan, logoutWxExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         // 所有权转移与删除分支（命中真实噪声行，事务回滚）
         const nextTmbId = createEntityId();
         const transferByAppsExplain = await explainQueries(
-          await captureRolledBackTx((tx) =>
-            repo.transferOwnerByApps({
-              teamId: targetTeamId,
-              fromTmbId: targetTmbId,
-              toTmbId: nextTmbId,
-              appIds: [targetAppId],
-              tx
-            })
-          )
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.transferOwnerByApps({
+                teamId: targetTeamId,
+                fromTmbId: targetTmbId,
+                toTmbId: nextTmbId,
+                appIds: [targetAppId],
+                tx
+              })
+            ).toBeGreaterThan(0);
+          })
         );
         expect(transferByAppsExplain).toHaveLength(1);
         expect(transferByAppsExplain[0]?.plan, transferByAppsExplain[0]?.sql).toMatch(
           /outlinks\((?:fg_outlinks_team_tmb_app|fg_outlinks_team_app_type)(?:,Reverse)?\)/
         );
         expect(transferByAppsExplain[0]?.plan, transferByAppsExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
+          /TABLE FULL SCAN/i
         );
 
         const transferByIdsExplain = await explainQueries(
-          await captureRolledBackTx((tx) =>
-            repo.transferOwnerByIds({
-              teamId: targetTeamId,
-              ids: [targetShareRow._id],
-              expectedTmbId: targetTmbId,
-              nextTmbId,
-              tx
-            })
-          )
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.transferOwnerByIds({
+                teamId: targetTeamId,
+                ids: [targetShareRow._id],
+                expectedTmbId: targetTmbId,
+                nextTmbId,
+                tx
+              })
+            ).toBe(1);
+          })
         );
         expect(transferByIdsExplain).toHaveLength(1);
         expect(transferByIdsExplain[0]?.plan, transferByIdsExplain[0]?.sql).toMatch(
-          /TABLE (?:GET|RANGE SCAN)\s*\|\s*outlinks/i
+          outlinksPrimaryPattern
         );
         expect(transferByIdsExplain[0]?.plan, transferByIdsExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
+          /TABLE FULL SCAN/i
         );
 
         const deleteByIdExplain = await explainQueries(
-          await captureRolledBackTx((tx) =>
-            repo.deleteById({ id: targetShareRow._id, teamId: targetTeamId, tx })
-          )
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.deleteById({ id: targetShareRow._id, teamId: targetTeamId, tx })
+            ).toBe(1);
+          })
         );
         expect(deleteByIdExplain).toHaveLength(1);
         expect(deleteByIdExplain[0]?.plan, deleteByIdExplain[0]?.sql).toMatch(
-          /TABLE (?:GET|RANGE SCAN)\s*\|\s*outlinks/i
+          outlinksPrimaryPattern
         );
         expect(deleteByIdExplain[0]?.plan, deleteByIdExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
+          /TABLE FULL SCAN/i
         );
 
         const deleteByTeamExplain = await explainQueries(
-          await captureRolledBackTx((tx) => repo.deleteByTeam({ teamId: targetTeamId, tx }))
+          await captureRolledBackTx(async (tx) => {
+            expect(await repo.deleteByTeam({ teamId: targetTeamId, tx })).toBe(23);
+          })
         );
         expect(deleteByTeamExplain).toHaveLength(1);
         expect(deleteByTeamExplain[0]?.plan, deleteByTeamExplain[0]?.sql).toMatch(
           /outlinks\((?:fg_outlinks_team_tmb_app|fg_outlinks_team_app_type)(?:,Reverse)?\)/
         );
         expect(deleteByTeamExplain[0]?.plan, deleteByTeamExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
+          /TABLE FULL SCAN/i
         );
 
         const deleteByTeamAppsExplain = await explainQueries(
-          await captureRolledBackTx((tx) =>
-            repo.deleteByTeamAndApps({
-              teamId: targetTeamId,
-              appIds: [targetAppId],
-              tx
-            })
-          )
+          await captureRolledBackTx(async (tx) => {
+            expect(
+              await repo.deleteByTeamAndApps({
+                teamId: targetTeamId,
+                appIds: [targetAppId],
+                tx
+              })
+            ).toBe(22);
+          })
         );
         expect(deleteByTeamAppsExplain).toHaveLength(1);
         expect(deleteByTeamAppsExplain[0]?.plan, deleteByTeamAppsExplain[0]?.sql).toMatch(
           /outlinks\((?:fg_outlinks_team_app_type|fg_outlinks_team_tmb_app)(?:,Reverse)?\)/
         );
         expect(deleteByTeamAppsExplain[0]?.plan, deleteByTeamAppsExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*outlinks/i
+          /TABLE FULL SCAN/i
         );
       });
 
@@ -3746,8 +4260,8 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
 
         const obDb = getOceanBaseExecutor({ runtime: getDbRuntime() });
         const rawShare = (
-          await sql<{ share_bytes: string | number }>`
-            SELECT OCTET_LENGTH(\`share_id\`) AS share_bytes FROM \`outlinks\` WHERE \`_id\` = ${shareRow._id}
+          await sql<{ share_bytes: string | number; share_id_hash: string }>`
+            SELECT OCTET_LENGTH(\`share_id\`) AS share_bytes, \`share_id_hash\` FROM \`outlinks\` WHERE \`_id\` = ${shareRow._id}
           `.execute(obDb)
         ).rows[0];
         const rawNormal = (
@@ -3756,6 +4270,7 @@ describe('OutLinkRepository dual-engine live contract (MongoDB + OceanBase/SeekD
           `.execute(obDb)
         ).rows[0];
         expect(Number(rawShare?.share_bytes)).toBe(Buffer.byteLength(escapeShareId, 'utf8'));
+        expect(rawShare?.share_id_hash).toBe(hashStr(escapeShareId));
         expect(Number(rawNormal?.share_bytes)).toBe(Buffer.byteLength(normalShareId, 'utf8'));
 
         const readShare = await repo.findByShareIdAndType({

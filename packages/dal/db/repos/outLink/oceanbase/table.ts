@@ -5,6 +5,7 @@ export const OutLinkTableName = 'outlinks';
 export type OutLinkOceanBaseRow = {
   _id: string;
   share_id: string;
+  share_id_hash: GeneratedAlways<string>;
   team_id: string;
   tmb_id: string;
   app_id: string;
@@ -30,7 +31,7 @@ export type OutLinkOceanBaseRow = {
   show_raw_source: number | null;
   wecom_bot_id: string;
   wecom_bot_id_hash: GeneratedAlways<string>;
-  wechat_status: string | null;
+  wechat_is_online: number;
   wechat_token: string | null;
   wechat_base_url: string | null;
   wechat_login_time: string | null;
@@ -51,11 +52,12 @@ export type OutLinkDatabase = {
  * - 企微智能机器人长连接 `botId` 抽离为非空确定性区分键 `wecom_bot_id`
  *   （非 `wecom_websocket` 填 `other:<_id>`、长连接缺失 `botId` 填 `wecom_empty`、实际值填 `wecom:<botId>`），
  *   避免 SQL `UNIQUE KEY` 的 `NULL != NULL` 放过重复空值，精确复刻 Mongo 局部唯一索引语义；
- * - 微信轮询与 CAS 状态热字段抽离为物理列 `wechat_*` 支撑在线轮询覆盖索引扫描与无 JSON 解析 CAS 更新。
+ * - 微信轮询与 CAS 状态热字段抽离为物理列 `wechat_*` 支撑按在线状态和主键范围扫描及无 JSON 解析 CAS 更新。
  */
 export const OUT_LINK_OCEANBASE_DDL = `CREATE TABLE IF NOT EXISTS \`outlinks\` (
   \`_id\` VARCHAR(24) NOT NULL,
-  \`share_id\` VARCHAR(128) NOT NULL,
+  \`share_id\` MEDIUMTEXT NOT NULL,
+  \`share_id_hash\` CHAR(64) GENERATED ALWAYS AS (SHA2(\`share_id\`, 256)) STORED NOT NULL,
   \`team_id\` VARCHAR(24) NOT NULL,
   \`tmb_id\` VARCHAR(24) NOT NULL,
   \`app_id\` VARCHAR(24) NOT NULL,
@@ -79,20 +81,20 @@ export const OUT_LINK_OCEANBASE_DDL = `CREATE TABLE IF NOT EXISTS \`outlinks\` (
   \`response_detail\` TINYINT(1) NULL,
   \`show_node_status\` TINYINT(1) NULL,
   \`show_raw_source\` TINYINT(1) NULL,
-  \`wecom_bot_id\` VARCHAR(512) NOT NULL,
+  \`wecom_bot_id\` MEDIUMTEXT NOT NULL,
   \`wecom_bot_id_hash\` CHAR(64) GENERATED ALWAYS AS (SHA2(\`wecom_bot_id\`, 256)) STORED NOT NULL,
-  \`wechat_status\` VARCHAR(32) NULL,
+  \`wechat_is_online\` TINYINT(1) NOT NULL DEFAULT 0,
   \`wechat_token\` MEDIUMTEXT NULL,
   \`wechat_base_url\` MEDIUMTEXT NULL,
-  \`wechat_login_time\` VARCHAR(64) NULL,
-  \`wechat_binding_id\` VARCHAR(128) NULL,
-  \`wechat_qr_attempt_id\` VARCHAR(128) NULL,
+  \`wechat_login_time\` MEDIUMTEXT NULL,
+  \`wechat_binding_id\` MEDIUMTEXT NULL,
+  \`wechat_qr_attempt_id\` MEDIUMTEXT NULL,
   \`wechat_sync_buf\` MEDIUMTEXT NULL,
   PRIMARY KEY (\`_id\`),
-  KEY \`fg_outlinks_share_id\` (\`share_id\`),
+  KEY \`fg_outlinks_share_id\` (\`share_id_hash\`),
   KEY \`fg_outlinks_team_tmb_app\` (\`team_id\`, \`tmb_id\`, \`app_id\`),
   KEY \`fg_outlinks_team_app_type\` (\`team_id\`, \`app_id\`, \`type\`),
   KEY \`fg_outlinks_app_type\` (\`app_id\`, \`type\`, \`_id\`),
   UNIQUE KEY \`fg_outlinks_wecom_bot_hash\` (\`wecom_bot_id_hash\`),
-  KEY \`fg_outlinks_wechat_online\` (\`type\`, \`wechat_status\`, \`_id\`)
+  KEY \`fg_outlinks_wechat_online\` (\`type\`, \`wechat_is_online\`, \`_id\`)
 ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;`;

@@ -244,24 +244,21 @@ export class OceanBaseAppTemplateRepository
     });
 
     const collected: AppTemplateRecord[] = [];
-    let lastId: string | undefined;
+    // 统一携带 `_id > ''` 游标条件，避免首页退化为全表扫描，同时完整覆盖全零到全 f 的 24-hex 主键。
+    let lastId = '';
 
     while (true) {
       // 先在子查询按父表主键限量分批，再在同一 SQL 快照 LEFT JOIN 子表标签，避免跨版本撕裂或截断尾行标签。
       const joinedRows = await executor
-        .selectFrom((eb) => {
-          let parentQuery = eb
+        .selectFrom((eb) =>
+          eb
             .selectFrom(AppTemplateTableName)
             .select(APP_TEMPLATE_FULL_COLUMNS)
+            .where('_id', '>', lastId)
             .orderBy('_id', 'asc')
-            .limit(batchSize);
-
-          if (lastId !== undefined) {
-            parentQuery = parentQuery.where('_id', '>', lastId);
-          }
-
-          return parentQuery.as('p');
-        })
+            .limit(batchSize)
+            .as('p')
+        )
         .leftJoin(AppTemplateTagTableName, `${AppTemplateTagTableName}.template_row_id`, 'p._id')
         .select([...APP_TEMPLATE_DERIVED_COLUMNS, `${AppTemplateTagTableName}.tag`])
         .orderBy('p._id', 'asc')
@@ -273,7 +270,7 @@ export class OceanBaseAppTemplateRepository
       }
 
       const grouped = this.foldJoinedRows(joinedRows);
-      lastId = grouped[grouped.length - 1]?.parent._id;
+      lastId = grouped[grouped.length - 1]!.parent._id;
 
       collected.push(
         ...this.parseList(grouped.map(({ parent, tags }) => this.mapRow(parent, tags)))
@@ -315,25 +312,22 @@ export class OceanBaseAppTemplateRepository
     });
 
     const ids: string[] = [];
-    let lastId: string | undefined;
+    // 统一携带 `_id > ''` 游标条件，避免首页退化为全表扫描，同时完整覆盖全零到全 f 的 24-hex 主键。
+    let lastId = '';
 
     while (true) {
-      let query = executor
+      const rows = await executor
         .selectFrom(AppTemplateTableName)
         .select(['_id', 'template_id'])
+        .where('_id', '>', lastId)
         .orderBy('_id', 'asc')
-        .limit(batchSize);
-
-      if (lastId !== undefined) {
-        query = query.where('_id', '>', lastId);
-      }
-
-      const rows = await query.execute();
+        .limit(batchSize)
+        .execute();
       if (rows.length === 0) {
         break;
       }
 
-      lastId = rows[rows.length - 1]?._id;
+      lastId = rows[rows.length - 1]!._id;
       const parsedIds = this.parseList(
         rows.map((row) => ({ templateId: row.template_id })),
         AppTemplateIdReadSchema

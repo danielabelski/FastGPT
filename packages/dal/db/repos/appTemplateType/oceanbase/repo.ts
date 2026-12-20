@@ -70,25 +70,22 @@ export class OceanBaseAppTemplateTypeRepository
     });
 
     const collected: Array<z.output<typeof AppTemplateTypeRawOrderReadSchema>> = [];
-    let lastId: string | undefined;
+    // 统一携带 `_id > ''` 游标条件，避免首页退化为全表扫描，同时完整覆盖全零到全 f 的 24-hex 主键。
+    let lastId = '';
 
     while (true) {
-      let query = executor
+      const rows = await executor
         .selectFrom(AppTemplateTypeTableName)
         .select(['_id', 'type_id', 'type_name', 'type_order'])
+        .where('_id', '>', lastId)
         .orderBy('_id', 'asc')
-        .limit(batchSize);
-
-      if (lastId !== undefined) {
-        query = query.where('_id', '>', lastId);
-      }
-
-      const rows = await query.execute();
+        .limit(batchSize)
+        .execute();
       if (rows.length === 0) {
         break;
       }
 
-      lastId = rows[rows.length - 1]?._id;
+      lastId = rows[rows.length - 1]!._id;
       collected.push(
         ...this.parseList(
           rows.map((row) => this.mapRow(row)),

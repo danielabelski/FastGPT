@@ -987,7 +987,7 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
           expect(entry.plan, entry.sql).toMatch(
             /chat_input_guides\((?:fg_chat_input_guide_app_id(?:,Reverse)?|fg_input_guide_app_text_sha)\)/
           );
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*chat_input_guides/i);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
         }
 
         const countExplain = await explainQueries(
@@ -997,9 +997,7 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
         expect(countExplain[0]?.plan, countExplain[0]?.sql).toMatch(
           /chat_input_guides\((?:fg_chat_input_guide_app_id(?:,Reverse)?|fg_input_guide_app_text_sha)\)/
         );
-        expect(countExplain[0]?.plan, countExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
-        );
+        expect(countExplain[0]?.plan, countExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         const recentExplain = await explainQueries(
           await captureNonTx(() => repo.findRecentByAppId({ appId: targetAppId, limit: 10 }))
@@ -1008,9 +1006,7 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
         expect(recentExplain[0]?.plan, recentExplain[0]?.sql).toMatch(
           /chat_input_guides\(fg_chat_input_guide_app_id(?:,Reverse)?\)/
         );
-        expect(recentExplain[0]?.plan, recentExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
-        );
+        expect(recentExplain[0]?.plan, recentExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         // 带 searchKey 时仍走 app_id 前导索引范围扫描 + REGEXP_LIKE 残差过滤
         // （COUNT(*) 无排序要求，SeekDB 可能选择 fg_chat_input_guide_app_id 或 fg_input_guide_app_text_sha）
@@ -1027,17 +1023,13 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
         expect(searchCountExplain?.plan, searchCountExplain?.sql).toMatch(
           /chat_input_guides\((?:fg_chat_input_guide_app_id(?:,Reverse)?|fg_input_guide_app_text_sha)\)/
         );
-        expect(searchCountExplain?.plan, searchCountExplain?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
-        );
+        expect(searchCountExplain?.plan, searchCountExplain?.sql).not.toMatch(/TABLE FULL SCAN/i);
         expect(searchCountExplain?.plan, searchCountExplain?.sql).toContain('REGEXP_LIKE');
 
         expect(searchListExplain?.plan, searchListExplain?.sql).toMatch(
           /chat_input_guides\(fg_chat_input_guide_app_id(?:,Reverse)?\)/
         );
-        expect(searchListExplain?.plan, searchListExplain?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
-        );
+        expect(searchListExplain?.plan, searchListExplain?.sql).not.toMatch(/TABLE FULL SCAN/i);
         expect(searchListExplain?.plan, searchListExplain?.sql).toContain('REGEXP_LIKE');
 
         const searchRecentExplain = await explainQueries(
@@ -1054,7 +1046,7 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
           /chat_input_guides\(fg_chat_input_guide_app_id(?:,Reverse)?\)/
         );
         expect(searchRecentExplain[0]?.plan, searchRecentExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+          /TABLE FULL SCAN/i
         );
         expect(searchRecentExplain[0]?.plan, searchRecentExplain[0]?.sql).toContain('REGEXP_LIKE');
 
@@ -1072,7 +1064,7 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
           /chat_input_guides\(fg_input_guide_app_text_sha\)/
         );
         expect(createDedupExplain[0]?.plan, createDedupExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+          /TABLE FULL SCAN/i
         );
 
         const updateExplain = await explainQueries(
@@ -1087,11 +1079,9 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
         );
         expect(updateExplain).toHaveLength(1);
         expect(updateExplain[0]?.plan, updateExplain[0]?.sql).toMatch(
-          /TABLE (?:GET|RANGE SCAN)\s*\|\s*chat_input_guides/i
+          /TABLE (?:GET|RANGE SCAN)[ \t]*\|[ \t]*chat_input_guides[ \t]*\|/i
         );
-        expect(updateExplain[0]?.plan, updateExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
-        );
+        expect(updateExplain[0]?.plan, updateExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
         const deleteByIdsExplain = await explainQueries(
           await captureRolledBackTx((tx) =>
@@ -1104,10 +1094,10 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
         );
         expect(deleteByIdsExplain).toHaveLength(1);
         expect(deleteByIdsExplain[0]?.plan, deleteByIdsExplain[0]?.sql).toMatch(
-          /TABLE (?:GET|RANGE SCAN)\s*\|\s*chat_input_guides/i
+          /TABLE (?:GET|RANGE SCAN)[ \t]*\|[ \t]*chat_input_guides[ \t]*\|/i
         );
         expect(deleteByIdsExplain[0]?.plan, deleteByIdsExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+          /TABLE FULL SCAN/i
         );
 
         const deleteByAppExplain = await explainQueries(
@@ -1118,7 +1108,7 @@ describe('ChatInputGuideRepository dual-engine live contract (MongoDB + OceanBas
           /chat_input_guides\((?:fg_chat_input_guide_app_id(?:,Reverse)?|fg_input_guide_app_text_sha)\)/
         );
         expect(deleteByAppExplain[0]?.plan, deleteByAppExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*chat_input_guides/i
+          /TABLE FULL SCAN/i
         );
       });
 

@@ -1036,7 +1036,12 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
         }
         const obDb = getOceanBaseExecutor({ runtime: getDbRuntime() });
         const noiseParents = Array.from({ length: 220 }, (_, i) => ({
-          _id: createEntityId(),
+          _id:
+            i === 0
+              ? '000000000000000000000000'
+              : i === 219
+                ? 'ffffffffffffffffffffffff'
+                : createEntityId(),
           template_id: `noise-tpl-${i}`,
           name: `Noise ${i}`,
           has_tags: 1,
@@ -1068,67 +1073,72 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
         );
 
         const findExplain = await explainQueries(
-          await captureNonTx(() => repo.findByTemplateId({ templateId: 'noise-tpl-50' }))
+          await captureNonTx(async () => {
+            expect(await repo.findByTemplateId({ templateId: 'noise-tpl-50' })).not.toBeNull();
+          })
         );
         expect(findExplain).toHaveLength(1);
         expect(findExplain[0]?.plan, findExplain[0]?.sql).toContain(
           'app_templates(fg_app_tpl_template_id_hash)'
         );
-        expect(findExplain[0]?.plan, findExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_templates/i
-        );
-        expect(findExplain[0]?.plan, findExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_template_tags/i
-        );
+        expect(findExplain[0]?.plan, findExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
 
-        // 先在删前验证 listAll 分页快照计划（220 行 / batchSize=100 → 3 页），覆盖首屏与第 2 页 keyset `_id > lastId` 分支
+        const findMetaExplain = await explainQueries(
+          await captureNonTx(async () => {
+            const meta = await repo.findMetaByTemplateId({ templateId: 'noise-tpl-50' });
+            expect(meta?.templateId).toBe('noise-tpl-50');
+          })
+        );
+        expect(findMetaExplain).toHaveLength(1);
+        expect(findMetaExplain[0]?.plan, findMetaExplain[0]?.sql).toContain(
+          'app_templates(fg_app_tpl_template_id_hash)'
+        );
+        expect(findMetaExplain[0]?.plan, findMetaExplain[0]?.sql).not.toMatch(/TABLE FULL SCAN/i);
+
+        // 先在删前验证 listAll 分页快照计划（220 行 / batchSize=100 → 3 页），统一 `_id > lastId` 游标（含全零与全 f 主键边界）
+        let listedTemplates: Awaited<ReturnType<typeof repo.listAll>> = [];
         const listExplain = await explainQueries(
-          await captureNonTx(() => repo.listAll({ batchSize: 100 }))
+          await captureNonTx(async () => {
+            listedTemplates = await repo.listAll({ batchSize: 100 });
+          })
+        );
+        expect(listedTemplates).toHaveLength(220);
+        expect(listedTemplates.map((item) => item._id)).toEqual(
+          expect.arrayContaining(['000000000000000000000000', 'ffffffffffffffffffffffff'])
         );
         expect(listExplain).toHaveLength(3);
-        // 第 1 页无游标 WHERE，是按主键 `_id` 顺序读取并下推 `limit(100)` 的流式主表扫描；子表必须走主键 RANGE SCAN。
-        expect(listExplain[0]?.plan, listExplain[0]?.sql).toContain('SUBPLAN SCAN');
-        expect(listExplain[0]?.plan, listExplain[0]?.sql).toContain('limit(100)');
-        expect(listExplain[0]?.plan, listExplain[0]?.sql).toContain(
-          'range_key([app_templates._id])'
-        );
-        expect(listExplain[0]?.plan, listExplain[0]?.sql).toMatch(
-          /TABLE RANGE SCAN\s*\|\s*app_template_tags/i
-        );
-        expect(listExplain[0]?.plan, listExplain[0]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_template_tags/i
-        );
-        // 第 2 页携带 `_id > lastId` keyset 游标，父子表均必须走 RANGE SCAN，禁止任一表 FULL SCAN。
-        expect(listExplain[1]?.plan, listExplain[1]?.sql).toContain('SUBPLAN SCAN');
-        expect(listExplain[1]?.plan, listExplain[1]?.sql).toContain('limit(100)');
-        expect(listExplain[1]?.plan, listExplain[1]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_templates/i
-        );
-        expect(listExplain[1]?.plan, listExplain[1]?.sql).toMatch(
-          /TABLE RANGE SCAN\s*\|\s*app_templates/i
-        );
-        expect(listExplain[1]?.plan, listExplain[1]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_template_tags/i
-        );
-        expect(listExplain[1]?.plan, listExplain[1]?.sql).toMatch(
-          /TABLE RANGE SCAN\s*\|\s*app_template_tags/i
-        );
+        for (const entry of listExplain) {
+          expect(entry.sql).toMatch(/`_id`\s*>/);
+          expect(entry.plan, entry.sql).toContain('SUBPLAN SCAN');
+          expect(entry.plan, entry.sql).toContain('limit(100)');
+          expect(entry.plan, entry.sql).toMatch(
+            /TABLE (?:GET|RANGE SCAN)[ \t]*\|[ \t]*app_templates[ \t]*\|/i
+          );
+          expect(entry.plan, entry.sql).toMatch(
+            /TABLE RANGE SCAN[ \t]*\|[ \t]*app_template_tags[ \t]*\|/i
+          );
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
+        }
 
-        // 验证 listTemplateIds（220 行 / batchSize=100 → 3 页）首页与第 2 页 keyset `_id > lastId` 分支
+        // 验证 listTemplateIds（220 行 / batchSize=100 → 3 页）全部走主键 RANGE SCAN（含全零与全 f 主键边界）
+        let listedTemplateIds: string[] = [];
         const listIdsExplain = await explainQueries(
-          await captureNonTx(() => repo.listTemplateIds({ batchSize: 100 }))
+          await captureNonTx(async () => {
+            listedTemplateIds = await repo.listTemplateIds({ batchSize: 100 });
+          })
         );
+        expect(listedTemplateIds).toHaveLength(220);
+        expect(listedTemplateIds[0]).toBe('noise-tpl-0');
+        expect(listedTemplateIds[219]).toBe('noise-tpl-219');
         expect(listIdsExplain).toHaveLength(3);
-        expect(listIdsExplain[0]?.plan, listIdsExplain[0]?.sql).toContain('limit(100)');
-        expect(listIdsExplain[0]?.plan, listIdsExplain[0]?.sql).toContain(
-          'range_key([app_templates._id])'
-        );
-        expect(listIdsExplain[1]?.plan, listIdsExplain[1]?.sql).toMatch(
-          /TABLE RANGE SCAN\s*\|\s*app_templates/i
-        );
-        expect(listIdsExplain[1]?.plan, listIdsExplain[1]?.sql).not.toMatch(
-          /TABLE FULL SCAN\s*\|\s*app_templates/i
-        );
+        for (const entry of listIdsExplain) {
+          expect(entry.sql).toMatch(/`_id`\s*>/);
+          expect(entry.plan, entry.sql).toContain('limit(100)');
+          expect(entry.plan, entry.sql).toMatch(
+            /TABLE (?:GET|RANGE SCAN)[ \t]*\|[ \t]*app_templates[ \t]*\|/i
+          );
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
+        }
 
         // 覆盖 upsertByTemplateId / updateOrders / updateQuickTemplateFlags / deleteByTemplateId 命中行计划（全部回滚）
         const upsertExplain = await explainQueries(
@@ -1147,10 +1157,9 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
         );
         for (const entry of upsertExplain) {
           expect(entry.plan, entry.sql).toMatch(
-            /TABLE (?:GET|RANGE SCAN)\s*\|\s*(?:app_templates|app_template_tags)/i
+            /TABLE (?:GET|RANGE SCAN)[ \t]*\|[ \t]*(?:app_templates|app_template_tags)(?:\(fg_app_tpl_template_id_hash\))?[ \t]*\|/i
           );
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
         }
 
         const updateOrdersExplain = await explainQueries(
@@ -1166,10 +1175,10 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
           'app_templates(fg_app_tpl_template_id_hash)'
         );
         expect(updateOrdersExplain[1]?.plan, updateOrdersExplain[1]?.sql).toMatch(
-          /TABLE (?:GET|RANGE SCAN)\s*\|\s*app_templates/i
+          /TABLE (?:GET|RANGE SCAN)[ \t]*\|[ \t]*app_templates[ \t]*\|/i
         );
         for (const entry of updateOrdersExplain) {
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
         }
 
         const updateQuickExplain = await explainQueries(
@@ -1185,10 +1194,10 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
           'app_templates(fg_app_tpl_template_id_hash)'
         );
         expect(updateQuickExplain[1]?.plan, updateQuickExplain[1]?.sql).toMatch(
-          /TABLE (?:GET|RANGE SCAN)\s*\|\s*app_templates/i
+          /TABLE (?:GET|RANGE SCAN)[ \t]*\|[ \t]*app_templates[ \t]*\|/i
         );
         for (const entry of updateQuickExplain) {
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
         }
 
         const deleteByTplExplain = await explainQueries(
@@ -1201,14 +1210,13 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
           'app_templates(fg_app_tpl_template_id_hash)'
         );
         expect(deleteByTplExplain[1]?.plan, deleteByTplExplain[1]?.sql).toMatch(
-          /TABLE (?:GET|RANGE SCAN)\s*\|\s*app_template_tags/i
+          /TABLE (?:GET|RANGE SCAN)[ \t]*\|[ \t]*app_template_tags[ \t]*\|/i
         );
         expect(deleteByTplExplain[2]?.plan, deleteByTplExplain[2]?.sql).toMatch(
-          /TABLE (?:GET|RANGE SCAN)\s*\|\s*app_templates/i
+          /TABLE (?:GET|RANGE SCAN)[ \t]*\|[ \t]*app_templates[ \t]*\|/i
         );
         for (const entry of deleteByTplExplain) {
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
         }
 
         // 用真实命中的 'target-tag'（22 条种子）触发 deleteByTag 完整链路：候选扫描 → 主表锁 → 子表复核 → 子表删除 → 主表删除
@@ -1224,8 +1232,7 @@ describe('AppTemplateRepository dual-engine live contract (MongoDB + OceanBase/S
           'app_template_tags(fg_app_tpl_tags_tag_hash)'
         );
         for (const entry of deleteByTagExplain) {
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_templates/i);
-          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN\s*\|\s*app_template_tags/i);
+          expect(entry.plan, entry.sql).not.toMatch(/TABLE FULL SCAN/i);
         }
       });
 
