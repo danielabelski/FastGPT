@@ -18,16 +18,12 @@ import { DatasetCollectionRepoToken } from '@fastgpt/dal/db/repos/datasetCollect
 import { DatasetDataRepoToken } from '@fastgpt/dal/db/repos/datasetData/repo';
 import { ResourcePermissionRepoToken } from '@fastgpt/dal/db/repos/resourcePermission/repo';
 import { S3TtlRepoToken } from '@fastgpt/dal/db/repos/s3Ttl/repo';
-import {
-  closeDbRuntime,
-  getConfiguredDbRuntime
-} from '@fastgpt/dal/db/runtime';
+import { closeDbRuntime, getConfiguredDbRuntime } from '@fastgpt/dal/db/runtime';
 import {
   createMockOceanBaseKysely,
   createOceanBaseTestHarness,
   type OceanBaseTestHarness
 } from '@fastgpt/dal/testing';
-import { connectionMongo } from '@fastgpt/service/common/mongo';
 import * as appController from '@fastgpt/service/core/app/controller';
 import * as auditUtil from '@fastgpt/service/support/user/audit/util';
 import { createEntityId } from '@fastgpt/global/common/string/entityId';
@@ -80,17 +76,6 @@ let sharedObUrl: string | undefined;
 
 type MockOceanBaseHandler = Parameters<typeof createMockOceanBaseKysely>[0];
 
-const defaultMockObHandler: MockOceanBaseHandler = (query) => {
-  const lowerSql = query.sql.trim().toLowerCase();
-  if (lowerSql.startsWith('select')) {
-    if (lowerSql.includes('count(*)')) {
-      return { rows: [{ total: '0' }] };
-    }
-    return { rows: [] };
-  }
-  return { rows: [], numAffectedRows: BigInt(1) };
-};
-
 const restoreMongoRuntime = async () => {
   await closeDbRuntime();
   configureDalRuntime({ dialect: 'mongo' });
@@ -121,12 +106,18 @@ const withHybridOceanBaseMongoRuntime = async (
         ? createMockOceanBaseKysely((query) => {
             const lowerSql = query.sql.trim().toLowerCase();
             if (lowerSql.startsWith('select')) {
-              if (lowerSql.includes('`account_cancellation`') || lowerSql.includes('`team_group_members`') || lowerSql.includes('`team_org_members`')) {
+              if (
+                lowerSql.includes('`account_cancellation`') ||
+                lowerSql.includes('`team_group_members`') ||
+                lowerSql.includes('`team_org_members`')
+              ) {
                 return { rows: [] };
               }
               if (lowerSql.includes('`team_member_groups`')) {
                 if (!mockDefaultGroup) {
-                  throw new Error(`Unexpected team_member_groups read without default group: ${query.sql}`);
+                  throw new Error(
+                    `Unexpected team_member_groups read without default group: ${query.sql}`
+                  );
                 }
                 return {
                   rows: [
